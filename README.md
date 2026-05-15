@@ -6,6 +6,63 @@ A document-to-knowledge intelligence system for UN and international humanitaria
 ![alt text](docs/blueprint.png)
 ---
 
+## Quick Start with start_c.sh
+
+The project includes a convenient `start_c.sh` script that builds and runs all services in containers:
+
+```bash
+# Show help
+./start_c.sh --help
+
+# Start all services (builds containers)
+./start_c.sh
+
+# Start with existing containers (skip build)
+./start_c.sh --skip-build
+
+# Start with debug output
+./start_c.sh --debug
+
+# Combine flags
+./start_c.sh --debug --skip-build
+```
+
+The script:
+- Builds Docker containers for all services
+- Starts PostgreSQL, Neo4j, MinIO, Redis, FastAPI, and Vite frontend
+- Performs comprehensive health checks
+- Provides color-coded logging
+- Handles graceful shutdown on Ctrl+C
+
+**Prerequisites:**
+- Docker and docker-compose installed
+- Environment variables configured in .env files
+
+**Services started:**
+- **FastAPI Backend**: http://localhost:8000
+- **Vite Frontend**: http://localhost:3000  
+- **MinIO Console**: http://localhost:9001
+- **PostgreSQL**: localhost:5433
+- **Neo4j**: localhost:7687
+- **Redis**: localhost:6379
+
+**Environment Files:**
+The script automatically sources variables from:
+- `.env` (main environment)
+- `.env.production` (production overrides)
+- `backend/.env` (backend-specific variables)
+
+**Required Variables:**
+```
+POSTGRES_DB, POSTGRES_USER, POSTGRES_PASSWORD
+NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD
+REDIS_URL
+S3_ACCESS_KEY, S3_SECRET_KEY, S3_BUCKET
+SECRET_KEY
+```
+
+---
+
 ## What This Is
 
 Humanitarian organisations produce and consume enormous volumes of documents — policy frameworks, field assessments, evaluation reports, situation reports, funding agreements, SOPs. This knowledge exists, but it is buried, siloed, and inaccessible at the moment it is most needed: when a proposal deadline is approaching, when a new staff member needs to understand a context, when a programme team needs to know what the evidence says about a specific intervention.
