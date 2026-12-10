@@ -1,7 +1,20 @@
 # Metamorph Database Schema & Data Model
 
 ## 1. Overview
-Metamorph uses polyglot persistence—PostgreSQL, Neo4j, MinIO, Redis, vector store—so all evidence, claims, entities, graph, and audit are stored with provenance and versioning. This doc contains the canonical relational schema, model conventions, and migration/version guidance.
+> **Status.** Sections 1–4 describe the shipped schema. Sections 5–7 describe a
+> *proposed* target schema (the `core.` / `knowledge.` / `review.` namespaces) that
+> the code has **not** adopted; the running system uses the `kb_*` tables defined in
+> `backend/app/models/sql/kb.py`. Where the two disagree, the model file is the
+> truth.
+
+Metamorph stores everything in **one PostgreSQL** per knowledge base: relational
+tables for the registry, chunks, entities, relationships, cards and audit; and
+pgvector for embeddings. The knowledge graph is relational
+(`kg_entities` / `kg_relationships`, traversed with a recursive CTE in
+`app/services/graph_store.py`), so there is no Neo4j, MinIO or Redis in the
+running stack. Provenance and versioning are columns and rows, not separate
+stores. This doc covers the relational schema, model conventions, and
+migration/version guidance.
 
 ## 2. PostgreSQL Logical Schema (Summary)
 
@@ -52,7 +65,11 @@ create table if not exists knowledge.claims (
 - Ontology versions are tracked in claims/facts metadata and graph materialization.
 - Extraction/pipeline versions are stored in extraction_json/provenance_json per record.
 
-## 5. Graph Schema (Neo4j)
+## 5. Graph Schema (proposed — implemented as relational tables)
+
+> The shipped implementation is `kg_entities` / `kg_relationships` in PostgreSQL,
+> with typed columns plus JSONB properties. The node and edge kinds below still
+> describe the intent.
 - **Entity**: all canonical + alias nodes
 - **Fact**: accepted facts (with provenance)
 - **Conflict**: contradiction links

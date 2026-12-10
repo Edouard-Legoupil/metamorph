@@ -25,8 +25,45 @@ Metamorph is an open-source, cloud-agnostic knowledge graph system, designed to 
 | 4 | Knowledge Graph – canonical entities, relationships, conflicts, timelines |
 | 5 | Wiki / Knowledge Cards – human-friendly, context-rich, editable pages |
 | 6 | Retrieval & Agent Context – hybrid retrieval, agent endpoints, context packs |
+| 7 | Framework Mapping – documents classified against versioned strategic vocabularies |
 
 _(see diagrams below)_
+
+### Layer 7 — framework mapping
+
+Layers 0–6 answer *what does the corpus assert*. Layer 7 answers a different
+question: *which documents are evidence for strategic objective X, and how
+strongly*. A **framework** is a versioned vocabulary (GCM objectives, the IOM
+Strategic Results Framework) imported from its published files and immutable once
+published. Scoring a document against it produces one row per (document,
+component) with:
+
+- a **score**, and a **band** derived from that score by code — never accepted from
+  the model, so the mapper, the API and a run diff cannot disagree about a
+  boundary;
+- the **passage** the score rests on, above a relevance threshold, verified
+  against the text the model actually read (`citation_check.quote_in_excerpt`). An
+  unverifiable quote keeps the score but marks it unverified;
+- the **run** that produced it, so a re-run is a new row and two runs can be
+  diffed by band transition rather than by delta alone.
+
+A framework component is deliberately **not** an ontology entity type. An entity
+is something the corpus talks about (Kakuma, WFP); a component is a dimension to
+classify a document along ("GCM objective 7"). Putting components in the graph
+would make every extraction query ambiguous about which it meant, and would let an
+ontology-bound extractor invent objectives — the exact failure that binding exists
+to prevent. See
+[iomeval §F1.1](../plans/2026-12-10-iomeval-alignment-implementation-plan.md).
+
+### Cross-cutting: document access
+
+Every fetch of a user-supplied URL passes through one module
+(`app/services/document_access.py`), which resolves PDF.js viewer URLs to the
+document they display, presents a Cloudflare Access service token when one is
+configured, and classifies a refusal into *challenge*, *access* or *throttled* so
+the remedy matches the cause. Outbound requests additionally pass the SSRF guard
+in `app/services/net_guard.py`, which checks every redirect hop. See
+[ADR-0002](../adr/0002-document-access-cloudflare-and-viewers.md).
 
 ---
 
@@ -233,20 +270,35 @@ flowchart LR
 ## 7. Repo Structure
 
 ```
-backend/
-frontend/
-infrastructure/
+backend/                  FastAPI service — app/ (api, core, db, models, services), tests/
+frontend/                 React + TypeScript SPA (Vite)
+mcp/
+  kb/                     per-instance read-only MCP server (19 tools)
+  wiki/                   wiki MCP server (7 tools)
+deploy/                   systemd units for the MCP servers
+infrastructure/           compose profiles, Kubernetes manifests
+scripts/                  backup, MCP sync, graph bootstrap
+registry/                 source catalogue (sources.yaml)
 docs/
-scripts/
+  guide/                  this document set
+    README.md             index
+    get-started.md        quickstart
+    ARCHITECTURE.md       this file
+    PIPELINE.md           ingest → extract → reconcile → curate
+    DATABASE.md           schema and migration ledger
+    CURATION.md           the review loop
+    API.md                HTTP, CLI and MCP surfaces
+    SECURITY.md           authn/authz, secrets, outbound policy
+    OPS.md                deployment, backup, troubleshooting
+    IMPLEMENTATION_BACKLOG.md   what is built, deferred, or weak
+    graph-vectorstore.md  graph and vector storage
+  adr/                    architecture decision records
+  ontology/               the UNHCR Knowledge Ontology
+  plans/                  alignment plans with per-item evidence
+  prompt/                 the specifications this was built from
+  promotion.html          single-page overview
 README.md
-ARCHITECTURE.md
-PIPELINE.md
-DATABASE.md
-CURATION.md
-API.md
-SECURITY.md
-OPS.md
-IMPLEMENTATION_BACKLOG.md
+DEPLOYMENT.md
 ```
 
 ---

@@ -1,234 +1,283 @@
-# 🚀 Get Started with Metamorph (Developer Quickstart)
+# Get started
 
-Welcome! This guide walks you through getting Metamorph running locally with a full knowledge pipeline—either with Docker containers (recommended) or without Docker, for native developer workflows, full hot-reload, and custom environments.
+Get Metamorph running locally, create a knowledge base, and ingest your first
+document.
 
----
-
-## 🛠️ Prerequisites
-- Computer: Linux, Mac, or Windows
-- Python 3.10+
-- Node.js 18+
-- Git
-- Docker Desktop (recommended for easiest setup)
-- (Optional): Poetry or pipenv for backend dependency management
+If you only read one thing: **the stack is one container.** The backend image
+builds the React bundle and serves it, and talks to PostgreSQL and a model
+endpoint on the host. There is no Neo4j, Redis, Celery, MinIO, Wiki.js or nginx
+in the default stack.
 
 ---
 
-## 🗄️ Quick Start with Docker (Recommended)
+## Prerequisites
 
-### 1. Clone the Repository
+| Need | Why |
+|---|---|
+| Podman or Docker with `compose` | To run the stack |
+| PostgreSQL 15+ with `pgvector` | Every knowledge base is its own database |
+| An OpenAI-compatible model endpoint (optional) | Narrative generation and framework mapping |
+| Python 3.11 + Node 18 (only for native development) | Tests, lint, frontend work |
+
+A model endpoint is genuinely optional: without one, extraction runs in rules
+mode, card sections are labelled `facts only`, and a mapping run fails with
+"model unavailable" rather than recording a zero.
+
+---
+
+## 1. Configure
+
 ```bash
-git clone https://github.com/edouard-legoupil/metamorph.git
-cd metamorph
+cp .env.example .env
 ```
 
-### 2. Start Services with Docker
-```bash
-# Start Neo4j and MinIO containers
-docker run -d -p 7687:7687 -p 7474:7474 -e NEO4J_AUTH=neo4j/password --name neo4j neo4j:5
-docker run -d -p 9000:9000 -p 9001:9001 -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin --name minio minio/minio server /data --console-address ":9001"
+The minimum:
+
+```env
+DATABASE_URL=postgresql+psycopg2://metamorph:change-me@127.0.0.1:5432/metamorph
+MCP_API_KEY=<a long random string>
+SECRET_KEY=<a different long random string>
 ```
 
-### 3. Create MinIO Bucket
-```bash
-# Install MinIO client and create bucket
-docker exec minio mc alias set local http://localhost:9000 minioadmin minioadmin
-docker exec minio mc mb local/metamorph-documents
+Optional, for generation and mapping:
+
+```env
+LLM_BASE_URL=http://127.0.0.1:8001/v1     # OpenAI-compatible
+EMBEDDING_VLLM_URL=http://127.0.0.1:8002  # embeddings
+VLLM_BASE_URL=http://127.0.0.1:8001
+RERANK_VLLM_URL=http://127.0.0.1:8006
 ```
 
-### 4. Install Backend Dependencies
+Generate the secrets rather than inventing them:
+
+```bash
+python -c 'import secrets; print(secrets.token_urlsafe(32))'
+```
+
+---
+
+## 2. Database privileges, once
+
+A knowledge base owns its own database, so the application role must be allowed to
+create them, and every new database inherits `pgvector` from `template1`:
+
+```bash
+psql -U parcimonie -d metamorph -c 'ALTER ROLE metamorph CREATEDB;'
+psql -U parcimonie -d template1 -c 'CREATE EXTENSION IF NOT EXISTS vector;'
+```
+
+Without `CREATEDB`, creating an instance fails at provisioning with a permission
+error rather than a vague 500.
+
+---
+
+## 3. Start
+
+```bash
+./start_c.sh              # build and start
+./start_c.sh --skip-build # reuse existing images
+./start_c.sh --logs       # follow logs after health checks pass
+./start_c.sh --help
+```
+
+The script builds the image, starts the stack, waits for `:8000`, checks
+`/health`, and prints the URLs.
+
+| Surface | URL |
+|---|---|
+| API + SPA | http://127.0.0.1:8000 |
+| Health | http://127.0.0.1:8000/health |
+| OpenAPI | http://127.0.0.1:8000/docs |
+
+Migrations run on boot. To run them explicitly:
+
+```bash
+python -m app.db.migrate status
+python -m app.db.migrate upgrade
+```
+
+---
+
+## 4. Create a knowledge base
+
+Two ways:
+
+**From the UI.** Open http://127.0.0.1:8000 → *Knowledge bases* → **New**, or use
+**Seed demo** to get an instance preloaded with a UNHCR ontology, six card
+templates and a handful of documents.
+
+**From the API.**
+
+```bash
+export KEY=<your MCP_API_KEY>
+
+# Demo instance (fastest path to something to look at)
+curl -s -X POST -H "X-API-Key: $KEY" \
+  http://127.0.0.1:8000/api/v1/kb/instances/seed-demo | head -40
+
+# Or an empty one
+curl -s -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"name":"My knowledge base","description":"First try"}' \
+  http://127.0.0.1:8000/api/v1/kb/instances
+```
+
+Each instance gets its own database (`kb_<slug>`) and its own MCP server on a
+loopback port. The payload includes `mcp_url`.
+
+---
+
+## 5. Add a source and ingest
+
+Inside the workspace (`/kb/<instance>`):
+
+1. **Configure → Reference sites** → add a URL. Set the crawl depth (0 = seed page
+   only), and a `Document hosts` allowlist if PDFs are served from a CDN or a data
+   subdomain.
+2. **Refresh discovery.** The request returns immediately with a run id; the crawl
+   continues in the background and the run log shows progress.
+3. **Manage → Candidate review.** Accept the documents you want. Each shows its
+   real title, type and text.
+4. **Ingest.** Chunks, embeds and extracts. The document's chunk list shows section
+   labels, and any label a human corrected is marked `human`.
+
+Discovery never ingests on its own — that separation is deliberate, so a crawl
+cannot silently fill the corpus.
+
+### Reaching a protected site
+
+If a site sits behind Cloudflare Access, give it a **service token** on the site
+row, or set `cfAccessClientId` / `cfAccessClientSecret` in `.env` to cover every
+site at once. If a run reports `blocked`, read the report's `block.kind`:
+`challenge` is bot management and no credential will help; `access` is the one a
+service token fixes. See [OPS.md](./OPS.md#troubleshooting).
+
+---
+
+## 6. Read the result
+
+- **Cards** (`/cards`) — curated prose with per-claim citations
+- **Search** (`/search`) — hybrid, and honest when the semantic arm is degraded
+- **Workspace → Cards** — history and discussion per card
+
+---
+
+## 7. Optional: map documents onto a framework
+
+This is the capability that answers *which documents are evidence for objective
+X*.
+
+```bash
+INSTANCE=<instance id>
+BASE=http://127.0.0.1:8000/api/v1/kb/instances/$INSTANCE
+
+# 1. Create a framework, add components, publish it
+FW=$(curl -s -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+     -d '{"name":"My framework"}' $BASE/frameworks | python3 -c 'import json,sys;print(json.load(sys.stdin)["framework"]["id"])')
+
+curl -s -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"components":[{"code":"WASH","title":"Water, sanitation and hygiene","description":"Water and sanitation services."}]}' \
+  $BASE/frameworks/$FW/components
+
+curl -s -X POST -H "X-API-Key: $KEY" $BASE/frameworks/$FW/publish
+
+# 2. Create and execute a run over one document
+RUN=$(curl -s -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+      -d "{\"framework_id\":\"$FW\",\"document_ids\":[\"<document id>\"]}" \
+      $BASE/mapping-runs | python3 -c 'import json,sys;print(json.load(sys.stdin)["run"]["id"])')
+
+curl -s -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"budget_tokens":6000}' $BASE/mapping-runs/$RUN/execute
+
+# 3. Read the scores, with the quoted passage and whether it verified
+curl -s -H "X-API-Key: $KEY" "$BASE/documents/<document id>/mappings"
+```
+
+A score above `PERIPHERAL` carries the passage it rests on, checked against the
+text the model actually read. An unverifiable quote keeps the score but marks it
+`verified: false`.
+
+---
+
+## 8. Run the tests
+
+```bash
+# Backend — 736 tests; provisions its own schema against DATABASE_URL
+cd backend
+python -m ruff check app tests
+python -m pytest tests
+
+# Frontend
+cd frontend
+npm install
+npm run typecheck && npm run test:unit && npm run build
+
+# MCP contract tests
+cd mcp
+python -m pytest kb/tests wiki/tests
+```
+
+A PostgreSQL `DATABASE_URL` is optional for the backend suite: when set, the
+schema is created once per session; without it, the SQLite-backed tests still run
+and the rest skip.
+
+---
+
+## Native development (hot reload)
+
+**Backend**
+
 ```bash
 cd backend
-uv venv --python 3.13
-source .venv/bin/activate
-uv pip install -r requirements.txt
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+export DATABASE_URL=postgresql+psycopg2://metamorph:change-me@127.0.0.1:5432/metamorph
+uvicorn app.main:app --reload --port 8000
 ```
 
-### 5. Start Backend Server
-```bash
-# From backend directory
-uvicorn app.main:app --reload
-```
+**Frontend**
 
-### 6. Install Frontend Dependencies
 ```bash
 cd frontend
 npm install
-npx playwright install  # Install browsers for testing
-```
-
-### 7. Build Frontend
-```bash
-npm run build
-```
-
-### 8. Start Frontend Development Server
-```bash
-npm run dev
-```
-
-### 9. Access the Application
-- **Backend API**: http://localhost:8000
-- **Frontend**: http://localhost:5173
-- **Neo4j Browser**: http://localhost:7474 (user: neo4j, password: password)
-- **MinIO Console**: http://localhost:9001 (user: minioadmin, password: minioadmin)
-
----
-
-## 🧪 Running Tests
-
-### Backend Tests
-```bash
-cd backend
-source .venv/bin/activate
-python -m pytest tests/unit/ -v --tb=short
-```
-
-**Expected Results:**
-- ✅ 35 tests passing (100% success)
-- ⚠️ Deprecation warnings (non-critical)
-- Tests cover: API endpoints, extraction, reconciliation, graph operations, ingestion, integration, edge cases
-
-### Frontend Tests
-```bash
-cd frontend
-npm test
-```
-
-**Note:** Playwright tests require browsers installed via `npx playwright install`
-
----
-
-## 🔧 Development Workflow
-
-### Backend Development
-```bash
-cd backend
-source .venv/bin/activate
-# Run with hot reload
-uvicorn app.main:app --reload
-```
-
-### Frontend Development
-```bash
-cd frontend
-npm run dev  # Hot reload at http://localhost:5173
-```
-
-### Common Commands
-```bash
-# Lint backend
-cd backend && source .venv/bin/activate && pylint app/
-
-# Format backend
-cd backend && source .venv/bin/activate && black app/
-
-# Lint frontend
-cd frontend && npm run lint
-
-# Format frontend
-cd frontend && npm run format
+npm run dev      # http://localhost:3000, proxying /api and /mcp to :8000
 ```
 
 ---
 
-## 🐳 Docker Alternative (Full Stack)
+## Key paths
 
-If you prefer Docker for everything:
-
-```bash
-# Build and start all services
-docker-compose -f docker-compose.open-source.yml up -d
-
-# Wait for services to initialize (check logs)
-docker-compose -f docker-compose.open-source.yml logs -f
-
-# Run backend tests inside container
-docker exec metamorph-api python -m pytest tests/unit/ -v
-```
+| Path | What |
+|---|---|
+| `backend/app/main.py` | App factory, middleware, SPA mount |
+| `backend/app/services/kb/` | The knowledge base — 30 modules |
+| `backend/app/services/document_access.py` | Cloudflare + PDF.js viewer resolution |
+| `backend/app/services/net_guard.py` | Outbound SSRF guard |
+| `backend/app/db/migrations.py` | The migration list |
+| `frontend/src/pages/kb/` | The workspace and its panels |
+| `mcp/kb/`, `mcp/wiki/` | The two MCP servers |
+| `deploy/` | systemd units for the MCP servers |
 
 ---
 
-## 📚 Key Files and Directories
+## Troubleshooting
 
-### Backend
-- `backend/app/main.py` - FastAPI application entry
-- `backend/app/services/` - Core business logic
-- `backend/tests/unit/` - Unit tests (35 tests)
-- `backend/requirements.txt` - Python dependencies
+| Symptom | Cause | Fix |
+|---|---|---|
+| `relation "kb_instances" does not exist` | Database never migrated | `python -m app.db.migrate upgrade`, or restart so `init_db()` runs |
+| Discovery reports `blocked` with `kind: challenge` | Cloudflare bot management | Not a credential problem — see [OPS.md](./OPS.md#troubleshooting) |
+| Discovery finds nothing, outcome `ok` | Seed page had no in-scope links | Check the site's `url_patterns` and document allowlist |
+| Cards say `facts only` | No reachable model endpoint | Set `LLM_BASE_URL`; facts are still correct |
+| Mapping run `failed: model unavailable` | No endpoint, or it refused | Check the endpoint; nothing was written |
+| Migration waits 30s then errors | Another process holds the advisory lock | Inspect `pg_locks` for the holder |
+| `pgvector` extension missing | `template1` lacks it | `CREATE EXTENSION vector;` in `template1` before creating instances |
 
-### Frontend
-- `frontend/src/` - React source code
-- `frontend/src/pages/` - Main page components
-- `frontend/tests/` - Playwright end-to-end tests
-- `frontend/package.json` - Node.js dependencies
-
-### Configuration
-- `.env.example` - Environment variables template
-- `docker-compose.yml` - Docker service definitions
-- `docker-compose.open-source.yml` - Full open-source stack
+More in [OPS.md](./OPS.md).
 
 ---
 
-## 🔍 Troubleshooting
+## Next
 
-### Common Issues
-
-**1. Pydantic Import Error**
-```
-ImportError: BaseSettings has been moved to pydantic-settings
-```
-**Fix:** Install pydantic-settings
-```bash
-pip install pydantic-settings
-```
-
-**2. Playwright Browser Missing**
-```
-Error: Executable doesn't exist at /home/user/.cache/ms-playwright/
-```
-**Fix:** Install browsers
-```bash
-npx playwright install
-```
-
-**3. Neo4j Connection Failed**
-```
-ServiceUnavailable: Couldn't connect to localhost:7687
-```
-**Fix:** Start Neo4j container
-```bash
-docker start <neo4j-container-id>
-```
-
-**4. MinIO Connection Failed**
-```
-EndpointConnectionError: Could not connect to localhost:9000
-```
-**Fix:** Start MinIO container and create bucket
-```bash
-docker start <minio-container-id>
-docker exec minio mc mb local/metamorph-documents
-```
-
----
-
-## 🎯 Next Steps
-
-1. **Explore the API**: http://localhost:8000/docs
-2. **Try the frontend**: http://localhost:5173
-3. **Run tests**: Verify everything works
-4. **Start developing**: Add new features or fix issues
-
----
-
-## 📞 Support
-
-- **Documentation**: See `/docs` directory
-- **Architecture**: `docs/guide/ARCHITECTURE.md`
-- **Ontology**: `docs/ontology/unhcr-knowledge-ontology.ttl`
-- **Issues**: Check GitHub issues for known problems
-
----
-
-🎉 **You're ready to go!** The Metamorph knowledge pipeline is now running locally.
+- [Architecture](./ARCHITECTURE.md) — how the layers fit, including framework mapping
+- [Curation](./CURATION.md) — the review loop and the audit trail
+- [API, CLI and MCP](./API.md) — every surface, including the 19 agent tools
+- [Backlog](./IMPLEMENTATION_BACKLOG.md) — what is built, deferred, or deliberately absent

@@ -1,0 +1,204 @@
+# Operations
+
+How the thing runs on a host, how to back it up, and what to check when a screen
+is empty.
+
+---
+
+## Topology
+
+Three systemd **user** units, each a Podman container:
+
+| Unit | Container | Serves |
+|---|---|---|
+| `metamorph.service` | `metamorph` | API + SPA on `127.0.0.1:8000` |
+| `metamorph-wiki-mcp.service` | `metamorph-wiki-mcp` | Wiki MCP on `127.0.0.1:8480/mcp` |
+| `metamorph-kb-mcp@<slug>.service` | `metamorph-kb-mcp-<slug>` | One knowledge base's MCP, on its own port |
+
+Plus `metamorph-kb-mcp-sync.path`, which watches `instances/*.env` and reconciles
+the templated units. The application never calls systemd: it writes a spec file
+and the path unit reacts.
+
+A reverse proxy (Caddy, nginx) in front of `:8000` is the edge; the units bind
+loopback only, so the proxy is the only public surface.
+
+### Unit files
+
+Canonical copies live in `deploy/`. Install them once:
+
+```bash
+cp deploy/metamorph-kb-mcp@.container ~/.config/containers/systemd/
+cp deploy/metamorph-kb-mcp-sync.service deploy/metamorph-kb-mcp-sync.path ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now metamorph-kb-mcp-sync.path
+```
+
+See [deploy/README.md](../../deploy/README.md) for the dependency layout.
+
+---
+
+## First run
+
+```bash
+cp .env.example .env        # then fill DATABASE_URL, MCP_API_KEY, SECRET_KEY
+./start_c.sh                # builds, starts, health-checks, prints URLs
+```
+
+`start_c.sh` also works with an already-running stack:
+
+```bash
+./start_c.sh --skip-build   # reuse images
+./start_c.sh --logs         # follow logs after health checks pass
+```
+
+Without a model endpoint the application still starts. Extraction falls back to
+rules mode, narrative sections are labelled `facts only`, and mapping runs fail
+with "model unavailable" rather than recording a zero. That is intentional: an
+empty knowledge base should not be mistaken for a healthy one.
+
+---
+
+## Schema
+
+```bash
+python -m app.db.migrate status             # current version, per database
+python -m app.db.migrate upgrade            # control + every instance
+python -m app.db.migrate upgrade --scope control
+```
+
+Migrations also run at boot (`init_db()`), under a transaction-scoped advisory
+lock keyed per database — so two workers starting at once serialise, and a stuck
+crawl in one knowledge base cannot stall another's startup. If a step's definition
+changed after it was applied, the run is refused with the version and name: add a
+new migration rather than editing a shipped one.
+
+### Adding a migration
+
+1. Append a `Migration(...)` to `backend/app/db/migrations.py` with the next version.
+2. Give it `scope="instance"` if it touches `kb_*` tables, `"control"` if it
+   touches the registry, `"both"` only if it genuinely applies to either.
+3. A statement step must be `IF NOT EXISTS`-safe. A callable step must be
+   idempotent and self-healing, because its body is not part of the checksum.
+4. Verify: `python -m app.db.migrate list`, then run it against a scratch database.
+
+---
+
+## Backup
+
+```bash
+./scripts/backup_metamorph_db.sh
+```
+
+A timestamped, gzipped `pg_dump` written through `podman exec` (no port, no
+password, no client install), with `--no-owner --no-acl` so it restores under any
+role, written to `.tmp` and moved on success so an interrupted dump never looks
+like a good backup.
+
+This exists because on 2026-12-09 the tables were found empty with no dump, no WAL
+archive and no snapshot — the rows were unrecoverable. Schedule it; the cheapest
+backup is the one that runs by itself.
+
+**Restore:**
+
+```bash
+zcat backup-<stamp>.sql.gz | podman exec -i parcimonie-pg psql -U metamorph -d metamorph
+```
+
+Per-instance databases (`kb_<slug>`) are separate databases and need their own
+dump — `pg_dump` does not cross databases.
+
+---
+
+## Troubleshooting
+
+### A workspace tab is empty or every request 404s
+
+Check the browser's request URL. A doubled prefix (`/api/v1/api/v1/…`) means the
+client resolved an already-absolute path — `src/pages/kb/kbApi.ts` is the only
+place that should build those URLs. CI has a test for it.
+
+### Discovery reports `blocked`
+
+The run report carries a `block` object with a `kind` and a remedy:
+
+| `kind` | Meaning | Fix |
+|---|---|---|
+| `challenge` | Cloudflare bot management (`cf-mitigated: challenge`) | Not solvable by a credential. Use a source that serves the document directly, or arrange an allowlisted route. |
+| `access` | An Access policy (`cf-mitigated: login`) | Configure the site's service token, or set `cfAccessClientId` / `cfAccessClientSecret` in the environment. |
+| `throttled` | `429`/`503` | Slow the crawl or retry later. |
+
+A `challenge` reported as a credential problem is the failure mode ADR-0002 exists
+to prevent — check the `kind` before changing credentials.
+
+### Discovery finds nothing but reports `ok`
+
+Look at `documents_queued` and `links_found` in the report. Zero of both means the
+seed page had no in-scope links (check the site's `url_patterns` and document
+allowlist). Non-zero queued but zero fetched means the time budget was reached —
+the run is resumable and the next one continues from its frontier.
+
+### Cards are labelled `facts only`
+
+The model endpoint is unreachable or returned an unparseable reply. The facts are
+still correct; only the prose is missing. Check `LLM_BASE_URL` and
+`GET /instances/{id}/llm-usage` for failed calls.
+
+### A mapping run is `failed`
+
+The run's `error` field names the reason, and the three causes are distinct:
+
+- `model unavailable` — no endpoint, or it refused the call.
+- `model returned unknown component code` — the reply named a component outside the
+  framework; the model misread the vocabulary, and nothing was written.
+- `model omitted N of M components` — a partial reply. Treated as failure, because
+  the skipped components would be indistinguishable from ones scored zero.
+
+### Ingestion is slow or runs out of memory
+
+`KB_EXTRACTION_MODE=rules` avoids model calls entirely. For large PDFs, OCR is
+bounded by `KB_OCR_MAX_PAGES`. `KB_EXTRACTION_MAX_CHARS` caps what is sent to a
+model.
+
+### The migration runner waits 30 seconds then errors
+
+Another process holds the advisory lock. Inspect `pg_locks` where
+`locktype = 'advisory'` and `pg_stat_activity` for the holder. The lock is
+transaction-scoped, so it is released on commit, rollback, or process death —
+a persistent hold means a live process is genuinely mid-migration.
+
+---
+
+## Health checks
+
+```bash
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8000/config.js        # runtime config the SPA reads
+curl -fsS http://127.0.0.1:8480/mcp -o /dev/null -w '%{http_code}\n'
+systemctl --user is-active metamorph.service metamorph-wiki-mcp.service
+```
+
+A knowledge base's MCP port is in `instances/<slug>.env` and in the instance
+payload (`mcp_port`, `mcp_url`).
+
+---
+
+## Upgrading
+
+```bash
+git pull
+podman build -f Dockerfile -t localhost/metamorph-backend:latest .
+systemctl --user restart metamorph.service
+```
+
+Migrations run on boot. Restart the MCP units too when `mcp/` changed — they are
+separate images and do not pick up backend changes:
+
+```bash
+podman build -f mcp/kb/Containerfile -t localhost/metamorph-kb-mcp:latest mcp/kb
+podman build -f mcp/wiki/Containerfile -t localhost/metamorph-wiki-mcp:latest mcp/wiki
+systemctl --user restart metamorph-wiki-mcp.service
+systemctl --user restart 'metamorph-kb-mcp@*'   # or list them explicitly
+```
+
+Roll back by retagging the previous image and restarting; keep a `pre-<date>` tag
+before each upgrade.

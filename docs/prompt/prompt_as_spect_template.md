@@ -1,6 +1,6 @@
 # Prompt as Specification Template
 
-> **Purpose:** Use this template to author **specific, bounded specifications** that extend AGENT.md without repeating it. 
+> **Purpose:** Use this template to author **specific, bounded specifications** that extend the project documentation without repeating it. 
 
 Each spec should capture **only the delta** — what's unique to this component, workflow, or feature.
 
@@ -10,7 +10,7 @@ Each spec should capture **only the delta** — what's unique to this component,
 
 Before drafting, confirm this spec does not conflict with:
 
-| AGENT.md Section | Verification Check | Status |
+| Project docs section | Verification Check | Status |
 |------------------|-------------------|--------|
 | § Architecture Principles (1-10) | Does this spec respect all 10 principles? | [ ] |
 | § Layer Definitions (0-6) | Which layer(s) does this touch? | L___ |
@@ -20,14 +20,14 @@ Before drafting, confirm this spec does not conflict with:
 | § Workflows (1-4) | Does this fit within or extend defined workflows? | [ ] |
 | § Security/Governance | Are audit/provenance requirements met? | [ ] |
 
-**If any check fails:** Revise spec or propose AGENT.md amendment via ADR.
+**If any check fails:** Revise spec or propose a documentation amendment via ADR.
 
 ---
 
 
 
 <provided_material>
-[AGENT.md](AGENT.md) defines: 
+[The project documentation](../guide/README.md) defines: 
 - [x] The system vision, layered architecture, and key landscape/pipeline diagrams.
 - [x] End-to-end knowledge pipeline, claim/evidence model, rules for provenance, agent context, and progressive QA.
 - [x] PostgreSQL, graph, and vector schema (DBA/operator reference).
@@ -38,7 +38,7 @@ Before drafting, confirm this spec does not conflict with:
 
 <markdown_specification>
 ## Overview
-[High-level description of what we're building - requirements not already implied by AGENT.md
+[High-level description of what we're building - requirements not already implied by the project documentation
 
 ## Core Features
 - Feature 1: Description

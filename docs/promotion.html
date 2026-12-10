@@ -1,0 +1,673 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Metamorph — Humanitarian Knowledge Pipeline</title>
+<meta name="description" content="Metamorph turns a humanitarian document library into a curated, queryable knowledge base — with claim-level provenance, framework mapping, and read-only agent access.">
+<meta name="color-scheme" content="light dark">
+<meta property="og:title" content="Metamorph — Humanitarian Knowledge Pipeline">
+<meta property="og:description" content="From document library to curated knowledge base: ontology-bound extraction, framework evidence mapping, human-curated cards, and read-only MCP access for agents.">
+<meta property="og:type" content="website">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 149 148'%3E%3Ccircle cx='74' cy='74' r='70' fill='%2312100e'/%3E%3Ccircle cx='74' cy='74' r='26' fill='%23f6f3ee'/%3E%3C/svg%3E">
+<style>
+  /* ---- tokens ------------------------------------------------------- */
+  :root {
+    --paper: #f6f3ee;
+    --paper-2: #ece7df;
+    --ink: #12100e;
+    --ink-2: #45403a;
+    --ink-3: #6f675e;
+    --rule: #d9d2c7;
+    --accent: #8a3b12;
+    --accent-2: #b4551f;
+    --measure: 68ch;
+    --pad: clamp(1.1rem, 4vw, 2.6rem);
+    --radius: 10px;
+    --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+    --serif: ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper: #100e0c;
+      --paper-2: #191613;
+      --ink: #f3efe8;
+      --ink-2: #c8c1b6;
+      --ink-3: #9b9389;
+      --rule: #2e2a25;
+      --accent: #e08a5a;
+      --accent-2: #f0a878;
+    }
+  }
+
+  /* ---- base --------------------------------------------------------- */
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 1.0625rem;
+    line-height: 1.65;
+    font-synthesis-weight: none;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent); text-underline-offset: .18em; text-decoration-thickness: 1px; }
+  a:hover { color: var(--accent-2); }
+  h1, h2, h3 { font-family: var(--serif); font-weight: 600; line-height: 1.15; letter-spacing: -.015em; text-wrap: balance; }
+  h1 { font-size: clamp(2.3rem, 6.2vw, 4.15rem); margin: 0 0 .6rem; }
+  h2 { font-size: clamp(1.5rem, 3.2vw, 2.05rem); margin: 0 0 1rem; }
+  h3 { font-size: 1.06rem; font-family: var(--sans); font-weight: 650; letter-spacing: 0; margin: 0 0 .45rem; }
+  p { margin: 0 0 1rem; }
+  ul { margin: 0; padding-left: 1.1rem; }
+  li { margin-bottom: .4rem; }
+  code, .mono { font-family: var(--mono); font-size: .88em; }
+  code { background: var(--paper-2); border: 1px solid var(--rule); border-radius: 4px; padding: .08em .35em; }
+  :focus-visible { outline: 2.5px solid var(--accent); outline-offset: 3px; border-radius: 3px; }
+
+  .wrap { width: min(1120px, 100%); margin-inline: auto; padding-inline: var(--pad); }
+  .measure { max-width: var(--measure); }
+  section { padding-block: clamp(2.6rem, 6vw, 4.6rem); border-top: 1px solid var(--rule); }
+  section:first-of-type { border-top: 0; }
+
+  .eyebrow {
+    font-family: var(--mono); font-size: .74rem; letter-spacing: .16em;
+    text-transform: uppercase; color: var(--ink-3); margin: 0 0 .9rem;
+    display: flex; align-items: center; gap: .65rem;
+  }
+  .eyebrow::after { content: ""; flex: 1; height: 1px; background: var(--rule); }
+
+  /* ---- hero --------------------------------------------------------- */
+  header.hero { padding-block: clamp(2.2rem, 5vw, 3.6rem) clamp(2.6rem, 6vw, 4.4rem); }
+  .topbar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: clamp(2rem, 5vw, 3.4rem); }
+  .brand { display: flex; align-items: center; gap: .7rem; font-weight: 650; letter-spacing: .01em; }
+  .brand svg { width: 30px; height: 30px; display: block; }
+  .brand .brand-name { font-family: var(--serif); font-size: 1.22rem; }
+  .topbar nav { display: flex; gap: 1.15rem; font-size: .91rem; }
+  .topbar nav a { color: var(--ink-2); text-decoration: none; }
+  .topbar nav a:hover { color: var(--accent); text-decoration: underline; }
+
+  .lede { font-size: clamp(1.13rem, 2.1vw, 1.34rem); color: var(--ink-2); max-width: 46ch; margin: 0 0 1.9rem; text-wrap: pretty; }
+  .hero-actions { display: flex; flex-wrap: wrap; gap: .7rem; margin-bottom: 2.2rem; }
+  .btn {
+    display: inline-block; padding: .62rem 1.15rem; border-radius: 999px;
+    font-weight: 600; font-size: .94rem; text-decoration: none; border: 1px solid transparent;
+    transition: background .15s ease, color .15s ease, border-color .15s ease;
+  }
+  .btn-primary { background: var(--ink); color: var(--paper); }
+  .btn-primary:hover { background: var(--accent); color: #fff; }
+  .btn-ghost { border-color: var(--rule); color: var(--ink-2); }
+  .btn-ghost:hover { border-color: var(--ink-3); color: var(--ink); }
+
+  .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 1px; background: var(--rule); border: 1px solid var(--rule); border-radius: var(--radius); overflow: hidden; }
+  .fact { background: var(--paper); padding: 1rem 1.1rem; }
+  .fact dt { font-family: var(--mono); font-size: .7rem; letter-spacing: .1em; text-transform: uppercase; color: var(--ink-3); margin-bottom: .28rem; }
+  .fact dd { margin: 0; font-size: 1.02rem; font-weight: 600; }
+
+  /* ---- grids -------------------------------------------------------- */
+  .grid { display: grid; gap: clamp(1.1rem, 2.6vw, 1.9rem); }
+  .grid-2 { grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); }
+  .grid-3 { grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr)); }
+
+  .card {
+    background: var(--paper); border: 1px solid var(--rule); border-radius: var(--radius);
+    padding: clamp(1.1rem, 2.4vw, 1.5rem);
+  }
+  .card--tint { background: var(--paper-2); }
+  .card p:last-child { margin-bottom: 0; }
+  .card .num {
+    font-family: var(--mono); font-size: .74rem; color: var(--accent);
+    letter-spacing: .08em; display: block; margin-bottom: .5rem;
+  }
+  .card p { color: var(--ink-2); font-size: .97rem; }
+
+  /* ---- pipeline ----------------------------------------------------- */
+  .pipeline { display: grid; gap: .75rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 168px), 1fr)); margin-top: 1.6rem; }
+  .stage { position: relative; background: var(--paper-2); border: 1px solid var(--rule); border-radius: var(--radius); padding: 1rem 1rem 1.1rem; }
+  .stage .step { font-family: var(--mono); font-size: .68rem; letter-spacing: .12em; text-transform: uppercase; color: var(--ink-3); }
+  .stage h3 { margin: .3rem 0 .35rem; font-size: 1rem; }
+  .stage p { margin: 0; font-size: .88rem; color: var(--ink-2); }
+
+  /* ---- mapping table ------------------------------------------------ */
+  .bands { width: 100%; border-collapse: collapse; font-size: .93rem; margin-top: 1.1rem; }
+  .bands th, .bands td { text-align: left; padding: .55rem .7rem; border-bottom: 1px solid var(--rule); vertical-align: top; }
+  .bands th { font-family: var(--mono); font-size: .7rem; letter-spacing: .1em; text-transform: uppercase; color: var(--ink-3); font-weight: 500; }
+  .bands tr:last-child td { border-bottom: 0; }
+  .swatch { display: inline-block; width: .62rem; height: .62rem; border-radius: 2px; margin-right: .45rem; vertical-align: baseline; }
+  .b1 { background: var(--rule); }
+  .b2 { background: var(--ink-3); }
+  .b3 { background: var(--accent); }
+  .b4 { background: var(--ink); }
+  .bands td:last-child { color: var(--ink-2); }
+
+  /* ---- quote -------------------------------------------------------- */
+  blockquote {
+    margin: 0; padding: 1.3rem 1.4rem; border-left: 3px solid var(--accent);
+    background: var(--paper-2); border-radius: 0 var(--radius) var(--radius) 0;
+    font-family: var(--serif); font-size: 1.1rem; line-height: 1.5; color: var(--ink);
+  }
+  blockquote p:last-child { margin-bottom: 0; }
+  blockquote .attrib { display: block; margin-top: .7rem; font-family: var(--sans); font-size: .85rem; color: var(--ink-3); }
+
+  /* ---- agent block --------------------------------------------------- */
+  .tools { display: flex; flex-wrap: wrap; gap: .42rem; margin-top: 1rem; list-style: none; padding: 0; }
+  .tools li { margin: 0; font-family: var(--mono); font-size: .8rem; background: var(--paper); border: 1px solid var(--rule); border-radius: 999px; padding: .22rem .66rem; color: var(--ink-2); }
+  .tools li.hl { border-color: var(--accent); color: var(--accent); }
+
+  .note { font-size: .9rem; color: var(--ink-3); border-left: 2px solid var(--rule); padding-left: .9rem; }
+
+  /* ---- footer ------------------------------------------------------- */
+  footer { border-top: 1px solid var(--rule); padding-block: 2.4rem 3rem; color: var(--ink-3); font-size: .9rem; }
+  footer .cols { display: flex; flex-wrap: wrap; gap: 2rem; justify-content: space-between; }
+  footer ul { list-style: none; padding: 0; }
+  footer h3 { font-size: .76rem; font-family: var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--ink-3); margin-bottom: .6rem; }
+  footer li { margin-bottom: .3rem; }
+  footer a { color: var(--ink-2); text-decoration: none; }
+  footer a:hover { color: var(--accent); text-decoration: underline; }
+  footer .fine { margin-top: 2rem; padding-top: 1.2rem; border-top: 1px solid var(--rule); font-size: .82rem; }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+  }
+  @media print {
+    body { background: #fff; color: #000; }
+    .topbar nav, .hero-actions { display: none; }
+    section { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <div class="topbar">
+      <span class="brand">
+        <svg viewBox="0 0 149.12 147.84" role="img" aria-label="Metamorph mark" focusable="false">
+          <g fill="currentColor">
+            <path d="m71.72 135.54c-4.38-1.45-7.49-4.56-8.82-8.83-1.95-6.26 1.28-13.27 7.24-15.74l1.74-.72.03-21.94c.01-12.07.06-22.27.11-22.66.15-1.38-.33-.7-1.39 1.92-.58 1.45-1.95 4.37-3.04 6.48-4.97 11.58-14.14 22.29-27.09 32.02l-3.83 2.88-.01 3.32c0 3.06-.09 3.49-1.03 5.47-3.98 8.4-14.24 10.45-20.93 4.19-2.92-2.73-4.32-6.24-4.05-10.15.31-4.37 2.33-7.91 5.78-10.15 2.72-1.76 4.85-2.32 8.07-2.12 2.84.18 4.7.84 7.03 2.51l1.42 1.02 3.13-2.34c8.52-6.37 18.79-19.42 25.26-35.01 3.06-7.36 5.14-15.6 6.58-26.02l.18-1.3-1.93-.92c-2.24-1.07-4.97-3.78-5.88-5.83-.73-1.66-.83-1.66-5.27-.38-13.13 3.78-25 12.56-32.44 23.98-2.07 3.18-4.64 8.19-5.84 11.36-2.99 7.95-4.31 18.26-3.34 26.08.19 1.5.37 2.98.4 3.29.05.44-.48.75-2.3 1.37-1.3.44-2.77 1.02-3.28 1.28-.51.26-.92.44-.92.39 0-.05-.15-.95-.33-2.01-.68-4.07-.97-11.19-.67-15.28.4-5.42 1.34-10.17 3.03-15.32 7.14-21.7 25.14-38.07 47.39-43.09l2.29-.52.53-1.66c1.08-3.4 3.81-6.33 7.38-7.94 1.31-.59 2.18-.72 4.95-.74 3.03-.02 3.55.07 5.26.87 3.67 1.72 6.01 4.29 7.12 7.82l.53 1.68 2.42.53c4.07.88 9.9 2.95 13.98 4.95 6.96 3.41 12.26 7.24 17.89 12.94 9.62 9.73 15.76 22.01 17.95 35.89.89 5.65.69 16.18-.4 20.81l-.16.69-1.65-.72c-.91-.4-2.38-.96-3.26-1.25l-1.61-.53.39-2.96c2.17-16.51-3.75-34.2-15.54-46.41-5.18-5.36-10.63-9.38-16.83-12.41-3.54-1.73-10.18-4.04-12.36-4.31l-1.4-.17-.75 1.63c-.96 2.09-3.5 4.57-5.8 5.69l-1.81.87.42 3.36c3.21 25.4 16.05 47.32 36.8 62.84l3.27 2.44 1.92-1.24c7.58-4.9 17.25-1.52 19.87 6.94 2.35 7.61-2.39 15.27-10.37 16.74-5.26.97-11-1.87-13.59-6.72-1.28-2.4-1.88-5.72-1.43-7.96l.32-1.64-2.11-1.44c-8.77-6.47-21.45-21.7-28.13-36.96-1.1-2.52-2.08-4.59-2.17-4.59-.09 0-.12 10.2-.08 22.66l.08 22.66 1.84.75c2.61 1.07 5.78 4.3 6.75 6.88 2.56 6.76-.23 13.9-6.6 16.89-1.84.86-2.58 1.02-5.04 1.1-1.77.05-3.38-.08-4.16-.33zm6.4-7.17c2.13-1.05 3.36-3 3.36-5.32 0-2.62-1.25-4.54-3.68-5.67-4.1-1.9-8.79 1.44-8.41 5.99.37 4.42 4.78 6.95 8.73 5zm-53.2-8.71c1.93-1.32 2.64-2.71 2.64-5.13 0-1.78-.14-2.34-.88-3.46-1.12-1.69-2.91-2.62-5.04-2.62-3.49 0-6.08 2.52-6.08 5.91 0 2.53 1.42 4.74 3.73 5.81 1.4.65 4.32.38 5.63-.51zm107.7-.09c3.39-2.24 3.48-7.53.18-10.05-.95-.72-1.56-.91-3.28-1-1.9-.1-2.27-.01-3.59.84-4.1 2.63-3.64 8.55.83 10.67 1.77.84 4.19.65 5.86-.46zm-54.09-92.75c2.1-1.7 2.5-2.48 2.5-4.88 0-1.82-.14-2.37-.88-3.49-1.73-2.61-5.36-3.43-8.1-1.83-1.58.93-3.02 3.45-3.01 5.27.01 2.3 1.86 4.95 3.99 5.73 1.72.63 4.18.27 5.5-.8z"/>
+          </g>
+        </svg>
+        <span class="brand-name">Metamorph</span>
+      </span>
+      <nav aria-label="Sections">
+        <a href="#what">What it does</a>
+        <a href="#mapping">Mapping</a>
+        <a href="#trust">Trust</a>
+        <a href="#agents">Agents</a>
+      </nav>
+    </div>
+
+    <p class="eyebrow">Humanitarian knowledge pipeline</p>
+    <h1>Your document library, turned into evidence you can stand behind.</h1>
+    <p class="lede">
+      Metamorph ingests the reports an organisation already owns, extracts
+      ontology-bound facts, classifies each document against strategic
+      frameworks, and lets curators turn that into knowledge cards with
+      per-claim citations — readable by people, queryable by agents.
+    </p>
+    <div class="hero-actions">
+      <a class="btn btn-primary" href="#what">See how it works</a>
+      <a class="btn btn-ghost" href="#trust">Why you can trust a claim</a>
+    </div>
+
+    <dl class="facts">
+      <div class="fact"><dt>Corpus</dt><dd>HTML, PDF, Office, OCR</dd></div>
+      <div class="fact"><dt>Evidence</dt><dd>Per-claim, verified</dd></div>
+      <div class="fact"><dt>Isolation</dt><dd>One database per base</dd></div>
+      <div class="fact"><dt>Agents</dt><dd>19 read-only MCP tools</dd></div>
+      <div class="fact"><dt>Tests</dt><dd>736 green</dd></div>
+    </dl>
+  </div>
+</header>
+
+<main>
+
+  <section id="what">
+    <div class="wrap">
+      <p class="eyebrow">The problem</p>
+      <div class="grid grid-2">
+        <div>
+          <h2>The knowledge exists. It is just not reachable when it matters.</h2>
+          <p class="measure">
+            Humanitarian organisations produce enormous volumes of documents —
+            policy frameworks, field assessments, evaluation reports, situation
+            reports, funding agreements, SOPs. That knowledge sits in shared
+            drives and half-indexed portals, and it is unavailable at exactly the
+            moment it is needed: a proposal deadline, a new staff member's first
+            week, a programme decision that turns on what the evidence says.
+          </p>
+        </div>
+        <div>
+          <blockquote>
+            <p>
+              A search box finds documents. It does not tell you which of them
+              are evidence for the objective you are writing against — or how
+              strongly.
+            </p>
+            <span class="attrib">The gap Metamorph closes</span>
+          </blockquote>
+        </div>
+      </div>
+
+      <p class="eyebrow" style="margin-top:3rem">What it does</p>
+      <div class="grid grid-3">
+        <article class="card">
+          <span class="num">01 — Ingest</span>
+          <h3>Collect what you already own</h3>
+          <p>
+            Declare a reference site and Metamorph crawls it: <code>robots.txt</code>
+            respected, sitemaps read, requests paced. Documents are collected
+            however a page references them and at any depth, so a PDF three pages
+            in is still found. Scans are OCR'd. Each document is stored with its
+            real metadata and a content hash, so a changed page becomes a new
+            version and an unchanged one is a duplicate.
+          </p>
+        </article>
+        <article class="card">
+          <span class="num">02 — Extract</span>
+          <h3>Facts, against a closed vocabulary</h3>
+          <p>
+            Documents are chunked, embedded, and decomposed into ontology-bound
+            facts. A label the ontology does not recognise becomes an
+            <em>unmapped signal</em> for a curator — never an invented graph node.
+            Deterministic rules run by default, so the pipeline works without a
+            model server; a model is an enhancement, not a dependency.
+          </p>
+        </article>
+        <article class="card">
+          <span class="num">03 — Classify</span>
+          <h3>Which documents are the evidence</h3>
+          <p>
+            Each document is scored against a versioned strategic framework —
+            GCM objectives, a results framework, your own taxonomy. Every score
+            carries a relevance band and, above a threshold, the passage it rests
+            on. This is the question a search box cannot answer.
+          </p>
+        </article>
+        <article class="card">
+          <span class="num">04 — Curate</span>
+          <h3>Cards a person signs off</h3>
+          <p>
+            The curated layer is a wiki of knowledge cards built from six
+            templates. Prose with per-claim citations, a diff-style history and
+            section-anchored discussion. The graph proposes; a person approves,
+            and every decision is audited.
+          </p>
+        </article>
+        <article class="card">
+          <span class="num">05 — Serve</span>
+          <h3>Hybrid search, honest about itself</h3>
+          <p>
+            Lexical and semantic retrieval, fused by reciprocal rank. The answer
+            says which retriever found each hit and whether the semantic arm was
+            degraded — so an empty result reads as “nothing here”, not “unknown”.
+          </p>
+        </article>
+        <article class="card card--tint">
+          <span class="num">06 — Expose</span>
+          <h3>An agent surface, read-only</h3>
+          <p>
+            Every knowledge base is also an MCP server. An agent can search, read
+            cards, traverse the graph and ask for a component's evidence —
+            without any write access, by construction rather than by policy.
+          </p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section id="pipeline">
+    <div class="wrap">
+      <p class="eyebrow">Pipeline</p>
+      <h2>Six stages, and a failure at any of them is reported as a failure</h2>
+      <p class="measure">
+        The design rule running through all of it: an unreachable model, an
+        unparseable reply, a site that refuses us — each is recorded with its
+        reason. None becomes a zero, an empty list, or a silently missing
+        document, because all three read as <em>“there is nothing here”</em> and
+        would be wrong.
+      </p>
+      <div class="pipeline">
+        <div class="stage"><span class="step">Discover</span><h3>Fetch</h3><p>Paced crawl, sitemaps, resumable in chunks.</p></div>
+        <div class="stage"><span class="step">Parse</span><h3>Text</h3><p>HTML, PDF, Office, OCR for scans.</p></div>
+        <div class="stage"><span class="step">Chunk</span><h3>Section</h3><p>Labelled by heading, correctable by a human.</p></div>
+        <div class="stage"><span class="step">Extract</span><h3>Facts</h3><p>Ontology-bound, with unmapped signals kept.</p></div>
+        <div class="stage"><span class="step">Map</span><h3>Evidence</h3><p>Scored against a framework, with quotes.</p></div>
+        <div class="stage"><span class="step">Curate</span><h3>Cards</h3><p>Cited prose, versioned, approved, expiring.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="mapping">
+    <div class="wrap">
+      <p class="eyebrow">The differentiator</p>
+      <div class="grid grid-2">
+        <div>
+          <h2>Which of our documents are evidence for objective&nbsp;X?</h2>
+          <p class="measure">
+            A framework is a versioned vocabulary imported from its published
+            files and immutable once published — a reworded objective becomes a
+            new version, never a silent edit, because a score must stay
+            attributable to the wording it was computed against.
+          </p>
+          <p class="measure">
+            A score is not a bare float. The band is derived from the score
+            <em>by code</em>, never accepted from the model, so the scorer, the
+            API and a run diff cannot disagree about a boundary. Above
+            <code>PERIPHERAL</code>, the model must quote the passage the score
+            rests on — and that quote is checked against the text it actually
+            read.
+          </p>
+          <p class="measure">
+            Comparing two runs reports <strong>band transitions</strong> first.
+            A move from 0.65 to 0.66 is one hundredth of a point and also the
+            difference between “peripheral” and “worth an expert's time” — the
+            second is what a reviewer needs to see.
+          </p>
+        </div>
+        <div>
+          <table class="bands">
+            <caption class="note" style="text-align:left; margin-bottom:.6rem">
+              Four bands, one definition, imported everywhere.
+            </caption>
+            <thead>
+              <tr><th scope="col">Band</th><th scope="col">Score</th><th scope="col">What it means</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="swatch b1"></span>Not relevant</td>
+                <td class="mono">0.00–0.33</td>
+                <td>Theme absent, or passing context only.</td>
+              </tr>
+              <tr>
+                <td><span class="swatch b2"></span>Peripheral</td>
+                <td class="mono">0.34–0.65</td>
+                <td>Related content, no dedicated analysis.</td>
+              </tr>
+              <tr>
+                <td><span class="swatch b3"></span>Relevant</td>
+                <td class="mono">0.66–0.83</td>
+                <td>A substantive section and findings, not the focus.</td>
+              </tr>
+              <tr>
+                <td><span class="swatch b4"></span>Fundamental</td>
+                <td class="mono">0.84–1.00</td>
+                <td>Primary subject; essential evidence for a synthesis.</td>
+              </tr>
+            </tbody>
+          </table>
+          <p class="note" style="margin-top:1.1rem">
+            A score whose quote cannot be found in the source keeps the score but
+            is marked unverified, and the run counts how many. Coverage is kept;
+            trust is not overstated.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="trust">
+    <div class="wrap">
+      <p class="eyebrow">Trust</p>
+      <h2>Four principles, enforced rather than asserted</h2>
+      <div class="grid grid-2" style="margin-top:1.6rem">
+        <article class="card">
+          <h3>Human judgement is not optional</h3>
+          <p>
+            The system drafts, alerts and flags. It does not replace the
+            judgement required to read a political context, assess a partner, or
+            decide whether evidence transfers between settings. Nothing reaches
+            a card without a person approving it.
+          </p>
+        </article>
+        <article class="card">
+          <h3>Every claim is traceable</h3>
+          <p>
+            No figure enters a card without a source. The graph stores
+            provenance for every fact — the document, the date, the curator. A
+            mapping score carries the passage it rests on, verified against the
+            text the model actually read.
+          </p>
+        </article>
+        <article class="card">
+          <h3>Expiry is a feature</h3>
+          <p>
+            A six-month-old field-context card is not a current one. Cards carry
+            a validity period, expire to draft automatically, and cannot be used
+            downstream while expired.
+          </p>
+        </article>
+        <article class="card">
+          <h3>Honesty over presentation</h3>
+          <p>
+            Cards surface compliance issues, evidence gaps and contested
+            findings. Proposals that hide problems lose donor trust; proposals
+            that name them and explain mitigations build it.
+          </p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section id="cards">
+    <div class="wrap">
+      <p class="eyebrow">The curated output</p>
+      <h2>Six card types, each answering one question</h2>
+      <div class="grid grid-3" style="margin-top:1.5rem">
+        <article class="card"><span class="num">KC-1</span><h3>Donor intelligence</h3><p>Who is this funder, how do they think, what does the current instrument require.</p></article>
+        <article class="card"><span class="num">KC-2</span><h3>Field context</h3><p>What is the situation, who is affected, what are the needs and risks.</p></article>
+        <article class="card"><span class="num">KC-3</span><h3>Outcome evidence</h3><p>What interventions work, at what cost, measured how, implemented how.</p></article>
+        <article class="card"><span class="num">KC-4</span><h3>Partner capacity</h3><p>Can this partner deliver, at this scale, with acceptable risk.</p></article>
+        <article class="card"><span class="num">KC-5</span><h3>Institutional track record</h3><p>Why this organisation — credibility, past performance, relationship capital.</p></article>
+        <article class="card"><span class="num">KC-6</span><h3>Crisis political economy</h3><p>Why this crisis, why now, what is the strategic framing.</p></article>
+      </div>
+      <p class="note" style="margin-top:1.5rem">
+        Read in a defined order: field context first to establish the situation,
+        outcome evidence to select and justify interventions, partner and track
+        record to ground the case, and the donor card last — because it sets the
+        tone and framing for the whole document.
+      </p>
+    </div>
+  </section>
+
+  <section id="agents">
+    <div class="wrap">
+      <p class="eyebrow">For agents</p>
+      <div class="grid grid-2">
+        <div>
+          <h2>Read-only by construction, not by promise</h2>
+          <p class="measure">
+            Each knowledge base runs its own MCP server. One process, one
+            database, no parameter that selects another. Every query is a
+            <code>SELECT</code> on a connection opened <code>readonly=True</code>,
+            and a contract test asserts the query module contains no write verb.
+          </p>
+          <p class="measure">
+            A curator's decisions reach the system through the review queue,
+            where they are attributed to a person — so an agent can propose but
+            never quietly change the record.
+          </p>
+          <p class="measure">
+            Tool descriptions carry the interpretation rather than assuming it:
+            an unverified quote is a lead and not a fact, and an empty result
+            means nothing scored above the band — widen it or ingest more, rather
+            than reading the empty answer as certainty.
+          </p>
+        </div>
+        <div>
+          <p class="eyebrow" style="margin-bottom:.4rem">19 tools on the KB server</p>
+          <ul class="tools">
+            <li>kb_info</li><li>kb_coverage</li><li>kb_statuses</li>
+            <li>kb_citation_health</li><li>kb_search</li><li>kb_list_cards</li>
+            <li>kb_get_card</li><li>kb_find_entity</li><li>kb_get_entity</li>
+            <li>kb_list_entities</li><li>kb_related_entities</li><li>kb_registry</li>
+            <li>kb_pending_suggestions</li><li>kb_ontology</li><li>kb_relations</li>
+            <li class="hl">kb_list_frameworks</li>
+            <li class="hl">kb_framework_components</li>
+            <li class="hl">kb_document_mappings</li>
+            <li class="hl">kb_component_documents</li>
+          </ul>
+          <p class="eyebrow" style="margin-top:1.5rem; margin-bottom:.4rem">7 more on the wiki server</p>
+          <ul class="tools">
+            <li>wiki_search</li><li>wiki_list_cards</li><li>wiki_get_card</li>
+            <li>wiki_get_block</li><li>wiki_graph</li><li>wiki_sources</li><li>wiki_stats</li>
+          </ul>
+          <p class="note" style="margin-top:1.2rem">
+            Highlighted tools answer the framework question: which documents are
+            evidence for this component, and how strongly.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="built">
+    <div class="wrap">
+      <p class="eyebrow">Under the hood</p>
+      <div class="grid grid-3">
+        <article class="card">
+          <h3>One database per knowledge base</h3>
+          <p>
+            Tenancy is a database, not a nullable column. A missing
+            <code>WHERE instance_id</code> is a bug caught in review, not a
+            cross-tenant leak that stays invisible.
+          </p>
+        </article>
+        <article class="card">
+          <h3>PostgreSQL all the way down</h3>
+          <p>
+            The graph is relational with a recursive CTE for traversal; the
+            vector index is pgvector. No Neo4j, no separate search cluster to
+            keep alive.
+          </p>
+        </article>
+        <article class="card">
+          <h3>Schema through a ledger</h3>
+          <p>
+            Ordered, checksummed migrations under a transaction-scoped advisory
+            lock keyed per database. A step whose definition changed after it
+            shipped is refused, not silently re-run.
+          </p>
+        </article>
+        <article class="card">
+          <h3>SSRF guarded on every hop</h3>
+          <p>
+            Redirects are followed by the guard, so a public host that
+            <code>302</code>s to a cloud metadata address is refused at the
+            second hop. Link-local can never be allowlisted.
+          </p>
+        </article>
+        <article class="card">
+          <h3>One seam for every model call</h3>
+          <p>
+            Usage and cost are recorded per instance, the model is chosen per
+            instance, and tests replay real responses instead of stubbing them —
+            so a changed prompt fails CI rather than drifting.
+          </p>
+        </article>
+        <article class="card">
+          <h3>French and Spanish, not just English</h3>
+          <p>
+            Corpora are multilingual. One shared instruction governs every model
+            call that reads a document, and French/Spanish definition forms are
+            recognised by the deterministic pass.
+          </p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section id="start">
+    <div class="wrap">
+      <p class="eyebrow">Get started</p>
+      <div class="grid grid-2">
+        <div>
+          <h2>One command on a host with PostgreSQL</h2>
+          <p class="measure">
+            The stack is deliberately small: the backend image builds the React
+            bundle and serves it, and reads PostgreSQL and a model endpoint from
+            the host. No Redis, Celery, MinIO, Wiki.js or nginx to operate.
+          </p>
+          <pre style="background:var(--paper-2);border:1px solid var(--rule);border-radius:var(--radius);padding:1rem;overflow-x:auto;font-family:var(--mono);font-size:.86rem;line-height:1.7"><code>./start_c.sh              # build and start
+./start_c.sh --skip-build # reuse images
+./start_c.sh --help</code></pre>
+          <p class="note" style="margin-top:1rem">
+            API and SPA on <code>127.0.0.1:8000</code> · health at
+            <code>/health</code> · OpenAPI at <code>/docs</code>. Without a model
+            endpoint the application still starts; narrative sections are
+            labelled “facts only” rather than failing.
+          </p>
+        </div>
+        <div>
+          <h2>What you can check for yourself</h2>
+          <ul class="measure">
+            <li>The full backend suite, the frontend type check and both MCP
+              contract suites run in CI on every push — <strong>736 backend
+              tests</strong>, green.</li>
+            <li>A mapping run against a real report, with the quoted passage and
+              whether it verified, is reproducible end to end.</li>
+            <li>The authorization matrix is code, and the tests assert every
+              cell of it.</li>
+            <li>What is <em>not</em> built is written down: a gold set for mapping
+              accuracy and threshold calibration are deferred, and no accuracy
+              number is displayed anywhere while they are.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="cols">
+      <div>
+        <span class="brand">
+          <svg viewBox="0 0 149.12 147.84" aria-hidden="true" focusable="false" style="width:26px;height:26px">
+            <g fill="currentColor"><path d="m71.72 135.54c-4.38-1.45-7.49-4.56-8.82-8.83-1.95-6.26 1.28-13.27 7.24-15.74l1.74-.72.03-21.94c.01-12.07.06-22.27.11-22.66.15-1.38-.33-.7-1.39 1.92-.58 1.45-1.95 4.37-3.04 6.48-4.97 11.58-14.14 22.29-27.09 32.02l-3.83 2.88-.01 3.32c0 3.06-.09 3.49-1.03 5.47-3.98 8.4-14.24 10.45-20.93 4.19-2.92-2.73-4.32-6.24-4.05-10.15.31-4.37 2.33-7.91 5.78-10.15 2.72-1.76 4.85-2.32 8.07-2.12 2.84.18 4.7.84 7.03 2.51l1.42 1.02 3.13-2.34c8.52-6.37 18.79-19.42 25.26-35.01 3.06-7.36 5.14-15.6 6.58-26.02l.18-1.3-1.93-.92c-2.24-1.07-4.97-3.78-5.88-5.83-.73-1.66-.83-1.66-5.27-.38-13.13 3.78-25 12.56-32.44 23.98-2.07 3.18-4.64 8.19-5.84 11.36-2.99 7.95-4.31 18.26-3.34 26.08.19 1.5.37 2.98.4 3.29.05.44-.48.75-2.3 1.37-1.3.44-2.77 1.02-3.28 1.28-.51.26-.92.44-.92.39 0-.05-.15-.95-.33-2.01-.68-4.07-.97-11.19-.67-15.28.4-5.42 1.34-10.17 3.03-15.32 7.14-21.7 25.14-38.07 47.39-43.09l2.29-.52.53-1.66c1.08-3.4 3.81-6.33 7.38-7.94 1.31-.59 2.18-.72 4.95-.74 3.03-.02 3.55.07 5.26.87 3.67 1.72 6.01 4.29 7.12 7.82l.53 1.68 2.42.53c4.07.88 9.9 2.95 13.98 4.95 6.96 3.41 12.26 7.24 17.89 12.94 9.62 9.73 15.76 22.01 17.95 35.89.89 5.65.69 16.18-.4 20.81l-.16.69-1.65-.72c-.91-.4-2.38-.96-3.26-1.25l-1.61-.53.39-2.96c2.17-16.51-3.75-34.2-15.54-46.41-5.18-5.36-10.63-9.38-16.83-12.41-3.54-1.73-10.18-4.04-12.36-4.31l-1.4-.17-.75 1.63c-.96 2.09-3.5 4.57-5.8 5.69l-1.81.87.42 3.36c3.21 25.4 16.05 47.32 36.8 62.84l3.27 2.44 1.92-1.24c7.58-4.9 17.25-1.52 19.87 6.94 2.35 7.61-2.39 15.27-10.37 16.74-5.26.97-11-1.87-13.59-6.72-1.28-2.4-1.88-5.72-1.43-7.96l.32-1.64-2.11-1.44c-8.77-6.47-21.45-21.7-28.13-36.96-1.1-2.52-2.08-4.59-2.17-4.59-.09 0-.12 10.2-.08 22.66l.08 22.66 1.84.75c2.61 1.07 5.78 4.3 6.75 6.88 2.56 6.76-.23 13.9-6.6 16.89-1.84.86-2.58 1.02-5.04 1.1-1.77.05-3.38-.08-4.16-.33zm6.4-7.17c2.13-1.05 3.36-3 3.36-5.32 0-2.62-1.25-4.54-3.68-5.67-4.1-1.9-8.79 1.44-8.41 5.99.37 4.42 4.78 6.95 8.73 5zm-53.2-8.71c1.93-1.32 2.64-2.71 2.64-5.13 0-1.78-.14-2.34-.88-3.46-1.12-1.69-2.91-2.62-5.04-2.62-3.49 0-6.08 2.52-6.08 5.91 0 2.53 1.42 4.74 3.73 5.81 1.4.65 4.32.38 5.63-.51zm107.7-.09c3.39-2.24 3.48-7.53.18-10.05-.95-.72-1.56-.91-3.28-1-1.9-.1-2.27-.01-3.59.84-4.1 2.63-3.64 8.55.83 10.67 1.77.84 4.19.65 5.86-.46zm-54.09-92.75c2.1-1.7 2.5-2.48 2.5-4.88 0-1.82-.14-2.37-.88-3.49-1.73-2.61-5.36-3.43-8.1-1.83-1.58.93-3.02 3.45-3.01 5.27.01 2.3 1.86 4.95 3.99 5.73 1.72.63 4.18.27 5.5-.8z"/></g>
+          </svg>
+          <span class="brand-name">Metamorph</span>
+        </span>
+        <p style="max-width:24ch; margin-top:.7rem">A knowledge pipeline for humanitarian evidence.</p>
+      </div>
+      <div>
+        <h3>Documentation</h3>
+        <ul>
+          <li><a href="guide/README.md">Documentation index</a></li>
+          <li><a href="guide/get-started.md">Get started</a></li>
+          <li><a href="guide/ARCHITECTURE.md">Architecture</a></li>
+          <li><a href="guide/API.md">API &amp; MCP</a></li>
+        </ul>
+      </div>
+      <div>
+        <h3>Reference</h3>
+        <ul>
+          <li><a href="adr/">Decisions (ADR)</a></li>
+          <li><a href="ontology/README.md">Ontology</a></li>
+          <li><a href="plans/">Alignment plans</a></li>
+          <li><a href="guide/IMPLEMENTATION_BACKLOG.md">What is built</a></li>
+        </ul>
+      </div>
+      <div>
+        <h3>Principles</h3>
+        <ul>
+          <li><a href="guide/SECURITY.md">Security &amp; governance</a></li>
+          <li><a href="guide/OPS.md">Operations</a></li>
+          <li><a href="guide/CURATION.md">Curation</a></li>
+        </ul>
+      </div>
+    </div>
+    <p class="fine">
+      Single-page overview. Every figure on this page is drawn from the running
+      system and its test suites; where something is not built, the
+      <a href="guide/IMPLEMENTATION_BACKLOG.md">backlog</a> says so.
+    </p>
+  </div>
+</footer>
+
+</body>
+</html>

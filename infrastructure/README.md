@@ -4,7 +4,8 @@
 
 Metamorph runs on **host networking** and reuses existing containers on your machine:
 
-- **PostgreSQL**: `parcimonie-pg` (localhost:5432)
+- **PostgreSQL + pgvector**: `parcimonie-pg` (localhost:5432) — the knowledge
+  graph and the vector index both live here; there is no Neo4j
 - **LLM inference**: `llm-reasoning` (localhost:8001), `llm-embed` (localhost:8002), `reranker` (localhost:8006)
 - **LiteLLM router**: `litellm-router` (localhost:4000)
 
@@ -22,7 +23,8 @@ Metamorph runs on **host networking** and reuses existing containers on your mac
    podman compose -f infrastructure/docker-compose.yaml up --build
    ```
 
-See [../docs/get-started.md](../docs/get-started.md) for troubleshooting tips.
+See [../docs/guide/get-started.md](../docs/guide/get-started.md) for the quickstart
+and [../docs/guide/OPS.md](../docs/guide/OPS.md) for troubleshooting.
 
 ## Kubernetes (GKE/EKS/AKS...)
 

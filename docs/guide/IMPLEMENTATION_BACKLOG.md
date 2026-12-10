@@ -1,0 +1,155 @@
+# Implementation backlog
+
+An honest account of what is built, what is deliberately deferred, and what is
+known to be weak. The detailed plans with evidence per item live in
+[docs/plans/](../plans/).
+
+---
+
+## Built
+
+### Knowledge base (the primary surface)
+
+| Capability | State |
+|---|---|
+| Instance lifecycle — create, provision, archive, delete | Done. One database and one MCP server per instance |
+| Ontology authoring, presets, versioning, unmapped-signal capture | Done. Schema changes are validated before save |
+| Card templates under compliance control | Done. Unknown fields and duplicate keys refused; risky edits must be acknowledged |
+| Reference sites, background discovery, chunked and resumable | Done. Paced, `robots.txt` aware, sitemap reading |
+| Document registry, candidate review, versioning, content correction | Done. Content hash is identity |
+| Ingestion: parse, chunk, embed, extract | Done. Rules mode needs no model |
+| Hybrid retrieval with per-instance weights | Done. Reports which retriever found each hit |
+| Suggestion queue, accept / dismiss / revert | Done. Every decision audited |
+| Wiki cards: generation, history, comments, approval, staleness | Done |
+| Export to a Word brief | Done |
+| Evaluation harness (retrieval, card section, extraction) | Done |
+| Per-instance LLM usage and cost | Done |
+
+### Document → framework mapping
+
+Ported from iomeval, with three properties iomeval does not have. See
+[the alignment plan](../plans/2026-12-10-iomeval-alignment-implementation-plan.md).
+
+| Item | State |
+|---|---|
+| Versioned framework, nested components, crosswalk links | Done |
+| Import of iomeval-style vocabularies (SRF, GCM) | Done |
+| Document scoring with bands derived by code | Done |
+| Passage-level evidence, verified against the text read | Done |
+| Budgeted section selection (15k tokens) | Done |
+| Coarse-to-fine narrowing over the crosswalk | Done |
+| Run diff with band transitions and honest significance | Done |
+| Prompt caching with an explicit dialect | Done |
+| Deterministic record/replay of model responses | Done |
+| Multilingual extraction (English, French, Spanish) | Done |
+| Human section-label correction that survives re-ingestion | Done |
+| **Gold set and per-band accuracy** | **Deferred** — see below |
+| **Threshold calibration from the gold set** | **Deferred** — see below |
+
+### Document access
+
+See [ADR-0002](../adr/0002-document-access-cloudflare-and-viewers.md).
+
+| Item | State |
+|---|---|
+| Cloudflare Access service token, one implementation | Done |
+| Deployment-wide credential with per-site override | Done |
+| PDF.js viewer URL resolution | Done |
+| Block classification (challenge / access / throttled) with a matching remedy | Done |
+| Outbound SSRF guard on every hop | Done |
+
+---
+
+## Deferred, with reasons
+
+### Gold set and per-band accuracy (plan F2.1, F2.2)
+
+**What it is.** ~40 hand-labelled (document, component, band) judgements, a
+`"mapping"` capability in the evaluation harness, per-band precision and recall,
+and a threshold sweep that lets an operator choose the `RELEVANT` cut from
+evidence rather than inheriting 0.66.
+
+**Why deferred.** It needs human labelling time, not engineering. The rest of the
+mapping capability does not depend on it.
+
+**What is in place so it can land without a migration.** The threshold is already
+read from `KBFramework.settings["relevant_threshold"]`, the bands and their
+distributions are computed in one module, and the run diff already reports
+transitions — so a calibration report adds a runner and a fixture, not schema.
+
+**Consequence today.** No calibration screen exists, and no accuracy number is
+displayed. That is deliberate: a metric computed against no gold set would look
+measured while being invented.
+
+### A mapping screen
+
+The capability is reachable through 12 HTTP routes and 4 MCP tools. A UI panel is
+a separate piece of work and was deferred in the plan; nothing is blocked by its
+absence.
+
+### Bulk re-score on a rubric change
+
+An operator can create a run over any document set. Automating "re-score
+everything after a rubric change" belongs with calibration, which is what would
+say whether the change helped.
+
+---
+
+## Known gaps
+
+### Tracked environment templates
+
+`.env.production` and `.env.staging` are committed and carry keys named
+`SECRET_KEY`, `POSTGRES_PASSWORD`, `MCP_API_KEY` and `S3_SECRET_KEY`. Their values
+are placeholders, not live credentials — verified — but tracked env files are the
+wrong shape, and a placeholder that someone later fills in becomes a leaked
+secret. They should be reduced to `.env.example`-style templates.
+
+### Bot challenges cannot be solved
+
+A site behind Cloudflare bot management answers `403` with
+`cf-mitigated: challenge`. No credential satisfies it; that needs a browser and an
+arrangement with the publisher. Metamorph reports it correctly and stops there.
+That is a scope boundary, not an oversight.
+
+### Cloudflare Access is unproven against a live policy
+
+The service-token path is covered by unit tests, header parity between both
+crawlers, and an end-to-end run against a simulated Access application (403
+without the headers, 200 with them, with a negative control). It has **not** been
+exercised against a real Access application, because this deployment has no such
+credential configured. Treat the first real configuration as the proof.
+
+### Legacy surfaces
+
+The single-tenant `websites`, `scraping` and `ingestion` endpoints and their
+screens still exist. The UI routes to `/kb` and they are no longer the intended
+path, but they have not been removed. The
+[UI architecture review](../ui-information-architecture-review.md) describes the
+split and what remains.
+
+### Ontology translation
+
+Extraction recognises English, French and Spanish *syntax*, but the ontology's
+type and relation labels are English. A French definition types its subject
+against an English type name; it does not produce French labels. Translating the
+ontology is its own change with its own review.
+
+### Evaluation coverage
+
+The harness measures retrieval, card sections and extraction. It does not yet
+measure mapping — see the gold set above.
+
+---
+
+## Where the evidence lives
+
+Every item above is traced to a commit and a test in the plans under
+[docs/plans/](../plans/). The three that produced most of the current system:
+
+- [VibeXP alignment](../plans/2026-12-09-vibexp-alignment-implementation-plan.md) — substrate and tenancy
+- [Evidence Lab alignment](../plans/2026-12-09-evidencelab-alignment-implementation-plan.md) — evaluation, citation verification, retrieval
+- [iomeval alignment](../plans/2026-12-10-iomeval-alignment-implementation-plan.md) — framework mapping
+
+Verification commands and current test counts are in the
+[top-level README](../../README.md#verification).

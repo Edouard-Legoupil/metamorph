@@ -1,3 +1,15 @@
+> **Status: superseded.** This is a design proposal from 2026-05-16, written when
+> the knowledge graph was expected to run on Neo4j. The shipped system does not
+> use Neo4j: the graph is relational in PostgreSQL
+> (`app/services/graph_store.py`, tables `kg_entities` / `kg_relationships`, with a
+> recursive CTE for traversal), and embeddings live in pgvector
+> (`app/services/vector_store.py`). The document is kept because the reasoning
+> about pre-computed card artifacts and graph cost still applies; read it as
+> design rationale, not as a description of the running system.
+>
+> For what actually runs: [ARCHITECTURE.md](./ARCHITECTURE.md),
+> [DATABASE.md](./DATABASE.md).
+
 spec_version: "1.0"  
 name: "Knowledge Card Generation System"  
 description: |  

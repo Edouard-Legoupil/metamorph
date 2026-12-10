@@ -1,7 +1,19 @@
 # Per-instance MCP deployment
 
-Copies of the host units that give every knowledge base its own MCP server.
-Install them once:
+Host units that give every knowledge base its own MCP server.
+
+## What is here
+
+| File | Role |
+|---|---|
+| `metamorph-kb-mcp@.container` | Templated unit — one instance per `@<slug>` |
+| `metamorph-kb-mcp-sync.path` | Watches `instances/*.env` |
+| `metamorph-kb-mcp-sync.service` | Runs the reconcile script |
+
+The wiki MCP unit (`metamorph-wiki-mcp.service`) is a single instance and lives
+with the rest of the stack's units; it is not templated because there is only one.
+
+## Install
 
 ```bash
 cp deploy/metamorph-kb-mcp@.container ~/.config/containers/systemd/
@@ -10,7 +22,35 @@ systemctl --user daemon-reload
 systemctl --user enable --now metamorph-kb-mcp-sync.path
 ```
 
-The application writes `instances/<slug>.env` (database name and port only);
-the path unit runs `scripts/sync_kb_mcp.sh`, which starts or stops
-`metamorph-kb-mcp@<slug>.service`. No credentials are written by the app, and
-the app never calls systemd directly.
+## How a knowledge base gets a server
+
+1. Creating an instance in the application provisions its database and allocates
+   a loopback port.
+2. The application writes `instances/<slug>.env` — **database name and port only**.
+3. The path unit notices the new file and runs `scripts/sync_kb_mcp.sh`.
+4. The script starts `metamorph-kb-mcp@<slug>.service`; removing the instance
+   stops and removes the matching unit.
+
+The application never calls systemd, and **no credential is written to
+`instances/`** — the unit reads the shared `.env` for those. Reconciliation is
+idempotent, so running the script by hand is always safe.
+
+## Check it
+
+```bash
+systemctl --user list-units --type=service | grep metamorph-kb-mcp
+systemctl --user status metamorph-kb-mcp@<slug>.service
+bash scripts/sync_kb_mcp.sh          # reconcile now
+```
+
+The port is in `instances/<slug>.env` and in the instance payload
+(`mcp_port`, `mcp_url`).
+
+## Rebuild after a change to `mcp/kb`
+
+The server is a separate image and does not pick up backend changes:
+
+```bash
+podman build -f mcp/kb/Containerfile -t localhost/metamorph-kb-mcp:latest mcp/kb
+systemctl --user restart metamorph-kb-mcp@<slug>.service
+```

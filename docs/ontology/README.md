@@ -9,7 +9,7 @@
 
 The UNHCR Knowledge Ontology (HKO) is an OWL/SKOS ontology expressed in Turtle that provides a structured vocabulary for UNHCR's operational, legal, financial, and humanitarian knowledge. It was designed specifically to support **Retrieval-Augmented Generation (RAG) pipelines** and **agentic knowledge graph construction** — meaning that when documents are ingested and indexed, their extracted entities resolve against typed, connected nodes rather than generating isolated text fragments.
 
-The ontology covers ten thematic domains (A–J), plus a set of SKOS controlled vocabularies. It aligns with the **IATI standard** for financial transparency and is deployable as a Neo4j property graph or any RDF triple store.
+The ontology covers ten thematic domains (A–J), plus a set of SKOS controlled vocabularies. It aligns with the **IATI standard** for financial transparency. It is expressed as RDF/Turtle and is deliberately store-neutral: the current Metamorph backend materialises it as **relational tables in PostgreSQL** (`kg_entities` / `kg_relationships`), and the mapping table below shows how the same constructs land in a property graph such as Neo4j if a deployment needs one.
 
 ---
 
@@ -136,9 +136,13 @@ Where a relationship itself carries attributes (e.g., an organisation's *role* i
 
 ---
 
-## Deploying as a Neo4j property graph
+## Materialising in a property graph
 
-| OWL construct | Neo4j equivalent |
+Metamorph itself does **not** use Neo4j: `app/services/graph_store.py` is a
+PostgreSQL-backed graph that keeps the same external contract, so this table is a
+portability reference rather than a description of the running system.
+
+| OWL construct | Property-graph equivalent (e.g. Neo4j) |
 |---------------|-----------------|
 | Class | Node label (apply most-specific + all ancestor labels) |
 | Subclass | Multiple labels on the same node |

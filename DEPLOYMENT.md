@@ -130,17 +130,21 @@ ON document_embeddings (document_id);
 - `sentence-transformers/all-mpnet-base-v2` (768 dim, higher quality)
 - `BAAI/bge-small-en-v1.5` (384 dim, multilingual)
 
+```env
 # Security
 SECRET_KEY=your_generated_secret_key_here
-MCP_API_KEYS=api_key_1,api_key_2,api_key_3
+MCP_API_KEY=api_key_1                        # comma-separated; several allow rotation
 
 # CORS
 ALLOWED_ORIGINS=https://your-domain.com,https://www.your-domain.com
 
-# Storage
-S3_ACCESS_KEY=minio_admin
-S3_SECRET_KEY=minio_password
-S3_BUCKET=metamorph-prod
+# Storage — `local` writes to the mounted volume, which is what the default
+# deployment uses. Set `s3` only if you already run an object store.
+STORAGE_PROVIDER=local
+# S3_ENDPOINT=https://your-object-store
+# S3_ACCESS_KEY=
+# S3_SECRET_KEY=
+# S3_BUCKET=metamorph-documents
 ```
 
 ### Production vs Staging
@@ -207,32 +211,38 @@ kubectl get services
 
 ### GitHub Actions
 
-The repository includes a comprehensive GitHub Actions workflow (`.github/workflows/test-and-deploy.yml`) that:
+One workflow, `.github/workflows/ci.yml`, runs on every push to `main`:
 
-1. **Runs tests**: Unit, integration, contract, and E2E tests
-2. **Builds Docker images**: Creates production-ready images
-3. **Deploys to production**: Pushes images and deploys
-4. **Generates reports**: Test coverage and deployment summaries
+1. **Backend** — `ruff` over `app` and `tests`, then the full pytest suite
+   against a PostgreSQL service container (the suite provisions its own schema).
+2. **Frontend** — `tsc --noEmit`, `vitest`, and a production `vite build`.
+3. **MCP servers** — the KB and wiki contract suites.
 
-### Manual Deployment
+It does **not** deploy. Publishing an image is an operator action.
 
-For manual deployments:
+Any change that adds `.github/workflows/` needs the `workflow` scope on the token
+pushing it — GitHub refuses a push that creates a workflow without it.
+
+### Manual deployment
+
+The stack is one image: the backend builds the React bundle and serves it, so
+there is no separate frontend image.
 
 ```bash
-# Build images
+# Build (context is the repo root: the Dockerfile copies ./frontend and ./backend)
 docker build -t metamorph-backend -f backend/Dockerfile .
-docker build -t metamorph-frontend -f frontend/Dockerfile .
 
-# Push to registry
+# Tag and push
 docker tag metamorph-backend your-registry/metamorph-backend:latest
-docker tag metamorph-frontend your-registry/metamorph-frontend:latest
 docker push your-registry/metamorph-backend:latest
-docker push your-registry/metamorph-frontend:latest
 
 # Deploy
 docker compose pull
 docker compose up -d
 ```
+
+The MCP servers are separate images when you run them (`mcp/kb/Containerfile`,
+`mcp/wiki/Containerfile`); see [deploy/README.md](deploy/README.md).
 
 ## Monitoring and Logging
 
@@ -272,24 +282,28 @@ Scale backend workers:
 docker compose up -d --scale backend=4
 ```
 
-### Database Optimization
+### Database optimization
+
+The knowledge base tables already carry the indexes their queries need
+(`instance_id` on every table, plus `(instance_id, status)`, `(document_id,
+chunk_index)` and the clause-specific indexes in `models/sql/kb.py`). Before
+adding one, check that Postgres is not already using the right path:
 
 ```sql
--- Add indexes for performance
-CREATE INDEX idx_discovered_files_website_id ON discovered_files(website_id);
-CREATE INDEX idx_ingestion_jobs_status ON ingestion_jobs(status);
+EXPLAIN (ANALYZE, BUFFERS) SELECT ... ;
 ```
 
-### Caching Strategy
+The vector index is pgvector's; its build parameters are in
+`services/vector_store.py`, and `GET …/embeddings/coverage` reports how much of a
+corpus is indexed.
 
-Configure Redis caching:
+### Caching
 
-```env
-# In your .env file
-REDIS_URL=redis://redis:6379/0
-CACHE_TTL=3600
-CACHE_SIZE_LIMIT=10000
-```
+There is **no Redis in the default stack**. The application caches what it needs
+in-process: model responses inside a request, the per-instance engine pool, and
+the SPA bundle via HTTP caching. Redis appears only in
+`docker-compose.open-source.yml`, which is an alternative profile for deployments
+that already run one.
 
 ## Troubleshooting
 
@@ -375,12 +389,26 @@ psql -h localhost -U metamorph_user -d metamorph_prod -c "CREATE EXTENSION vecto
 Regular backup strategy:
 
 ```bash
-# Database backup (includes vector data)
-docker exec postgres pg_dump -U metamorph_user metamorph_prod > backup.sql
-
-# MinIO data backup
-docker exec minio mc mirror minio/data backup/minio/
+# The repository ships this; it dumps through the running container and writes a
+# timestamped, gzipped plain-SQL file (restorable with psql, not pg_restore).
+./scripts/backup_metamorph_db.sh
 ```
+
+**Each knowledge base is a separate database** (`kb_<slug>`). `pg_dump` does not
+cross databases, so dump the control database *and* every instance database, or
+restore will silently miss the content:
+
+```bash
+podman exec parcimonie-pg psql -U metamorph -d postgres -tAc \
+  "SELECT datname FROM pg_database WHERE datname LIKE 'kb_%'" \
+| while read -r db; do
+    podman exec parcimonie-pg pg_dump -U metamorph --no-owner --no-acl "$db" \
+      | gzip > "backup-$db-$(date +%F).sql.gz"
+  done
+```
+
+There is no MinIO in the default stack; uploaded files live on the mounted volume,
+which a host-level backup already covers.
 
 ### Updates
 

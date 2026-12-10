@@ -1,0 +1,190 @@
+# API, CLI and MCP surfaces
+
+Three ways in: the HTTP API, the migration CLI, and one MCP server per knowledge
+base. All are reachable from an agent; only the HTTP API writes.
+
+- Base path: `/api/v1`
+- Interactive schema: `GET /docs` (OpenAPI), `GET /openapi.json`
+- 115 method+path pairs under `/api/v1/kb`, across 92 distinct paths
+
+---
+
+## Authentication
+
+Two credentials, resolved by one dependency:
+
+| Credential | How | Use |
+|---|---|---|
+| Service key | `X-API-Key: <key>` | Scripts, CI, the MCP server, server-to-server |
+| Session | `POST /api/v1/auth/session`, then the signed cookie | The browser |
+
+The service key must match one of the comma-separated values in `MCP_API_KEY`.
+Roles and permissions are declared in `app/core/authz.py`, which *is* the
+specification — the tests assert every cell of the matrix. See
+[SECURITY.md](./SECURITY.md).
+
+Errors are `application/problem+json` with a stable `code`, a human `detail`, a
+`request_id`, and the offending `instance` path — so a client can branch on the
+code rather than parse prose.
+
+---
+
+## The knowledge base surface (`/api/v1/kb`)
+
+Everything a person does in the workspace, an agent can do over HTTP with a
+service key. Instances are resolved from `{instance_id}`; a document id from
+another knowledge base is a 404, not a cross-instance read.
+
+### Instances
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/instances` | List, with counts |
+| POST | `/instances` | Create (provisions database + MCP port) |
+| POST | `/instances/seed-demo` | Create the demo instance |
+| GET/PATCH/DELETE | `/instances/{id}` | Read / update / delete |
+| GET | `/instances/{id}/journey`, `/metrics`, `/pulse`, `/audit` | Progress and activity |
+| GET/POST/DELETE | `/instances/{id}/members` | Per-instance membership |
+
+### Discovery and documents
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET/POST | `/instances/{id}/sites` | Reference sites |
+| PATCH/DELETE | `/instances/{id}/sites/{site_id}` | Edit or remove a site |
+| POST | `/instances/{id}/sites/{site_id}/discover` | Start a background discovery run |
+| GET | `/instances/{id}/discovery-runs` | Run history with outcomes |
+| GET | `/instances/{id}/discovery-runs/{run_id}` | One run's full report |
+| GET | `/instances/{id}/documents` | The registry |
+| GET/PATCH/DELETE | `/instances/{id}/documents/{document_id}` | Read / decide / remove |
+| PATCH | `…/documents/{document_id}/content` | Correct the source text (new version) |
+| GET | `…/documents/{document_id}/versions` | Version history |
+| GET | `…/documents/{document_id}/chunks` | Chunks with section labels |
+| PATCH | `…/documents/{document_id}/chunks/{chunk_id}/section` | Human section correction |
+| POST | `…/documents/{document_id}/ingest` | Ingest (chunk, embed, extract) |
+| POST | `…/documents/{document_id}/recrawl` | Re-fetch from source |
+
+### Frameworks and mapping
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET/POST | `/instances/{id}/frameworks` | List / create a framework version |
+| POST | `/instances/{id}/frameworks/import` | Import an iomeval-style vocabulary directory |
+| GET | `/instances/{id}/frameworks/{framework_id}` | One version with its components |
+| POST | `…/frameworks/{framework_id}/components` | Add components and crosswalk links |
+| POST | `…/frameworks/{framework_id}/publish` | Freeze it (immutable afterwards) |
+| GET/POST | `/instances/{id}/mapping-runs` | List / create a scoring run |
+| POST | `/instances/{id}/mapping-runs/{run_id}/execute` | Run it |
+| GET | `/instances/{id}/mapping-runs/{run_id}` | Status, summary, error |
+| GET | `/instances/{id}/mapping-runs/diff?from=&to=` | What changed between two runs |
+| GET | `/instances/{id}/documents/{document_id}/mappings` | Scores for one document |
+| GET | `/instances/{id}/framework-components/{component_id}/documents` | Documents that are evidence for a component |
+
+A run scores each document against a published framework. Every score carries a
+band derived from the score by code, and above `PERIPHERAL` the passage it rests
+on. An unparseable reply, an unknown component, or an unreachable model marks the
+run `failed` with the reason — never a zero.
+
+`mapping-runs/diff` compares two runs of the **same** framework and refuses a pair
+that scores different ones, because a diff across frameworks compares unrelated
+numbers. It reports **band transitions** first (the signal an analyst reads), then
+deltas, and only runs a significance test when the sample supports one.
+
+### Ontology, templates, cards, curating
+
+| Group | Paths |
+|---|---|
+| Ontology | `GET/PUT /ontology`, `POST /ontology/preset`, `GET /ontology/population`, `GET /ontology/unmapped` |
+| Templates | `GET/POST /templates`, `PATCH /templates/{id}`, `POST /templates/validate`, `POST /templates/generate-defaults` |
+| Pages (cards) | `GET/POST /pages`, `PATCH /pages/{id}`, `POST /pages/{id}/approve`, `…/regenerate`, `…/lock`, `…/revisions`, `…/comments` |
+| Suggestions | `GET /suggestions`, `POST /suggestions/generate`, `…/{id}/accept`, `…/dismiss`, `…/revert` |
+| Search | `GET /search`, `GET/PUT /settings/search` |
+| Governance | `GET/PUT /settings/governance`, `GET/POST /freshness/rules`, `POST /freshness/evaluate`, `GET/POST /relations` |
+| Evaluation | `GET/POST /evaluations/datasets`, `…/experiments`, `POST …/run`, `GET …/runs` |
+| Models | `GET/POST/DELETE /models/providers`, `GET /models/resolved` |
+| Export | `GET/POST /export/brief` |
+| Usage | `GET /llm-usage`, `GET /llm-usage/basis` |
+
+---
+
+## The rest of the application
+
+| Group | Paths | Purpose |
+|---|---|---|
+| `auth` | 9 | Session, password, OAuth discovery |
+| `cards` | 22 | The legacy card surface, now bridged to the wiki |
+| `knowledge-graph` | 14 | Entities and relationships over PostgreSQL |
+| `search` | 6 | Legacy top-level search |
+| `analytics` | 11 | Usage and coverage metrics |
+| `vector` | 9 | Embedding store, coverage, reindex |
+| `alerts` | 6 | Delta alerts |
+| `agentic` | 6 | Content assembled for an agent consumer |
+| `topics`, `website-topics`, `websites` | 4 / 4 / 20 | Legacy single-tenant surfaces, kept for compatibility; the UI routes to `/kb` |
+| `users`, `teams`, `team-members` | 3 / 2 / 2 | Administration |
+| `sources`, `templates`, `trust`, `curation`, `blocks` | 4 / 2 / 2 / 1 / 4 | Supporting surfaces |
+
+The legacy website/scraping endpoints still work but are no longer the intended
+path; declaring a source inside a knowledge base is. See
+[the UI architecture review](../ui-information-architecture-review.md).
+
+---
+
+## CLI
+
+One command, for schema state:
+
+```bash
+python -m app.db.migrate list              # every step, in order, with scope
+python -m app.db.migrate status            # current version per database
+python -m app.db.migrate upgrade           # control + every instance
+python -m app.db.migrate upgrade --scope control
+python -m app.db.migrate upgrade --scope instance
+```
+
+It is safe to run at any time: recorded steps are skipped, the advisory lock
+serialises concurrent runs, and a step whose definition changed after it was
+applied is refused rather than re-run.
+
+---
+
+## MCP servers
+
+One process per knowledge base, streamable HTTP at `http://127.0.0.1:<port>/mcp`.
+
+**Isolation is structural.** The server is started with one database name and has
+no parameter that selects another. Every query is a `SELECT` and connections are
+opened `readonly=True`; a contract test asserts the query module contains no write
+verb. A curator's decisions reach the system through the HTTP suggestion queue,
+where they are attributed to a person.
+
+**`mcp/kb` — 19 tools**
+
+| Group | Tools |
+|---|---|
+| Orientation | `kb_info`, `kb_coverage`, `kb_statuses`, `kb_citation_health` |
+| Search | `kb_search` (hybrid; reports degradation) |
+| Cards | `kb_list_cards`, `kb_get_card` |
+| Graph | `kb_find_entity`, `kb_get_entity`, `kb_list_entities`, `kb_related_entities` |
+| Registry | `kb_registry`, `kb_pending_suggestions` |
+| Ontology | `kb_ontology`, `kb_relations` |
+| **Frameworks** | `kb_list_frameworks`, `kb_framework_components`, `kb_document_mappings`, `kb_component_documents` |
+
+The four framework tools carry their interpretation in the description rather than
+assuming it: `FUNDAMENTAL`/`RELEVANT` are worth an expert's attention, an
+unverified quote is a lead and not a fact, and an empty result means nothing
+scored above the band — widen it or ingest more, rather than reading the empty
+answer as certainty.
+
+**`mcp/wiki` — 7 tools** — `wiki_search`, `wiki_list_cards`, `wiki_get_card`,
+`wiki_get_block`, `wiki_graph`, `wiki_sources`, `wiki_stats`.
+
+A tool that cannot answer returns `{"error": ...}` with the allowed values named,
+rather than raising: a raising tool breaks the agent's turn, a structured error
+lets it recover.
+
+**Optional bearer gate.** When `KB_MCP_AUTH_TOKEN` is set, every request must
+present it. OAuth access tokens minted by the API's authorization server are also
+accepted, and the token's `aud` must name *this* instance's resource — that
+audience check is what keeps one knowledge base's token from opening another's.
+Unset, the server keeps the loopback-only trust model, which is why it binds
+`127.0.0.1`.
