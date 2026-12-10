@@ -23,3 +23,42 @@ os.environ.setdefault("RATE_LIMIT_ENABLED", "false")
 # Tests that exercise ingestion write into the working directory; keep those
 # artefacts inside a temp tree so a run never litters the checkout.
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
+
+# ----------------------------------------------------------------------
+# Schema provisioning
+# ----------------------------------------------------------------------
+import pytest  # noqa: E402  (after the environment above, which it depends on)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _provision_schema():
+    """Create the schema once per session when a PostgreSQL URL is configured.
+
+    A third property of the harness, and the one that was missing: several unit
+    tests query ``kb_instances``, ``kg_entities`` and the knowledge-card tables
+    directly, and nothing had ever created them. They passed on a developer
+    machine whose test database had been migrated by an earlier run, and failed
+    on the first CI run against an empty PostgreSQL with
+    ``relation "kb_instances" does not exist`` — the suite depended on state
+    outside itself.
+
+    ``init_db`` is exactly what the application runs at boot, so the schema under
+    test is the one production gets: the migration ledger (including its baseline
+    adoption), the control schema, and every instance database. It is idempotent,
+    so a database already at the current version is untouched.
+
+    Skipped when no PostgreSQL URL is set: the SQLite-backed unit tests do not
+    need it, and a run with no database at all should not fail in a fixture it
+    never asked for.
+    """
+    url = (os.environ.get("DATABASE_URL") or os.environ.get("KB_TEST_DATABASE_URL") or "")
+    if not url.startswith("postgresql"):
+        yield
+        return
+
+    os.environ.setdefault("DATABASE_URL", url)
+    from app.database import init_db
+
+    init_db()
+    yield
