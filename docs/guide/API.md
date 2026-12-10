@@ -82,7 +82,10 @@ another knowledge base is a 404, not a cross-instance read.
 | GET | `/instances/{id}/discovery-runs` | Run history with outcomes |
 | GET | `/instances/{id}/discovery-runs/{run_id}` | One run's full report |
 | GET | `/instances/{id}/documents` | The registry. `?site_id=` restricts to one source (`site_id=none` for documents with no source) |
-| POST | `/instances/{id}/documents/upload` | Upload files or a zip as candidates (multipart: `files`, optional `source_name` / `source_id`) |
+| POST | `…/documents/upload` | Upload files or a zip as candidates (multipart: `files`, optional `source_name` / `source_id`). Returns **202** with a `job_id` |
+| GET | `…/documents/upload-limits` | What this deployment accepts, so a UI can state it before an upload starts |
+| GET | `…/jobs/{job_id}` | Progress of one long operation |
+| GET | `…/jobs` | Recent jobs, newest first |
 | GET/PATCH/DELETE | `/instances/{id}/documents/{document_id}` | Read / decide / remove |
 | PATCH | `…/documents/{document_id}/content` | Correct the source text (new version) |
 | GET | `…/documents/{document_id}/versions` | Version history |
@@ -138,6 +141,45 @@ generation order when the template has changed), each with:
 `PUT …/sections/{key}` replaces one section's prose and nothing else: citations,
 mode and provenance are produced by the generator, and letting a caller set them
 would let an edited section claim a source it does not have.
+
+### Long operations run as jobs
+
+Uploading an archive and running the pipeline both take longer than a request can
+hold — and longer than the web server's **worker timeout**, which kills the worker
+and surfaces to the client as an opaque 502 with nothing in the application log.
+That is exactly how a 5 GB upload failed: 756 seconds on the wire, then
+`use of closed network connection` at the proxy.
+
+Both are therefore jobs. `kb_jobs` is the progress record, persisted rather than
+held in memory because the deployment runs more than one worker — a job submitted
+to worker A is polled from worker B, and a restart must not erase the answer.
+
+`GET …/jobs/{id}` returns:
+
+- `status` — `queued`, `running`, `complete`, `failed`;
+- `stage` — one sentence a person reads ("expanding bundle.zip", "indexed 12 of 40");
+- `total`, `done`, `percent` — `percent` is `null` when there is no meaningful
+  total, rather than `0`, which would draw an empty bar and read as "nothing
+  happened";
+- `detail` — counts and warnings, accumulated rather than replaced;
+- `error` — present only on failure.
+
+A worker killed mid-job leaves a row saying `running` forever, so startup marks
+such rows `failed` with *"Interrupted: the process running this job stopped."* —
+a UI polling it then stops instead of spinning on work nobody is doing.
+
+### Upload limits, stated up front
+
+`GET …/upload-limits` publishes the ceilings (`KB_UPLOAD_MAX_FILE_BYTES`,
+`KB_UPLOAD_MAX_TOTAL_BYTES`, `KB_UPLOAD_MAX_MEMBERS`), and the UI shows them beside
+the upload control. An oversized upload is refused with **413** before the body is
+read, naming the limit and the declared size — the check lives in middleware
+because a FastAPI handler that declares `files: UploadFile` has already consumed
+the whole body by the time it runs.
+
+Files are streamed to a temp directory in 1 MB chunks, never buffered: a 5 GB
+`bytes` object is 5 GB resident, and expanding it in place doubles that. Measured:
+a 1.07 GB archive uploaded with container memory peaking at 359 MB.
 
 ### One document, many sources
 

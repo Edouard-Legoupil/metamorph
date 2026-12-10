@@ -161,6 +161,29 @@ The run's `error` field names the reason, and the three causes are distinct:
 - `model omitted N of M components` — a partial reply. Treated as failure, because
   the skipped components would be indistinguishable from ones scored zero.
 
+### A large upload fails with 502 and nothing in the log
+
+That is the web server's **worker timeout**, not an application error: gunicorn
+kills a worker whose request has not completed, the socket closes, and the proxy
+reports `use of closed network connection` while the application log shows nothing,
+because the worker was killed rather than raising.
+
+`--timeout` is set in `deploy/metamorph.container` (and the backend Dockerfile). It
+must accommodate the slowest upload this deployment expects; 120s killed a 5 GB
+transfer that legitimately needed twelve minutes. Check both places if you change
+it — the quadlet overrides the image's `CMD`.
+
+An upload larger than the configured ceiling is refused with **413** before the
+body is read, naming the limit. Raise `KB_UPLOAD_MAX_TOTAL_BYTES` /
+`KB_UPLOAD_MAX_FILE_BYTES` if the ceiling is the problem rather than the timeout.
+
+### A job stays "running" forever
+
+A worker killed mid-job leaves the row saying `running`. Startup marks such rows
+`failed` with "Interrupted: the process running this job stopped." If a row is
+still `running` and nothing is doing it, the process died after startup — mark it
+by restarting, or inspect `kb_jobs` in that instance's database.
+
 ### Ingestion is slow or runs out of memory
 
 `KB_EXTRACTION_MODE=rules` avoids model calls entirely. For large PDFs, OCR is

@@ -18,6 +18,8 @@ known to be weak. The detailed plans with evidence per item live in
 | Card templates under compliance control | Done. Unknown fields and duplicate keys refused; risky edits must be acknowledged |
 | Reference sites, background discovery, chunked and resumable | Done. Paced, `robots.txt` aware, sitemap reading |
 | Upload files or a zip as an alternative to a source | Done. Bounded archive expansion; unreadable and skipped files reported by name |
+| Upload as a streaming job, with published limits and progress | Done. 1.07 GB verified at 359 MB peak memory |
+| Pipeline (ingest → index → suggest) as a job with stage progress | Done. `kb_jobs`; stale jobs marked failed at startup |
 | Candidate table: sortable columns, document type, filter by source, select-all | Done |
 | Document registry, candidate review, versioning, content correction | Done. Content hash is identity |
 | One document, many sources — no duplicate embeddings, full source lineage | Done. `kb_document_sources`; per-source filter uses membership |

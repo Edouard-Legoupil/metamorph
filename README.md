@@ -216,7 +216,11 @@ thirty-six has no way to know which four are missing. Archives are bounded in
 member count and expanded size, and nothing is extracted to disk.
 
 `POST …/documents/upload` takes `files` (multipart), plus optional `source_name`
-or `source_id` to add to an existing batch.
+or `source_id` to add to an existing batch. It returns a **job id**: files are
+streamed to disk and the extraction runs in the background, because a large archive
+takes minutes to transfer and longer to expand. The screen shows two kinds of
+progress — bytes sent, then the server's stage — and the configured ceilings are
+published so an oversized upload is refused before it is transferred.
 
 ### Reaching protected sources
 
