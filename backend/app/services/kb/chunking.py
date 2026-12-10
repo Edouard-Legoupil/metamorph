@@ -1,0 +1,325 @@
+"""Chunking that respects tokens, footnote evidence, and minimum substance.
+
+Replaces a paragraph splitter that cut at 900 characters. Three problems with
+characters as the unit:
+
+* **Not the model's unit.** An embedding model's context is measured in tokens;
+  900 characters is ~230 tokens for prose and ~450 for a table, so one document
+  produced wildly uneven chunks.
+* **Footnotes carry the evidence.** A UN evaluation puts the finding in the
+  footnote and "see 12" in the body. A chunk containing only "see 12" retrieves
+  nothing; the footnote text must travel with the sentence that cites it.
+* **Stray short blocks pollute the index.** A page footer or a bare heading
+  becomes a chunk that matches everything weakly and nothing well.
+
+So this module chunks by token budget, inlines footnote text into the chunk that
+cites it, merges blocks below a substance floor, and reports what it did so an
+ingest can be compared against a previous one.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+log = logging.getLogger(__name__)
+
+DEFAULT_MAX_TOKENS = 450
+DEFAULT_MIN_TOKENS = 50
+MAX_FOOTNOTE_CHARS = 600
+
+# Inline citation markers a document might use for a footnote reference.
+_MARKER_RE = re.compile(r"(?:\^(\d{1,3})|\[(\d{1,3})\]|\((\d{1,3})\))")
+# A footnote definition line: "12. Text…", "[12] Text…", "^12 Text…".
+_DEFINITION_RE = re.compile(r"^\s*(?:\[?(\d{1,3})\]?[.)]?\s+|\^(\d{1,3})\s+)(\S.*)$")
+_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def count_tokens(text: str) -> int:
+    """Token count, preferring tiktoken and falling back to a word estimate.
+
+    The encoder is chosen once and cached; ``cl100k_base`` is a reasonable proxy
+    for the models this deployment uses and is far better than character count.
+    """
+    global _ENCODER
+    if _ENCODER is None:
+        try:
+            import tiktoken
+
+            _ENCODER = tiktoken.get_encoding("cl100k_base")
+        except Exception:  # library absent or offline
+            _ENCODER = False
+    if _ENCODER:
+        try:
+            return len(_ENCODER.encode(text or ""))
+        except Exception:
+            pass
+    return max(1, len((text or "").split()) * 4 // 3)
+
+
+_ENCODER = None
+
+
+def starts_with_heading(text: str) -> bool:
+    first = (text or "").strip().splitlines()
+    return bool(first and _HEADING_LINE.match(first[0]))
+
+
+@dataclass
+class ChunkSpec:
+    text: str
+    token_count: int
+    footnotes_inlined: List[str] = field(default_factory=list)
+    merged: bool = False
+
+    def as_dict(self) -> Dict[str, object]:
+        return {
+            "text": self.text,
+            "token_count": self.token_count,
+            "footnotes_inlined": self.footnotes_inlined,
+            "merged": self.merged,
+        }
+
+
+# ----------------------------------------------------------------------
+# Footnotes
+# ----------------------------------------------------------------------
+def extract_footnotes(text: str) -> Tuple[Dict[str, str], str]:
+    """Split out footnote definitions; return (definitions by number, body).
+
+    A definition is a line beginning with its number ("12. …", "[12] …",
+    "^12 …"). Definitions are removed from the body so they are not chunked as
+    prose — they are re-attached to the chunks that cite them.
+    """
+    definitions: Dict[str, str] = {}
+    body_lines: List[str] = []
+    for line in (text or "").splitlines():
+        match = _DEFINITION_RE.match(line)
+        if match:
+            number = match.group(1) or match.group(2)
+            content = (match.group(3) or "").strip()
+            # Only treat it as a footnote if it looks like prose, not a numbered
+            # heading ("1. Introduction" stays in the body).
+            if number and content and len(content) > 20:
+                key = str(int(number))
+                definitions[key] = content[:MAX_FOOTNOTE_CHARS]
+                continue
+        body_lines.append(line)
+    return definitions, "\n".join(body_lines)
+
+
+def markers_in(text: str) -> List[str]:
+    found: List[str] = []
+    for match in _MARKER_RE.finditer(text or ""):
+        number = match.group(1) or match.group(2) or match.group(3)
+        if number and number not in found:
+            found.append(number)
+    return found
+
+
+def _inline_footnotes(chunk: str, definitions: Dict[str, str]) -> Tuple[str, List[str]]:
+    inlined: List[str] = []
+    appended: List[str] = []
+    for number in markers_in(chunk):
+        definition = definitions.get(number)
+        # Guard on the definition TEXT, not on the marker: the marker ("[12]")
+        # is what the citation looks like, so checking for it would always be
+        # true and the footnote would never be inlined.
+        if definition and definition not in chunk:
+            appended.append(f"[{number}] {definition}")
+            inlined.append(number)
+    if not appended:
+        return chunk, inlined
+    return chunk.rstrip() + "\n\n" + "\n".join(appended), inlined
+
+
+# ----------------------------------------------------------------------
+# Chunking
+# ----------------------------------------------------------------------
+_HEADING_LINE = re.compile(r"^\s{0,3}(#{1,6})\s+\S")
+
+
+def _blocks(text: str) -> List[str]:
+    """Split into paragraph blocks, starting a new block at every heading.
+
+    Two separators matter. A blank line ends a paragraph (the obvious case), and
+    a **heading always starts a new block**, because a heading is a section
+    boundary: letting one sit mid-chunk collapsed a short document's four
+    sections into a single chunk labelled by whichever heading happened to be
+    last.
+    """
+    blocks: List[str] = []
+    current: List[str] = []
+
+    def flush() -> None:
+        if current:
+            joined = "\n".join(current).strip()
+            if joined:
+                blocks.append(joined)
+        current.clear()
+
+    for line in (text or "").splitlines():
+        if _HEADING_LINE.match(line):
+            flush()
+            current.append(line)
+            continue
+        if not line.strip():
+            flush()
+            continue
+        current.append(line)
+    flush()
+    return blocks
+
+
+def _split_oversize(block: str, max_tokens: int) -> List[str]:
+    """Split one block into pieces under the budget, preferring sentence ends."""
+    if count_tokens(block) <= max_tokens:
+        return [block]
+    pieces: List[str] = []
+    current = ""
+    for sentence in _SENTENCE_RE.split(block):
+        candidate = f"{current} {sentence}".strip()
+        if current and count_tokens(candidate) > max_tokens:
+            pieces.append(current)
+            current = sentence
+        else:
+            current = candidate
+    if current:
+        pieces.append(current)
+
+    # A single sentence longer than the budget still has to be cut. Greedily pack
+    # words until the next one would exceed the budget — a fixed half-split
+    # produced two oversized pieces for a very long sentence, which then never
+    # fit and were never re-split.
+    out: List[str] = []
+    for piece in pieces:
+        if count_tokens(piece) <= max_tokens:
+            out.append(piece)
+            continue
+        current: List[str] = []
+        for word in piece.split():
+            candidate = current + [word]
+            if current and count_tokens(" ".join(candidate)) > max_tokens:
+                out.append(" ".join(current))
+                current = [word]
+            else:
+                current = candidate
+        if current:
+            out.append(" ".join(current))
+    return [p for p in out if p.strip()]
+
+
+def _sections(text: str) -> List[List[str]]:
+    """Group blocks into sections; a heading block opens a new section.
+
+    A section is the unit a card section or a search filter cares about, so
+    chunking never spans two of them. Text before the first heading is its own
+    implicit section.
+    """
+    sections: List[List[str]] = []
+    current: List[str] = []
+    for block in _blocks(text):
+        if starts_with_heading(block):
+            if current:
+                sections.append(current)
+            current = [block]
+            continue
+        current.append(block)
+    if current:
+        sections.append(current)
+    return sections
+
+
+def chunk_text(
+    text: str,
+    *,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    min_tokens: int = DEFAULT_MIN_TOKENS,
+    inline_footnotes: bool = True,
+) -> List[ChunkSpec]:
+    """Chunk a document's text, never spanning a section boundary.
+
+    Within a section, blocks are packed up to the token budget and split when a
+    single block is larger. A short section stays one short chunk on purpose: it
+    is a real section, and merging it into its neighbour would file its content
+    under the wrong heading — which is the bug that made a "Recommendations"
+    label land on an executive summary.
+    """
+    if not (text or "").strip():
+        return []
+    max_tokens = max(50, int(max_tokens))
+    min_tokens = max(0, int(min_tokens))
+
+    definitions: Dict[str, str] = {}
+    body = text
+    if inline_footnotes:
+        definitions, body = extract_footnotes(text)
+
+    pieces: List[str] = []
+    # Tracks whether a piece absorbed a block below the substance floor, so the
+    # spec's ``merged`` flag means exactly that.
+    absorbed_sliver: Dict[int, bool] = {}
+    for section in _sections(body):
+        # The opening block may itself be larger than the budget (a heading
+        # followed by a wall of text with no blank line), so it is split first.
+        opening = _split_oversize(section[0], max_tokens)
+        current = opening[0]
+        merged_here = False
+        for extra in opening[1:]:
+            pieces.append(current)
+            absorbed_sliver[len(pieces) - 1] = merged_here
+            current = extra
+            merged_here = False
+        for block in section[1:]:
+            short = count_tokens(block) < min_tokens
+            for part in _split_oversize(block, max_tokens):
+                candidate = f"{current}\n\n{part}"
+                if count_tokens(candidate) > max_tokens:
+                    pieces.append(current)
+                    absorbed_sliver[len(pieces) - 1] = merged_here
+                    current = part
+                    merged_here = short
+                else:
+                    current = candidate
+                    merged_here = merged_here or short
+        pieces.append(current)
+        absorbed_sliver[len(pieces) - 1] = merged_here
+
+    specs = [
+        ChunkSpec(
+            text=piece.strip(),
+            token_count=count_tokens(piece),
+            merged=absorbed_sliver.get(index, False),
+        )
+        for index, piece in enumerate(pieces)
+        if piece.strip()
+    ]
+    # A section whose opening block alone exceeded the budget was split above;
+    # a residual sliver is kept rather than dropped, because nothing is lost.
+    for spec in specs:
+        if spec.token_count == 0:
+            spec.token_count = count_tokens(spec.text)
+
+    if inline_footnotes and definitions:
+        for spec in specs:
+            spec.text, spec.footnotes_inlined = _inline_footnotes(spec.text, definitions)
+            spec.token_count = count_tokens(spec.text)
+    return specs
+
+
+def chunk_text_plain(text: str, *, max_tokens: int = DEFAULT_MAX_TOKENS) -> List[str]:
+    """The old ``_chunk_text`` shape: just the strings."""
+    return [spec.text for spec in chunk_text(text, max_tokens=max_tokens)]
+
+
+def footnote_stats(text: str) -> Dict[str, int]:
+    """How many footnotes a document has and how many are cited somewhere."""
+    definitions, body = extract_footnotes(text)
+    cited = set(markers_in(body))
+    return {
+        "definitions": len(definitions),
+        "cited": len(cited & set(definitions)),
+        "uncited": len(set(definitions) - cited),
+    }
