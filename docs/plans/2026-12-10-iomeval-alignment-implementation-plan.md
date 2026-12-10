@@ -608,8 +608,36 @@ Implemented 2026-12-10 on the default branch. F2.1 and F2.2 are **deferred**: bo
 depend on a hand-labelled gold set, and there is no bandwidth to build one. They
 are the only items that are not code-complete, and nothing else depends on them.
 
-The full backend suite is **696 passed** (was 620 before this work), ruff is clean
+The full backend suite is **697 passed** (was 620 before this work), ruff is clean
 under `backend/pyproject.toml`, and the MCP contract suite passes.
+
+### Live verification (2026-12-10, demo instance)
+
+Not only tests: the deployed image was exercised against the real model endpoint.
+
+1. Created framework `smoke-fw` with three components (WASH, PROTECTION, EDU) and
+   published it through `POST …/frameworks` + `…/publish`.
+2. Ran `kbmr_e655e2dca1fb4383` over "Kenya WASH Programme Evaluation 2024"
+   (budget 6,000 tokens). Result: WASH **1.0 FUNDAMENTAL** with a verified quote
+   that resolved to `kbc_92b2a076efe04710`; EDU and PROTECTION **0.0
+   NOT_RELEVANT**. That is the correct reading of a WASH evaluation.
+3. `GET …/mapping-runs/diff` over the two runs: 3 compared, 0 transitions, band
+   distributions identical — the expected result for an unchanged prompt.
+4. `GET …/framework-components/{id}/documents?min_band=RELEVANT` returned the one
+   document, with the quote and `verified: true`.
+5. `PATCH …/chunks/{id}/section` with an invalid label returned **400** naming the
+   vocabulary, rather than storing it.
+
+Two defects surfaced here and were fixed before this note was written: the
+stored `model` was always NULL (the seam resolves the model, so the caller's
+`None` was what got stored), and the run summary's `top` was the first three
+components in vocabulary order rather than the strongest. Both are pinned by
+tests now. The smoke framework and its two runs were deleted afterwards, so the
+demo instance carries no verification artifacts.
+
+The correction *write* path was not exercised on the demo corpus on purpose: it
+would leave a human label on a demo document. It is covered by seven tests
+including the re-ingestion round trip.
 
 | Phase | Item | Status | Evidence |
 |---|---|---|---|
