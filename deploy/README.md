@@ -6,9 +6,16 @@ Host units that give every knowledge base its own MCP server.
 
 | File | Role |
 |---|---|
+| `metamorph.container` | The backend unit — the canonical deployment |
+| | **The gunicorn `--timeout` lives here**, and here overrides the image `CMD`. |
 | `metamorph-kb-mcp@.container` | Templated unit — one instance per `@<slug>` |
 | `metamorph-kb-mcp-sync.path` | Watches `instances/*.env` |
 | `metamorph-kb-mcp-sync.service` | Runs the reconcile script |
+
+`metamorph.container` was previously not versioned, which is how a 120-second worker
+timeout — low enough to kill a large upload mid-transfer — stayed invisible. The
+quadlet **overrides the image's `CMD`**, so the timeout must be changed here as
+well as in `backend/Dockerfile`.
 
 The wiki MCP unit (`metamorph-wiki-mcp.service`) is a single instance and lives
 with the rest of the stack's units; it is not templated because there is only one.

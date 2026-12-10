@@ -394,6 +394,71 @@ class KBRegistryDocument(KBBase):
         return data
 
 
+class KBJob(KBBase):
+    """A long-running operation, with its progress.
+
+    Uploading a large archive and running the pipeline over a corpus both take
+    longer than an HTTP request can hold — and longer than the web server's
+    worker timeout, which is what killed a 5 GB upload with an opaque 502 after
+    twelve minutes. Such work therefore runs in the background, and this row is
+    how a caller watches it.
+
+    Persisted rather than held in a process dict because the deployment runs more
+    than one worker: a job submitted to worker A must be pollable from worker B,
+    and progress must survive a restart rather than vanish with the process that
+    was making it.
+    """
+
+    __tablename__ = "kb_jobs"
+    __table_args__ = (
+        Index("ix_kb_job_instance_status", "instance_id", "status"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: new_id("kbj"))
+    instance_id = Column(
+        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    # upload | pipeline | ingest
+    kind = Column(String(30), nullable=False, default="upload")
+    # queued | running | complete | failed
+    status = Column(String(20), nullable=False, default="queued", index=True)
+    # One line a person can read: "expanding archive", "embedding 12 of 40".
+    stage = Column(String(120), nullable=True)
+    # Counters, always both present so a UI can render a bar without null checks.
+    total = Column(Integer, nullable=False, default=0)
+    done = Column(Integer, nullable=False, default=0)
+    # Anything else worth showing: per-file results, counts by kind, warnings.
+    detail = Column(JSON, nullable=False, default=dict)
+    error = Column(Text, nullable=True)
+    created_by = Column(String(120), nullable=False, default="system")
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    started_at = Column(DateTime(timezone=True), nullable=True)
+    finished_at = Column(DateTime(timezone=True), nullable=True)
+
+    def as_dict(self) -> dict:
+        percent = None
+        if self.total and self.total > 0:
+            percent = min(100, int(round(100.0 * (self.done or 0) / self.total)))
+        elif self.status == "complete":
+            percent = 100
+        return {
+            "id": self.id,
+            "instance_id": self.instance_id,
+            "kind": self.kind,
+            "status": self.status,
+            "stage": self.stage,
+            "total": self.total or 0,
+            "done": self.done or 0,
+            "percent": percent,
+            "detail": self.detail or {},
+            "error": self.error,
+            "created_by": self.created_by,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "started_at": self.started_at.isoformat() if self.started_at else None,
+            "finished_at": self.finished_at.isoformat() if self.finished_at else None,
+        }
+
+
 class KBDocumentSource(KBBase):
     """Which sources included a document.
 

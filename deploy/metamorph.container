@@ -1,0 +1,65 @@
+# Metamorph knowledge platform — backend + SPA.
+#
+# This quadlet is the canonical deployment. It replaces running the stack with
+# `podman compose up`: the compose file is still there for local development, but
+# production is this unit, so the app is supervised by systemd like every other
+# service on this host rather than being an unsupervised container.
+#
+# The image is built from metamorph/backend/Dockerfile:
+#   podman build -f backend/Dockerfile -t localhost/metamorph-backend:latest .
+# from the metamorph/ directory.
+#
+# Reuses existing containers rather than starting its own:
+#   postgres   -> parcimonie-pg (relational + pgvector + knowledge graph)
+#   llm        -> llm-reasoning  (127.0.0.1:8001)
+#   embeddings -> llm-embed      (127.0.0.1:8002)
+[Unit]
+Description=Metamorph knowledge platform (FastAPI + React)
+After=network-online.target parcimonie-pg.service llm-reasoning.service llm-embed.service
+Wants=network-online.target parcimonie-pg.service
+# Wants, not Requires, for the model servers: metamorph can boot without them and
+# answers 503/degraded from the endpoints that need them. Requiring them would
+# make a model restart take the knowledge base down with it.
+Wants=llm-reasoning.service llm-embed.service
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Container]
+Image=localhost/metamorph-backend:latest
+ContainerName=metamorph
+Network=host
+# No UserNS=keep-id: the app writes to bind-mounted ./originals and ./uploads and
+# has always run as root inside the container. Matching the previous deployment
+# keeps the files' ownership unchanged.
+EnvironmentFile=/home/edouard/parcimonie/metamorph/.env
+# Bind loopback only. The only intended door is Caddy on :8445, which adds the
+# operator credential; the API itself has no authentication of its own.
+# --timeout is a *worker* timeout: gunicorn kills a worker that has not produced
+# a response in that window, and the client sees a 502 while the application log
+# shows nothing at all. 120s killed a 5 GB upload mid-transfer; the proxy
+# reported "use of closed network connection" and there was no trace to explain
+# it. Long work now runs as a job (kb_jobs), but the upload transfer itself still
+# happens on the request, so this must accommodate a slow one.
+Exec=gunicorn app.main:app --bind 127.0.0.1:8000 --worker-class uvicorn.workers.UvicornWorker --workers 2 --timeout 1800
+Volume=/home/edouard/parcimonie/metamorph/originals:/app/originals:Z
+Volume=/home/edouard/parcimonie/metamorph/uploads:/app/uploads:Z
+# The master source registry. The image carries a copy; this mount makes an edit
+# to the file visible without a rebuild, and is why the reader re-resolves its
+# path on every call instead of caching one from import.
+Volume=/home/edouard/parcimonie/metamorph/registry:/app/registry:ro,Z
+# One spec file per knowledge base. The app writes it; a host path unit starts
+# or stops the matching metamorph-kb-mcp@<slug> unit. The directory is the only
+# channel between the application and the per-instance MCP servers.
+Volume=/home/edouard/parcimonie/metamorph/instances:/app/instances:Z
+
+[Service]
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=180
+# Each worker imports docling and the ORM; four workers was more than this
+# service needs and 4G contains a pathological run without touching postgres or
+# the vLLM servers.
+MemoryMax=4G
+
+[Install]
+WantedBy=default.target

@@ -425,6 +425,12 @@ MIGRATIONS: List[Migration] = [
             """,
         ),
     ),
+    Migration(
+        version="0018",
+        name="kb_jobs",
+        scope="instance",
+        apply=_create_instance_tables("kb_jobs"),
+    ),
 ]
 
 

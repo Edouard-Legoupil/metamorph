@@ -20,6 +20,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
+from starlette.responses import JSONResponse
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
@@ -87,6 +88,36 @@ async def lifespan(app: FastAPI):
         log.error("Schema init failed: %s", exc)
 
     try:
+        # A worker killed mid-job leaves its row saying "running" forever, and a UI
+        # polling it spins on work nobody is doing. Every knowledge base is marked
+        # at startup so an interrupted job reports as interrupted.
+        from app.models.sql.kb import KBInstance
+        from app.services.kb.jobs import interrupt_stale
+        from app.services.kb.session import control_session, instance_session
+
+        control = control_session()
+        try:
+            instances = [
+                row.id
+                for row in control.query(KBInstance)
+                .filter(KBInstance.database_name.isnot(None))
+                .all()
+            ]
+        finally:
+            control.close()
+        interrupted = 0
+        for instance_id in instances:
+            try:
+                with instance_session(instance_id) as (_local, db):
+                    interrupted += interrupt_stale(instance_id, db)
+            except Exception:  # noqa: BLE001 - one unreachable base must not stop boot
+                continue
+        if interrupted:
+            log.warning("Marked %s interrupted job(s) as failed", interrupted)
+    except Exception as exc:  # noqa: BLE001 - startup must not die on housekeeping
+        log.info("Job housekeeping skipped: %s", exc)
+
+    try:
         from app.services import auth_sessions
 
         created = auth_sessions.ensure_bootstrap_user()
@@ -143,6 +174,44 @@ app = FastAPI(
 
 # -- error contract -------------------------------------------------------
 errors.install(app)
+
+@app.middleware("http")
+async def _refuse_oversized_bodies(request, call_next):
+    """Answer 413 before the body is read, when it is declared too large.
+
+    A FastAPI handler cannot do this: declaring `files: UploadFile` makes
+    Starlette consume the whole multipart body *before* the handler runs, so a
+    check inside it happens after the transfer it was meant to prevent. Measured
+    badly: a 5 GB upload spent twelve minutes on the wire to reach a server that
+    then refused it — and that refusal surfaced as a proxy 502.
+
+    Content-Length is advisory and can be absent (a chunked upload), so this is a
+    fast path, not the only guard: the upload endpoint also counts bytes as it
+    streams and stops at the same limit.
+    """
+    if request.method in ("POST", "PUT", "PATCH"):
+        declared = request.headers.get("content-length")
+        if declared and declared.isdigit():
+            from app.services.kb import uploads
+
+            limit = uploads.MAX_REQUEST_BYTES
+            if int(declared) > limit:
+                return JSONResponse(
+                    status_code=413,
+                    content={
+                        "code": "PAYLOAD_TOO_LARGE",
+                        "detail": (
+                            f"This upload is {int(declared) / (1024 ** 3):.2f} GB, over the "
+                            f"{limit / (1024 ** 3):.2f} GB limit for one request. Split the "
+                            "archive and upload it in parts, or raise "
+                            "KB_UPLOAD_MAX_TOTAL_BYTES on the server."
+                        ),
+                        "limit_bytes": limit,
+                        "declared_bytes": int(declared),
+                    },
+                )
+    return await call_next(request)
+
 
 # -- per-knowledge-base path prefixes -------------------------------------
 # Added early so it wraps everything below: `/<slug>/api/...` is rewritten to

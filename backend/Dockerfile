@@ -42,4 +42,10 @@ RUN pip install gunicorn[uvloop]
 # Tell FastAPI where to find the frontend static files
 ENV FRONTEND_BUILD_DIR=/app/frontend_dist
 
-CMD ["gunicorn", "app.main:app", "--bind", "0.0.0.0:8000", "--worker-class", "uvicorn.workers.UvicornWorker", "--workers", "4", "--timeout", "60"]
+# The gunicorn timeout is a *worker* timeout: a request that has not produced a
+# response within it gets its worker killed, and the client sees a 502 with
+# nothing in the application log. 60s was far too low — a 5 GB upload was killed
+# at 120s in deployment and surfaced as "use of closed network connection" in the
+# proxy. Long operations run as jobs, but the transfer itself still happens on
+# the request, so this must accommodate a slow upload.
+CMD ["gunicorn", "app.main:app", "--bind", "0.0.0.0:8000", "--worker-class", "uvicorn.workers.UvicornWorker", "--workers", "4", "--timeout", "1800"]
