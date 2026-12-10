@@ -1,0 +1,57 @@
+# Every hook here runs the same command CI runs, so a contributor can run the
+# gate locally and get the same answer. Install once per clone:
+#
+#   pre-commit install
+#
+# Do not use --no-verify. If a hook fails, fix the cause.
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+        args: [--allow-multiple-documents]
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: [--maxkb=2048]
+      - id: detect-private-key
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.6.9
+    hooks:
+      - id: ruff
+        name: ruff (pyflakes + syntax)
+        args: [--config=backend/pyproject.toml]
+        files: ^backend/.*\.py$
+
+  - repo: local
+    hooks:
+      - id: backend-unit-tests
+        name: backend unit tests
+        entry: bash -c 'cd backend && python -m pytest tests/unit -q'
+        language: system
+        pass_filenames: false
+        files: ^backend/.*\.py$
+
+      - id: frontend-typecheck
+        name: frontend typecheck (tsc)
+        entry: bash -c 'cd frontend && npm run --silent typecheck'
+        language: system
+        pass_filenames: false
+        files: ^frontend/src/.*\.(ts|tsx)$
+
+      - id: frontend-unit-tests
+        name: frontend unit tests (vitest)
+        entry: bash -c 'cd frontend && npm run --silent test:unit'
+        language: system
+        pass_filenames: false
+        files: ^frontend/src/.*\.(ts|tsx)$
+
+      - id: gitleaks
+        name: no secrets committed
+        entry: bash -c 'git diff --cached --name-only | xargs -r grep -nIE "(BEGIN (RSA|OPENSSH|EC) PRIVATE KEY|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36})" && exit 1 || exit 0'
+        language: system
+        pass_filenames: false

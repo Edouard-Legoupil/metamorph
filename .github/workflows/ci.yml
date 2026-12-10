@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main, 001-metamorph]
+  pull_request:
+
+concurrency:
+  # Cancel superseded PR runs only: a main run is the coverage baseline.
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHON_VERSION: "3.11"
+  NODE_VERSION: "20"
+
+jobs:
+  backend:
+    name: Backend (lint, unit, integration)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: metamorph
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: metamorph_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U metamorph"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql+psycopg2://metamorph:testpass@127.0.0.1:5432/metamorph_test
+      KB_TEST_DATABASE_URL: postgresql+psycopg2://metamorph:testpass@127.0.0.1:5432/metamorph_test
+      KB_DISCOVERY_SCHEDULER: "off"
+      KB_EXTRACTION_MODE: rules
+      VECTOR_DIMENSIONS: "1024"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      # The extraction, governance and search subsystems must import and test
+      # without docling/MinerU (multi-GB, and not needed for a unit run). The
+      # full set is installed only when a job needs the ingestion pipeline.
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install ruff pytest pytest-cov pytest-asyncio pytest-mock pytest-xdist
+
+      - name: Lint (pyflakes + syntax)
+        run: ruff check --config backend/pyproject.toml backend/app backend/tests
+
+      - name: Unit and integration tests
+        env:
+          KB_DOCS_DIR: ${{ github.workspace }}/docs
+          KB_INSTANCES_DIR: /tmp/kb-instances
+        run: |
+          cd backend
+          python -m pytest tests/unit tests/integration --cov=app --cov-report=term-missing
+
+  mcp-servers:
+    name: MCP servers (contract tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install MCP dependencies and pytest
+        run: pip install -r mcp/kb/requirements.txt pytest pytest-asyncio
+
+      # Both servers are packaged as a top-level module directory (`kb/`,
+      # `wiki/`) and run with `python -m <pkg>.server`. The tests import that
+      # package by name, so the working directory must be its PARENT: running
+      # them from inside the package cannot resolve `import kb`.
+      - name: KB MCP contract tests
+        working-directory: mcp
+        run: python -m pytest kb/tests -q
+
+      - name: Wiki MCP contract tests
+        working-directory: mcp
+        run: |
+          pip install -r wiki/requirements.txt pyyaml
+          python -m pytest wiki/tests -q
+
+  frontend:
+    name: Frontend (typecheck, unit, build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - name: Typecheck
+        working-directory: frontend
+        run: npm run typecheck
+      - name: Unit tests
+        working-directory: frontend
+        run: npm run test:unit
+      - name: Build
+        working-directory: frontend
+        run: npm run build
+
+      - name: Playwright end-to-end
+        # The e2e suite needs a running stack; it is skipped until the compose
+        # profile is up in CI (tracked in the plan, §11).
+        if: ${{ vars.RUN_E2E == 'true' }}
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium && npm run test:e2e

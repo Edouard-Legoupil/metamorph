@@ -1,4 +1,11 @@
-# syntax=docker/dockerfile:1
+# syntax=podman/podman-docker:3.4
+# Compatible with both docker and podman build
+#
+# Layer order matters: the dependency manifest and pip install run before any
+# source is copied, so a code-only change reuses the pip layer. Keep the RUN/COPY
+# instructions below textually stable — editing them invalidates that cache and
+# forces a full multi-GB dependency reinstall. The .dockerignore at the context
+# root keeps node_modules/.git/host volumes out of the context.
 FROM node:18 as frontend
 WORKDIR /frontend
 COPY ./frontend/package*.json ./
@@ -8,11 +15,28 @@ RUN npm run build
 
 FROM python:3.11-slim as backend
 WORKDIR /app
-COPY ./backend/pyproject.toml ./backend/poetry.lock ./
-RUN pip install poetry && poetry config virtualenvs.create false \
-    && poetry install --only main --no-root
+
+# OCR for scanned PDFs. These are OS packages, not Python ones: there is no
+# pure-Python way to read an image-only PDF, and a discovered scan with no text
+# layer would otherwise enter the registry as an empty document. poppler-utils
+# renders pages, tesseract reads them. ~90 MB, paid once in this layer.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      tesseract-ocr tesseract-ocr-eng poppler-utils ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY ./backend/requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 COPY ./backend /app
 COPY --from=frontend /frontend/dist /app/frontend_dist
+# Master input-source registry. Baked in so the image is self-contained; the
+# quadlet mounts the host copy over /app/registry so edits are picked up without
+# a rebuild.
+COPY ./registry /app/registry
+# Authored artefacts used by the Knowledge Base Builder: the UNHCR ontology and
+# the six knowledge-card templates. They are inputs to the demo/seed path, so the
+# image must carry them alongside the code.
+COPY ./docs /app/docs
 RUN pip install gunicorn[uvloop]
 
 # Tell FastAPI where to find the frontend static files

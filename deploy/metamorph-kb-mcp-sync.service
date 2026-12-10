@@ -1,0 +1,6 @@
+[Unit]
+Description=Reconcile per-instance Metamorph KB MCP servers
+
+[Service]
+Type=oneshot
+ExecStart=/home/edouard/parcimonie/metamorph/scripts/sync_kb_mcp.sh

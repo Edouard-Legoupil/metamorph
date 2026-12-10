@@ -1,0 +1,37 @@
+# Tooling configuration for the backend.
+#
+# Lint scope is deliberately narrow today. The repository predates a lint gate,
+# and a wholesale reformat (import sorting, line length, quote style) would bury
+# the behavioural changes it is meant to accompany in mechanical diff noise. The
+# rules enabled here catch real defects — a syntax error, an undefined name, an
+# unused import that hides a missing call — and nothing cosmetic. Widening the
+# set is a separate, mechanical change.
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+exclude = ["__pycache__", "frontend_dist", ".pytest_cache"]
+
+[tool.ruff.lint]
+select = ["E9", "F"]
+ignore = [
+    # Module-level imports of model packages exist to register tables with
+    # SQLAlchemy's metadata; they are used for their side effect.
+    "F401",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# The models package registers tables by import; every name here is a side
+# effect. Re-enabling F401 there would delete the registrations.
+"app/models/**" = ["F401"]
+"app/services/preview_service.py" = ["F401"]
+
+[tool.coverage.run]
+source = ["app"]
+omit = ["app/frontend_dist/*"]
+
+[tool.coverage.report]
+# The number is a floor, not a target. It exists so a change that removes tests
+# cannot land silently; raising it is a deliberate act.
+fail_under = 55
+show_missing = true

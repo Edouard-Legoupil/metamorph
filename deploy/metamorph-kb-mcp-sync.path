@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch the KB instance directory for new or removed instances
+
+[Path]
+PathChanged=/home/edouard/parcimonie/metamorph/instances
+Unit=metamorph-kb-mcp-sync.service
+
+[Install]
+WantedBy=default.target

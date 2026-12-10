@@ -1,13 +1,16 @@
 # Core app/server
 fastapi==0.110.2
 uvicorn[standard]
-pydantic
+# email-validator: pydantic's EmailStr (used by app/api/v1/endpoints/users.py)
+# raises at import time without it, which keeps the whole API from starting.
+pydantic[email]
 pydantic-settings
 python-dotenv
 jinja2
 
-# Graph/Knowledge Graph
-neo4j==5.17.0
+# Knowledge graph: PostgreSQL (kg_entities / kg_relationships).
+# Neo4j was removed -- the graph is now expressed relationally in the shared
+# parcimonie-pg instance, so there is no graph database to run alongside it.
 
 # Task queue & cache
 celery==5.3.6
@@ -34,13 +37,27 @@ python-docx  # for Word document processing
 openpyxl  # for Excel spreadsheet processing
 python-pptx  # for PowerPoint presentation processing
 
-# AI/Langchain/Embeddings
+# AI / orchestration
+#
+# langgraph is the same orchestration layer the team app uses
+# (team/app/graphs/virtual_team.py), so both services express agent flow the same
+# way. crewai was removed with it: it pulled its own langchain version set and,
+# through HuggingFaceEmbeddings, sentence-transformers + torch (several GB) for a
+# single query-embedding call.
+langgraph>=0.2.45
+langchain-core>=0.3.15
+# Embeddings are requested from the embedding server over HTTP, so no local
+# inference stack is installed.
 litellm
 tiktoken
-crewai
 psycopg2-binary
 pgvector
-sentence-transformers
+# SQLAlchemy is imported by app.database and every model; it was missing from this
+# file, which is why the backend could not import app.main at all
+# (ModuleNotFoundError: No module named 'sqlalchemy').
+sqlalchemy>=2.0,<3
+# Password hashing for app.core.security (app/api/v1/endpoints/users.py).
+bcrypt
 
 # LLM extraction routing (Docling + MinerU) - install if available or as local module
 docling  # If PyPI not available: comment out and use local module/install
@@ -57,6 +74,9 @@ pytest-asyncio
 pytest-mock
 pytest-cov
 pytest-xdist
+# A hung test must fail the run, not the session: several suites construct
+# clients whose defaults include long network timeouts.
+pytest-timeout
 playwright
 requests-mock
 responses

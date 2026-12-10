@@ -1,211 +1,67 @@
-version: '3.9'
-
-x-common-env: &common-env
-  POSTGRES_DB: ${POSTGRES_DB}
-  POSTGRES_USER: ${POSTGRES_USER}
-  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-  PGVECTOR_ENABLED: 'true'
-  REDIS_URL: redis://redis:6379/0
-  BACKEND_URL: http://backend:8000
-  FRONTEND_URL: http://frontend:3000
-  LITELLM_PROXY_URL: http://litellm:4000
-  WIKIJS_URL: http://wikijs:3000
-  WIKIJS_API_KEY: ${WIKIJS_API_KEY}
-  SECRET_KEY: ${SECRET_KEY}
-  CORS_ORIGINS: '["http://localhost:3000"]'
-  S3_ENDPOINT: http://minio:9000
-  S3_ACCESS_KEY: ${S3_ACCESS_KEY}
-  S3_SECRET_KEY: ${S3_SECRET_KEY}
-  S3_BUCKET: ${S3_BUCKET}
-  STORAGE_PROVIDER: s3
+# Metamorph — one service.
+# DEPLOYMENT: the canonical unit is the podman quadlet
+# `~/.config/containers/systemd/metamorph.container`, which supervises this stack
+# under systemd. This compose file remains for local development only. Do not run
+# both: they bind the same loopback port 8000 and contend for the same container
+# name.
+#
+# What changed and why:
+#
+#   nginx   removed. The backend image already builds the React bundle and serves
+#           it from FastAPI (backend/Dockerfile node stage -> /app/frontend_dist,
+#           mounted by StaticFiles in app/main.py). nginx had nothing to front, and
+#           it never started anyway: on host networking it lost :80 to Caddy and
+#           crash-looped, while its upstream "backend" was a bridge-DNS name that
+#           does not exist under network_mode: host.
+#
+#   redis   removed. Nothing in the app imports a redis client.
+#   celery  removed. Nothing imports app.worker.tasks; the only scheduler is the
+#           in-process APScheduler. The pair could not start either: kombu wanted
+#           redis-py >= 6.1 and the image pinned 5.0.1.
+#   wikijs  removed. It needs its own database and a free :3000, and the knowledge
+#           cards it backed are not on the path this stack serves.
+#   minio   removed. With no object store, ingestion writes to the local volume;
+#           STORAGE_PROVIDER=local selects that in app/services/ingestion/storage.py.
+#
+# What is reused rather than duplicated:
+#   postgres -> parcimonie-pg (pgvector), database "metamorph", role "metamorph".
+#               Holds the relational schema, the pgvector embeddings, AND the
+#               knowledge graph (kg_entities / kg_relationships). Neo4j is gone.
+#   llm      -> llm-reasoning, the vLLM server on 127.0.0.1:8001 (OpenAI API)
+#   embeddings -> llm-embed, the vLLM server on 127.0.0.1:8002 (bge-m3, 1024 dims)
+#
+# Access: the backend binds loopback only on host networking, so it is not exposed
+# on the LAN by itself. Caddy publishes it on :8445 behind the operator credential.
+name: metamorph
 
 services:
   backend:
     build:
-      context: ./backend
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: backend/Dockerfile
     env_file: .env
     environment:
-      <<: *common-env
-      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
-      REDIS_URL: redis://redis:6379/0
-      LITELLM_PROXY_URL: http://litellm:4000
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      minio:
-        condition: service_healthy
-      litellm-proxy:
-        condition: service_healthy
-    ports:
-      - '8000:8000'
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:5432/${POSTGRES_DB}
+      OPENAI_API_BASE: ${LLM_BASE_URL:-http://127.0.0.1:8001/v1}
+      OPENAI_API_KEY: ${LLM_API_KEY:-local}
+      OPENAI_MODEL_NAME: ${LLM_MODEL:-qwen3-30b}
+      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-local}
+    network_mode: host
+    # Overrides the Dockerfile CMD: same worker class, two workers instead of four,
+    # and a loopback bind. Each worker imports torch and crewai, so four of them is
+    # a lot of resident memory for this service, and binding loopback is what makes
+    # Caddy the single perimeter.
+    command: >
+      gunicorn app.main:app
+      --bind 127.0.0.1:8000
+      --worker-class uvicorn.workers.UvicornWorker
+      --workers 2
+      --timeout 120
     volumes:
-      - ./uploads:/uploads
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/docs"]
-      interval: 20s
-      timeout: 10s
-      retries: 3
-
-  celery:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    command: celery -A app.worker.tasks worker --loglevel=info
-    env_file: .env
-    environment:
-      <<: *common-env
-      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
-      REDIS_URL: redis://redis:6379/0
-    depends_on:
-      - backend
-      - redis
-      - postgres
-    volumes:
-      - ./uploads:/uploads
-    healthcheck:
-      test: ["CMD", "celery", "-A", "app.worker.tasks", "status"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-
-  frontend:
-    build:
-      context: ./frontend
-      dockerfile: Dockerfile
-    env_file: .env
-    environment:
-      <<: *common-env
-      VITE_BACKEND_URL: http://localhost:8000
-      VITE_WIKIJS_URL: http://wikijs:3000
-    depends_on:
-      backend:
-        condition: service_healthy
-      wikijs:
-        condition: service_healthy
-    ports:
-      - '3000:3000'
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3000"]
-      interval: 20s
-      timeout: 10s
-      retries: 3
-
-  postgres:
-    image: ankane/pgvector:latest
-    restart: always
-    environment:
-      POSTGRES_DB: ${POSTGRES_DB}
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-    volumes:
-      - pg_data:/var/lib/postgresql/data
-    ports:
-      - '5433:5432'
-    healthcheck:
-      test: ['CMD', 'pg_isready', '-U', '${POSTGRES_USER}']
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  redis:
-    image: redis:7
-    restart: always
-    volumes:
-      - redis_data:/data
-    ports:
-      - '6379:6379'
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  wikijs:
-    image: requarks/wiki:2
-    restart: always
-    environment:
-      DB_TYPE: postgres
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_USER: ${POSTGRES_USER}
-      DB_PASS: ${POSTGRES_PASSWORD}
-      DB_NAME: ${POSTGRES_DB}
-      WIKI_USERNAME: admin@wikijs.local
-      WIKI_PASSWORD: ${WIKIJS_ADMIN_PASSWORD}
-    depends_on:
-      postgres:
-        condition: service_healthy
-    volumes:
-      - wikijs_data:/wiki/data
-    ports:
-      - '4100:3000'
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3000"]
-      interval: 20s
-      timeout: 10s
-      retries: 3
-
-  litellm-proxy:
-    image: litellm/litellm:latest
-    restart: always
-    environment:
-      LITELLM_PROXY_PORT: "4000"
-      LITELLM_MODEL_PREFERENCE: gpt-4,claude-3,ollama/llama3
-      OPENAI_API_KEY: ${OPENAI_API_KEY}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL}
-    ports:
-      - '4000:4000'
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:4000/health"]
-      interval: 20s
-      timeout: 10s
-      retries: 3
-
-  minio:
-    image: minio/minio:latest
-    restart: always
-    command: server /data --console-address ":9001"
-    environment:
-      MINIO_ROOT_USER: ${S3_ACCESS_KEY}
-      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY}
-    ports:
-      - "9000:9000"   # S3 API
-      - "9001:9001"   # MinIO console
-    volumes:
-      - minio_data:/data
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/ready"]
-      interval: 20s
-      timeout: 10s
-      retries: 3
-
-  nginx:
-    image: nginx:1.25
-    restart: always
-    depends_on:
-      - frontend
-    volumes:
-      - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-    ports:
-      - "80:80"
-      - "443:443"
-    healthcheck:
-      test: ["CMD", "nginx", "-t"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-
-volumes:
-  pg_data:
-  redis_data:
-  wikijs_data:
-  minio_data:
-  uploads:
-
-networks:
-  default:
-    driver: bridge
+      # Ingested originals and derived markdown survive a container rebuild.
+      - ./originals:/app/originals
+      - ./uploads:/app/uploads
+      # Per-instance MCP specs; the host path unit starts the servers.
+      - ./instances:/app/instances
+    mem_limit: 4g
+    restart: unless-stopped

@@ -1,0 +1,34 @@
+# Per-instance knowledge base MCP server.
+#
+# Instantiated as metamorph-kb-mcp@<slug>.service, where <slug> is the
+# knowledge-base slug. The instance's spec file is written by the application:
+#   /home/edouard/parcimonie/metamorph/instances/<slug>.env
+# and carries only the database name and loopback port — never credentials.
+#
+# Isolation is structural: the process connects to one database and has no
+# parameter that selects another, so an agent attached here can only read this
+# knowledge base. The query layer is SELECT-only and opens READ ONLY sessions.
+[Unit]
+Description=Metamorph KB MCP server (%i)
+After=network-online.target parcimonie-pg.service
+Wants=network-online.target parcimonie-pg.service
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Container]
+Image=localhost/metamorph-kb-mcp:latest
+ContainerName=metamorph-kb-mcp-%i
+Network=host
+EnvironmentFile=/home/edouard/parcimonie/metamorph/.env
+EnvironmentFile=/home/edouard/parcimonie/metamorph/instances/%i.env
+Environment=MCP_KB_HOST=127.0.0.1
+Environment=MCP_KB_TRANSPORT=streamable-http
+
+[Service]
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=120
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target

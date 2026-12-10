@@ -1,4 +1,10 @@
 # Production Docker Compose configuration for Metamorph
+# NOTE: this variant is not the deployed topology. The canonical stack is
+# docker-compose.yml (a single backend service reusing parcimonie-pg and
+# llm-reasoning). Neo4j has been removed from the project entirely -- the
+# knowledge graph lives in PostgreSQL (kg_entities / kg_relationships).
+# This file still lists redis/nginx/minio/qdrant/opensearch services that the
+# application does not use and that the canonical stack does not run.
 # Extends the base docker-compose.yml with production-specific settings
 
 version: '3.9'
