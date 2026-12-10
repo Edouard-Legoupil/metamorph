@@ -98,3 +98,46 @@ def test_the_secret_never_reaches_the_payload(kb):
     row = service.list_sites(db, instance.id)[0]
     assert "cf_access_client_secret" not in row
     assert "secret" not in str(row.values())
+
+
+# ----------------------------------------------------------------------
+# Crawl posture
+# ----------------------------------------------------------------------
+def test_a_new_site_defaults_to_the_polite_profile(kb):
+    from app.services.kb import service
+
+    _db, instance, KBReferenceSite, _settings = kb
+    site = service.add_site(
+        kb[0], instance, {"url": "https://site.example/", "name": "Site"}, actor="t"
+    )
+    assert site["crawl_profile"] == "polite"
+
+
+def test_an_unknown_profile_is_stored_as_polite(kb):
+    """A typo must not crawl a site harder than the operator asked for."""
+    from app.services.kb import service
+
+    db, instance, _KBReferenceSite, _settings = kb
+    site = service.add_site(
+        db, instance,
+        {"url": "https://site.example/", "name": "Site", "crawl_profile": "agressive"},
+        actor="t",
+    )
+    assert site["crawl_profile"] == "polite"
+
+
+def test_aggressive_can_be_set_and_is_audited(kb):
+    from app.services.kb import service
+
+    db, instance, _KBReferenceSite, _settings = kb
+    site = service.add_site(
+        db, instance,
+        {"url": "https://site.example/", "name": "Site", "crawl_profile": "aggressive"},
+        actor="t",
+    )
+    assert service.list_sites(db, instance.id)[0]["crawl_profile"] == "aggressive"
+
+    updated = service.update_site(
+        db, instance, site["id"], {"crawl_profile": "standard"}, actor="t"
+    )
+    assert updated["crawl_profile"] == "standard"

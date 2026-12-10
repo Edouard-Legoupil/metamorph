@@ -160,10 +160,24 @@ class GuardedClient:
         headers: Optional[Dict[str, str]] = None,
         timeout: float = 30.0,
         allowed_cidrs: Optional[Iterable[str]] = None,
+        http2: bool = False,
     ):
-        self._client = httpx.Client(
-            headers=headers, timeout=timeout, follow_redirects=False
-        )
+        # ``http2`` is off by default so nothing changes for an existing caller.
+        # A blocked site sometimes answers a 403 to HTTP/1.1 and 200 to HTTP/2
+        # from the same address, so an aggressive crawl asks for it — but it
+        # needs the ``h2`` package, and its absence must not fail a polite crawl.
+        try:
+            self._client = httpx.Client(
+                headers=headers,
+                timeout=timeout,
+                follow_redirects=False,
+                http2=bool(http2),
+            )
+        except ImportError:
+            log.info("HTTP/2 requested but the h2 package is absent; using HTTP/1.1")
+            self._client = httpx.Client(
+                headers=headers, timeout=timeout, follow_redirects=False
+            )
         self._allowed = allowed_cidrs
 
     def __enter__(self) -> "GuardedClient":
@@ -174,6 +188,16 @@ class GuardedClient:
 
     def close(self) -> None:
         self._client.close()
+
+    @property
+    def cookies(self):
+        """The client's cookie jar.
+
+        Exposed so a run can carry a session cookie forward — a site that sets
+        one on the seed page expects it back on every later request, and a
+        per-request client would drop it and re-earn the same block.
+        """
+        return self._client.cookies
 
     def _fetch(self, method: str, url: str, **kwargs) -> httpx.Response:
         current = url

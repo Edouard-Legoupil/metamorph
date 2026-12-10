@@ -65,6 +65,7 @@ from app.services.kb import (
     compliance,
     demo,
     discovery,
+    fetch_policy,
     extraction as extraction_lib,
     narrative as narrative_service,
     vectors,
@@ -1165,6 +1166,10 @@ def add_site(db: Session, instance: KBInstance, payload: Dict[str, Any], *, acto
         cf_access_client_id=(payload.get("cf_access_client_id") or None),
         cf_access_client_secret=(payload.get("cf_access_client_secret") or None),
         cf_token_url=(payload.get("cf_token_url") or None),
+        # Unknown values resolve to the polite profile rather than erroring: a
+        # site must never be crawled harder than the operator asked for because
+        # of a typo.
+        crawl_profile=fetch_policy.normalise(payload.get("crawl_profile")),
     )
     db.add(site)
     db.flush()
@@ -1287,6 +1292,12 @@ def update_site(
         if value != site.cf_token_url:
             site.cf_token_url = value
             changed["cf_token_url"] = value
+
+    if "crawl_profile" in payload and payload.get("crawl_profile") is not None:
+        value = fetch_policy.normalise(payload.get("crawl_profile"))
+        if value != site.crawl_profile:
+            site.crawl_profile = value
+            changed["crawl_profile"] = value
 
     if not changed:
         return site.as_dict()
@@ -1645,6 +1656,7 @@ def discover_site(
             client_id=credential["client_id"],
             client_secret=credential["client_secret"],
             token_url=credential["token_url"],
+            profile=getattr(site, "crawl_profile", None),
             max_depth=scope.get("max_depth"),
             resume_state=resume_state,
             deadline_seconds=deadline_seconds,

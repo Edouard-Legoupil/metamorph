@@ -214,6 +214,11 @@ class KBReferenceSite(KBBase):
     cf_access_client_id = Column(String(500), nullable=True)
     cf_access_client_secret = Column(String(500), nullable=True)
     cf_token_url = Column(String(1000), nullable=True)
+    # How hard this site is crawled: polite | standard | aggressive. Per site,
+    # because the acceptable posture is a property of the site's terms, not of
+    # the deployment. See services/kb/fetch_policy.py for what each one does and
+    # what none of them will do.
+    crawl_profile = Column(String(20), nullable=False, default="polite")
     last_discovered_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
@@ -230,6 +235,7 @@ class KBReferenceSite(KBBase):
             # Presence, not value: the secret must never reach a browser.
             "cf_access_client_id": self.cf_access_client_id,
             "cf_token_url": self.cf_token_url,
+            "crawl_profile": self.crawl_profile or "polite",
             "has_cloudflare_credentials": bool(
                 self.cf_access_client_id and self.cf_access_client_secret
             ),

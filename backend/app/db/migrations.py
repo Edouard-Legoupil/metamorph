@@ -388,6 +388,18 @@ MIGRATIONS: List[Migration] = [
         scope="instance",
         apply=_create_instance_tables("kb_chunk_corrections"),
     ),
+    Migration(
+        version="0016",
+        name="kb_site_crawl_profile",
+        scope="instance",
+        # Per-site crawl posture. Defaults to the polite profile, so every
+        # existing site keeps exactly the behaviour it had before this column
+        # existed.
+        statements=(
+            "ALTER TABLE kb_reference_sites "
+            "ADD COLUMN IF NOT EXISTS crawl_profile VARCHAR(20) NOT NULL DEFAULT 'polite'",
+        ),
+    ),
 ]
 
 

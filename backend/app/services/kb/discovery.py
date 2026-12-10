@@ -41,6 +41,7 @@ from urllib.parse import urldefrag, urljoin, urlparse
 import httpx
 
 from app.services import document_access, net_guard
+from app.services.kb import fetch_policy
 
 log = logging.getLogger(__name__)
 
@@ -87,6 +88,33 @@ SKIP_EXTENSIONS = (
     ".zip", ".gz", ".tar", ".mp4", ".mp3", ".woff", ".woff2", ".ttf",
 )
 SKIP_PATH_HINTS = ("/login", "/signin", "/sign-in", "/auth/", "/cdn-cgi/", "/logout")
+
+
+class _HeaderOverride:
+    """A shared client, with the per-request headers this page needs.
+
+    The referer differs by page and the Accept header differs for a document, so
+    a persistent client's defaults are not enough. httpx takes ``headers`` per
+    request, which merge over the client's defaults — this only forwards it, and
+    exists so the shared-client path keeps the same ``.get()`` shape as a fresh
+    client.
+    """
+
+    def __init__(self, client, headers):
+        self._client = client
+        self._headers = headers
+
+    def get(self, url: str, **kwargs):
+        merged = {**self._headers, **(kwargs.pop("headers", None) or {})}
+        return self._client.get(url, headers=merged, **kwargs)
+
+    def post(self, url: str, **kwargs):
+        merged = {**self._headers, **(kwargs.pop("headers", None) or {})}
+        return self._client.post(url, headers=merged, **kwargs)
+
+    @property
+    def cookies(self):
+        return self._client.cookies
 
 
 def _now_iso() -> str:
@@ -727,6 +755,102 @@ def extract_targets(
     return documents, pages, skipped_documents
 
 
+# ----------------------------------------------------------------------
+# Published interfaces (aggressive profile)
+# ----------------------------------------------------------------------
+def parse_feed(xml: str, base_url: str) -> List[str]:
+    """Links from an RSS or Atom document.
+
+    A feed is the site's own list of its documents, which makes it the most
+    reliable route there is: no rendering, no navigation, no block. Parsed with a
+    tolerant regex rather than a strict XML parser because real feeds contain
+    undeclared entities and stray markup, and a feed that fails to parse would
+    otherwise cost the whole channel.
+    """
+    out: List[str] = []
+    seen: set = set()
+
+    def add(href: str) -> None:
+        href = (href or "").strip()
+        if not href or href.startswith(("#", "mailto:")):
+            return
+        try:
+            absolute = urldefrag(urljoin(base_url, href))[0]
+        except Exception:
+            return
+        if absolute not in seen:
+            seen.add(absolute)
+            out.append(absolute)
+
+    # RSS <item><link>url</link>, Atom <entry><link href="…"/>
+    for item in re.findall(r"<(?:item|entry)\b.*?</(?:item|entry)>", xml, re.S | re.I):
+        for match in re.findall(r"<link[^>]*href=[\"']([^\"']+)[\"']", item, re.I):
+            add(match)
+        for match in re.findall(r"<link[^>]*>\s*([^<\s]+)\s*</link>", item, re.I):
+            add(match)
+        # <guid> is often the canonical URL when <link> is missing.
+        for match in re.findall(r"<guid[^>]*>\s*(https?://[^<\s]+)\s*</guid>", item, re.I):
+            add(match)
+    # A single <link rel="self"> outside an item is the feed, not a document.
+    return out
+
+
+def jsonld_document_urls(html: str, base_url: str) -> List[str]:
+    """Document URLs declared in JSON-LD.
+
+    Many sites publish a `Dataset` or `Publication` with a `contentUrl` pointing
+    at the PDF, while the visible page is a JavaScript viewer. Reading the
+    structured data gets the real file without rendering anything.
+    """
+    import json
+
+    out: List[str] = []
+    seen: set = set()
+
+    def consider(value: Any) -> None:
+        if not isinstance(value, str) or not value.startswith(("http", "/")):
+            return
+        try:
+            absolute = urldefrag(urljoin(base_url, value))[0]
+        except Exception:
+            return
+        if absolute not in seen and _is_document_url(absolute):
+            seen.add(absolute)
+            out.append(absolute)
+
+    def walk(node: Any, depth: int = 0) -> None:
+        if depth > 8:
+            return
+        if isinstance(node, dict):
+            for key in ("contentUrl", "contentURL", "url", "embedUrl", "sameAs"):
+                consider(node.get(key))
+            distribution = node.get("distribution")
+            if isinstance(distribution, list):
+                for entry in distribution:
+                    if isinstance(entry, dict):
+                        consider(entry.get("contentUrl") or entry.get("url"))
+            if isinstance(node.get("@graph"), list):
+                for entry in node["@graph"]:
+                    walk(entry, depth + 1)
+            for value in node.values():
+                if isinstance(value, (dict, list)):
+                    walk(value, depth + 1)
+        elif isinstance(node, list):
+            for entry in node:
+                walk(entry, depth + 1)
+
+    for block in re.findall(
+        r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+        html,
+        re.S | re.I,
+    ):
+        try:
+            walk(json.loads(block.strip()))
+        except Exception:  # malformed LD is common and never fatal
+            continue
+    return out
+
+
 def extract_links(html: str, base_url: str, seed: str, patterns: Iterable[str]) -> List[str]:
     """Every in-scope URL in a page, documents first.
 
@@ -907,6 +1031,7 @@ def discover(
     max_depth: Optional[int] = None,
     resume_state: Optional[Dict[str, Any]] = None,
     deadline_seconds: Optional[float] = None,
+    profile: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Fetch a reference site and return candidate documents with metadata.
 
@@ -933,6 +1058,7 @@ def discover(
     requested_seed = site_url
     site_url = document_access.resolve_document_url(site_url)
 
+    policy = fetch_policy.for_profile(profile, base_timeout=PAGE_TIMEOUT, base_workers=WORKERS)
     base_headers, auth_note = cloudflare_headers(client_id, client_secret, token_url)
     base_headers["User-Agent"] = USER_AGENT
 
@@ -950,6 +1076,9 @@ def discover(
         # A viewer URL resolves once at the seed and once per fetch; the counter
         # tells an operator that the site served shells rather than documents.
         "viewer_unwrapped": 1 if requested_seed != site_url else 0,
+        # What this run was allowed to try. An operator seeing "blocked" needs to
+        # know whether the aggressive ladder was even switched on.
+        "profile": policy.describe(),
         "depth": depth_limit,
         "errors": [],
         "started_at": _now_iso(),
@@ -976,8 +1105,36 @@ def discover(
     )
     report["pacing"] = {"initial_interval": pacer.interval}
 
+    # One client for the whole run when the profile asks for it, so cookies and
+    # the connection pool survive between requests. A per-request client drops a
+    # session cookie the site set on the seed and re-earns the same block on every
+    # page. httpx clients are safe to share across the worker threads.
+    shared_client: Optional[net_guard.GuardedClient] = None
+    if policy.persistent_client:
+        shared_client = net_guard.GuardedClient(
+            timeout=policy.timeout,
+            headers=policy.headers(),
+            http2=policy.http2,
+        )
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def site_client(referer: Optional[str] = None, *, document: bool = False):
+        if shared_client is not None:
+            # Headers are per-request here: the referer differs by page, and the
+            # shared client's defaults cannot express that.
+            yield _HeaderOverride(shared_client, policy.headers(referer=referer, document=document))
+            return
+        with net_guard.GuardedClient(
+            timeout=policy.timeout,
+            headers=policy.headers(referer=referer, document=document),
+            http2=policy.http2,
+        ) as client:
+            yield client
+
     try:
-        with net_guard.GuardedClient(timeout=PAGE_TIMEOUT, headers=base_headers) as client:
+        with site_client() as client:
             seed_response = client.get(site_url)
     except net_guard.BlockedDestination as exc:
         # A URL the outbound policy refuses is not an ordinary network failure:
@@ -1020,6 +1177,11 @@ def discover(
     queued_documents: set = set()
     page_frontier: List[Tuple[str, int]] = []
     document_queue: List[str] = []
+    # Which page linked to each queued URL. An aggressive crawl sends it as the
+    # Referer, which is both what a browser does and the difference between a
+    # hotlink-blocked CDN answering 403 or 200.
+    referer_for: Dict[str, str] = {}
+    transient_retry_done: Dict[str, bool] = {}
 
     def queue_page(url: str, depth: int) -> None:
         clean = document_access.resolve_document_url(urldefrag(url)[0])
@@ -1053,6 +1215,7 @@ def discover(
             document_hosts=document_hosts,
         )
         for document in documents:
+            referer_for.setdefault(document, page_url)
             queue_document(document)
         for skipped in skipped_documents:
             report["offsite_documents_skipped"] += 1
@@ -1062,6 +1225,7 @@ def discover(
             )
         if depth < depth_limit:
             for page in pages:
+                referer_for.setdefault(page, page_url)
                 queue_page(page, depth + 1)
 
     seen_urls.add(seed_final)
@@ -1125,6 +1289,53 @@ def discover(
             elif depth_limit >= 1:
                 queue_page(url, 1)
 
+        if policy.mine_published_interfaces:
+            # Ask the way the site advertises before fighting the front door.
+            # Both channels are cheap (a 404 costs one request) and neither is an
+            # error worth reporting when absent.
+            if (seed_meta.get("content_type") or "").startswith("text/html"):
+                declared = jsonld_document_urls(seed_response.text, seed_final)
+                if declared:
+                    report["jsonld_documents"] = len(declared)
+                    for url in declared:
+                        referer_for.setdefault(url, seed_final)
+                        queue_document(url)
+
+            feed_found = 0
+            feed_links = 0
+            for feed_path in fetch_policy.feed_paths():
+                feed_url = urljoin(site_url, feed_path)
+                if not allowed_by_robots(robots, feed_url):
+                    continue
+                try:
+                    pacer.wait()
+                    with site_client(referer=site_url) as client:
+                        response = client.get(feed_url)
+                except Exception:
+                    continue
+                if response.status_code != 200:
+                    continue
+                content_type = (response.headers.get("content-type") or "").lower()
+                body = response.text or ""
+                if "xml" not in content_type and not body.lstrip().startswith("<?xml") and "<rss" not in body[:400].lower():
+                    continue
+                entries = parse_feed(body, feed_url)
+                if not entries:
+                    continue
+                feed_found += 1
+                report.setdefault("feeds", []).append(feed_url)
+                for entry in entries:
+                    if _same_scope(site_url, entry, patterns):
+                        referer_for.setdefault(entry, feed_url)
+                        if _is_document_url(entry):
+                            queue_document(entry)
+                        elif depth_limit >= 1:
+                            queue_page(entry, 1)
+                        feed_links += 1
+            if feed_found:
+                report["feeds_found"] = feed_found
+                report["feed_links"] = feed_links
+
     report["documents_queued"] = len(document_queue)
     report["pages_queued"] = len(page_frontier)
     report["links_found"] = len(document_queue) + len(page_frontier)
@@ -1141,15 +1352,38 @@ def discover(
             report["viewer_unwrapped"] = (report.get("viewer_unwrapped") or 0) + 1
             url = resolved
         response = None
-        for attempt in range(RATE_LIMIT_RETRIES + 1):
+        for attempt in range(RATE_LIMIT_RETRIES + 1 + (1 if policy.retry_on_transient_block else 0)):
             if time.monotonic() >= deadline:
                 return {"__deadline": True, "__url": url}
             pacer.wait()
             try:
-                with net_guard.GuardedClient(timeout=PAGE_TIMEOUT, headers=base_headers) as client:
+                with site_client(
+                    referer=referer_for.get(url),
+                    document=expect_document or _is_document_url(url),
+                ) as client:
                     response = client.get(url)
             except Exception as exc:
                 return {"__error": f"{type(exc).__name__}: {exc}"[:160], "__url": url}
+
+            # A 403 on an aggressive crawl is retried once with a fresh session.
+            # A stale or poisoned cookie from an earlier page is a real cause of
+            # a spurious 403, and clearing it is what a browser does when you
+            # open a private window. A genuine block survives this, which is how
+            # we tell the two apart.
+            if (
+                response.status_code == 403
+                and policy.retry_on_transient_block
+                and attempt == 0
+                and not transient_retry_done.get(url)
+            ):
+                transient_retry_done[url] = True
+                report["block_retries"] = (report.get("block_retries") or 0) + 1
+                if shared_client is not None:
+                    try:
+                        shared_client.cookies.clear()
+                    except Exception:  # noqa: BLE001 - a jar without clear is harmless
+                        pass
+                continue
 
             if response.status_code not in (429, 503):
                 pacer.relax()

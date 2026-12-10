@@ -134,6 +134,8 @@ class SiteCreate(BaseModel):
     cf_access_client_id: Optional[str] = None
     cf_access_client_secret: Optional[str] = None
     cf_token_url: Optional[str] = None
+    # polite | standard | aggressive — see services/kb/fetch_policy.py
+    crawl_profile: Optional[str] = None
 
 
 class SiteUpdate(BaseModel):
@@ -151,6 +153,7 @@ class SiteUpdate(BaseModel):
     cf_access_client_id: Optional[str] = None
     cf_access_client_secret: Optional[str] = None
     cf_token_url: Optional[str] = None
+    crawl_profile: Optional[str] = None
 
 
 class DocumentContentUpdate(BaseModel):
