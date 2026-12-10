@@ -20,14 +20,35 @@ from typing import Any, Dict, List
 
 import yaml
 
-# In this image the layout is /app/wiki/registry.py with the registry mounted at
-# /app/registry/sources.yaml, so parents[1] is /app. (The backend copy of this
-# logic lives one level deeper, under app/services/.)
-DEFAULT_PATH = Path(__file__).resolve().parents[1] / "registry" / "sources.yaml"
+# Two layouts have to work, and a single hardcoded parent only ever got one of
+# them right:
+#
+#   image   -> /app/wiki/registry.py       -> parents[1] = /app
+#   checkout-> <repo>/mcp/wiki/registry.py -> parents[1] = <repo>/mcp  (wrong)
+#
+# The second case is what CI runs, so the shipped registry was reported as
+# missing and the contract tests failed on the first push that added a workflow.
+# Re-checked per call, like the backend's ``source_registry.registry_path``: a
+# test that points ``METAMORPH_SOURCE_REGISTRY`` at a temporary file, or an
+# operator who mounts a registry after start-up, must not be pinned to whatever
+# existed at import time.
+_CANDIDATES = (
+    Path(__file__).resolve().parents[1] / "registry" / "sources.yaml",
+    Path(__file__).resolve().parents[2] / "registry" / "sources.yaml",
+    Path(__file__).resolve().parents[3] / "registry" / "sources.yaml",
+    Path("/app/registry/sources.yaml"),
+)
+DEFAULT_PATH = _CANDIDATES[0]
 
 
 def path() -> Path:
-    return Path(os.getenv("METAMORPH_SOURCE_REGISTRY") or DEFAULT_PATH)
+    override = os.getenv("METAMORPH_SOURCE_REGISTRY")
+    if override:
+        return Path(override)
+    for candidate in _CANDIDATES:
+        if candidate.is_file():
+            return candidate
+    return DEFAULT_PATH
 
 
 def load() -> Dict[str, Any]:
