@@ -186,6 +186,42 @@ archive that the total allowed. They are now separate —
 for a document inside it — and the UI checks the selection before transferring
 anything.
 
+### An upload is slow: measure it before changing anything
+
+The upload response now reports the transfer of *this* request:
+
+```json
+{ "bytes_received": 5368709120, "receive_seconds": 61.2, "receive_mbps": 83.4 }
+```
+
+It is also logged (`upload received instance=… bytes=… seconds=… mbps=…`) and shown
+in the UI after the import. Quote that number when reporting slowness: it
+separates the wire from the application.
+
+Measured on this host, so you know what the server is not responsible for:
+
+| Path | Throughput |
+|---|---|
+| direct to the API (loopback) | 313 MB/s |
+| through Caddy, HTTP/1.1 | 625 MB/s |
+| through Caddy, HTTP/1.1 + gzip | 506 MB/s |
+| through Caddy, TLS + HTTP/2 | 291 MB/s |
+
+5 GB at 291 MB/s is about 18 seconds. If a browser upload reports far less, the
+constraint is between the browser and the host — the client's link, its WiFi, or
+its source disk. To test that path without the application:
+
+```bash
+# from the client machine; 1 GB of zeros, discarded
+head -c 1073741824 /dev/zero | curl -s -o /dev/null \
+  -w '%{speed_upload} B/s\n' -X POST --data-binary @- \
+  -H "X-API-Key: $KEY" \
+  "http://192.168.1.24:8000/api/v1/kb/instances/<id>/documents/upload"
+```
+
+A 5 GB upload over gigabit LAN should take under a minute; over 100 Mb/s Ethernet or
+WiFi it takes several, and no server change will alter that.
+
 ### An upload's progress bar is very slow
 
 Two phases, and they are measured separately for a reason: the bar shows **bytes

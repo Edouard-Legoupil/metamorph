@@ -379,6 +379,8 @@ export default function RegistryPanel({
         job_id: string;
         files: string[];
         bytes_received: number;
+        receive_seconds?: number;
+        receive_mbps?: number | null;
       }>(`/instances/${instance.id}/documents/upload`, form, (sent, total) =>
         setUploadProgress({ sent, total, phase: "sending" })
       );
@@ -398,6 +400,12 @@ export default function RegistryPanel({
       const detail = finished?.detail || {};
       const parts = [
         `${detail.imported ?? 0} candidate(s) added from ${detail.site?.name || "upload"}`,
+        // The achieved rate, reported by the server rather than guessed from the
+        // browser's clock: it is what distinguishes a slow link from a slow
+        // import, and it is the number to quote when asking why.
+        started.receive_mbps
+          ? `transferred ${formatBytes(started.bytes_received)} at ${started.receive_mbps} MB/s`
+          : "",
         detail.duplicates ? `${detail.duplicates} duplicate(s) skipped` : "",
         detail.unreadable?.length ? `${detail.unreadable.length} unreadable` : "",
         detail.problems?.length ? `${detail.problems.length} problem(s)` : "",

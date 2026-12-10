@@ -11,8 +11,10 @@ sibling of ``instance`` produced an undefined access on a fresh instance.
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
+import time
 
 from typing import Any, Dict, List, Optional
 
@@ -43,6 +45,7 @@ from app.services.kb import (
 from app.services.kb.session import get_control_instance, instance_session
 
 router = APIRouter(prefix="/kb", tags=["knowledge-base-builder"])
+log = logging.getLogger(__name__)
 
 
 def _call(fn, *args, **kwargs):
@@ -969,6 +972,7 @@ async def upload_documents(
         local_id = local.id
 
     staging = jobs.staging_dir(local_id, job_id)
+    receive_started = time.monotonic()
     received: List[tuple[str, str]] = []
     total_bytes = 0
     try:
@@ -1030,6 +1034,22 @@ async def upload_documents(
             detail=f"The upload did not complete: {type(exc).__name__}: {exc}"[:300],
         ) from exc
 
+    # Throughput of the transfer itself, measured on the server.
+    #
+    # Without this, "the upload is slow" is unattributable: the server cannot tell
+    # a slow client link from a slow disk from its own parsing. One number in the
+    # response and in the log makes the next report answerable.
+    receive_seconds = max(0.0, time.monotonic() - receive_started)
+    mb_per_second = (total_bytes / (1024 * 1024) / receive_seconds) if receive_seconds else None
+    log.info(
+        "upload received instance=%s bytes=%s seconds=%.2f mbps=%s files=%s",
+        local_id,
+        total_bytes,
+        receive_seconds,
+        f"{mb_per_second:.1f}" if mb_per_second else "n/a",
+        len(received),
+    )
+
     def work(db, job: str) -> Dict[str, Any]:
         # Paths, not bytes: an archive opened by path streams member by member,
         # while the same archive passed as bytes is resident in full before any
@@ -1061,6 +1081,8 @@ async def upload_documents(
         "status": "queued",
         "files": [name for name, _path in received],
         "bytes_received": total_bytes,
+        "receive_seconds": round(receive_seconds, 2),
+        "receive_mbps": round(mb_per_second, 1) if mb_per_second else None,
         "poll": f"/instances/{instance_id}/jobs/{job_id}",
     }
 
