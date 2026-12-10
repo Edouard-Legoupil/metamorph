@@ -8,8 +8,6 @@ Corresponds to the v3.0 data model in spec.md.
 from sqlalchemy import Column, String, Text, Integer, Float, Boolean, DateTime, ForeignKey, Enum
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
-from datetime import datetime
-from typing import List, Optional
 from enum import Enum as PyEnum
 
 from .base import Base

@@ -7,8 +7,7 @@ SQL models for topics, categories, and application settings.
 from sqlalchemy import Column, String, Text, Integer, Boolean, DateTime, Float, ForeignKey, Enum, JSON
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
-from datetime import datetime
-from typing import List, Optional, Dict, Any
+from typing import Any
 from enum import Enum as PyEnum
 
 from .base import Base

@@ -7,8 +7,6 @@ SQL models for user management and team organization.
 from sqlalchemy import Column, String, Text, Integer, Boolean, DateTime, ForeignKey, Enum
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
-from datetime import datetime
-from typing import List, Optional
 from enum import Enum as PyEnum
 
 from .base import Base
@@ -77,7 +75,16 @@ class User(Base):
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
     
     # Relationships
-    teams = relationship("TeamMember", back_populates="user", cascade="all, delete-orphan")
+    # foreign_keys is required, not cosmetic: TeamMember reaches users twice
+    # (user_id and invited_by_id), so SQLAlchemy cannot pick a join path and
+    # raises "Could not determine join condition" the first time any mapper is
+    # configured -- which happens on the first query, not at import.
+    teams = relationship(
+        "TeamMember",
+        back_populates="user",
+        cascade="all, delete-orphan",
+        foreign_keys="TeamMember.user_id",
+    )
     owned_teams = relationship("Team", back_populates="owner", foreign_keys="Team.owner_id")
     
     @property
@@ -125,7 +132,7 @@ class Team(Base):
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
     
     # Relationships
-    owner = relationship("User", back_populates="owned_teams")
+    owner = relationship("User", back_populates="owned_teams", foreign_keys=[owner_id])
     members = relationship("TeamMember", back_populates="team", cascade="all, delete-orphan")
     
     def __repr__(self):
@@ -162,7 +169,7 @@ class TeamMember(Base):
     
     # Relationships
     team = relationship("Team", back_populates="members")
-    user = relationship("User", back_populates="teams")
+    user = relationship("User", back_populates="teams", foreign_keys=[user_id])
     invited_by = relationship("User", foreign_keys=[invited_by_id])
     
     def __repr__(self):
