@@ -32,10 +32,10 @@ reported rather than silently truncated in the middle of a file.
 
 from __future__ import annotations
 
-import io
 import logging
 import os
 import re
+import shutil
 import zipfile
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -176,41 +176,49 @@ def upload_site(
     return site
 
 
-def _members(filename: str, content: bytes) -> Tuple[List[Tuple[str, bytes]], List[str], Dict[str, Any]]:
-    """Documents inside an upload: either the file itself, or a zip's members.
+def _is_zip(filename: str) -> bool:
+    return filename.lower().endswith(".zip")
 
-    Returns ``(members, problems, summary)``. A problem is a file that was seen
-    and skipped, with the reason — an upload that quietly dropped half its bundle
-    would be worse than one that refused it.
+
+def _plan(filename: str, path: str) -> Tuple[List[Any], List[str], Dict[str, Any]]:
+    """What is inside this upload, decided without decompressing it.
+
+    Returns ``(entries, problems, summary)`` where an entry is the zip member
+    object or ``None`` for a single file. Reading only the archive's central
+    directory means the work list and its size are known before a byte is
+    extracted — which is what lets the job report "12 of 340" from the start
+    instead of guessing.
     """
     problems: List[str] = []
     summary: Dict[str, Any] = {}
 
-    if not filename.lower().endswith(".zip"):
-        return [(filename, content)], problems, summary
+    if not _is_zip(filename):
+        return [None], problems, summary
 
-    members: List[Tuple[str, bytes]] = []
-    total = 0
-    skipped_junk = 0
     try:
-        with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            entries = [e for e in archive.infolist() if not e.is_dir()]
-            summary["zip_entries"] = len(entries)
-            if len(entries) > MAX_MEMBERS:
+        with zipfile.ZipFile(path) as archive:
+            entries: List[Any] = []
+            declared = [e for e in archive.infolist() if not e.is_dir()]
+            summary["zip_entries"] = len(declared)
+            if len(declared) > MAX_MEMBERS:
                 problems.append(
-                    f"archive has {len(entries)} files, more than the {MAX_MEMBERS} "
+                    f"archive has {len(declared)} files, more than the {MAX_MEMBERS} "
                     "allowed; upload it in parts"
                 )
                 return [], problems, summary
 
-            for entry in entries:
+            total = 0
+            skipped_junk = 0
+            for entry in declared:
                 name = entry.filename
                 if _is_junk(name):
                     skipped_junk += 1
                     continue
                 ext = os.path.splitext(name)[1].lower()
                 if ext not in SUPPORTED:
-                    problems.append(f"{_safe_name(name)}: unsupported type ({ext or 'no extension'})")
+                    problems.append(
+                        f"{_safe_name(name)}: unsupported type ({ext or 'no extension'})"
+                    )
                     continue
                 if entry.file_size > MAX_FILE_BYTES:
                     problems.append(
@@ -221,36 +229,59 @@ def _members(filename: str, content: bytes) -> Tuple[List[Tuple[str, bytes]], Li
                 total += entry.file_size
                 if total > MAX_TOTAL_BYTES:
                     problems.append(
-                        f"archive expands beyond the {MAX_TOTAL_BYTES // (1024 * 1024)} MB limit; "
-                        "upload it in parts"
+                        f"archive expands beyond the {MAX_TOTAL_BYTES // (1024 * 1024)} MB "
+                        "limit; upload it in parts"
                     )
                     break
-                try:
-                    with archive.open(entry) as handle:
-                        # Read one byte over the declared size: a member that
-                        # lies about its length is a decompression bomb.
-                        data = handle.read(MAX_FILE_BYTES + 1)
-                except Exception as exc:  # corrupt member, bad compression method
-                    problems.append(f"{_safe_name(name)}: could not be read ({type(exc).__name__})")
-                    continue
-                if len(data) > MAX_FILE_BYTES:
-                    problems.append(
-                        f"{_safe_name(name)}: expands beyond the per-file limit"
-                    )
-                    continue
-                members.append((name, data))
+                entries.append(entry)
+
+            summary["skipped_junk"] = skipped_junk
+            return entries, problems, summary
     except zipfile.BadZipFile:
         problems.append("not a readable zip archive")
         return [], problems, summary
 
-    summary["skipped_junk"] = skipped_junk
-    return members, problems, summary
+
+def _read_one(filename: str, path: str, entry: Any) -> Tuple[str, bytes]:
+    """The bytes of one document — the file itself, or one zip member.
+
+    One document in memory at a time is the whole point. Reading a 5 GB archive
+    into a bytes object, then every member into memory beside it, is how an upload
+    turns into swap.
+    """
+    if entry is None:
+        with open(path, "rb") as handle:
+            return filename, handle.read(MAX_FILE_BYTES + 1)
+    with zipfile.ZipFile(path) as archive:
+        with archive.open(entry) as handle:
+            # One byte over the declared size: a member that lies about its
+            # length is a decompression bomb.
+            return entry.filename, handle.read(MAX_FILE_BYTES + 1)
+
+
+def _members(filename: str, content: bytes) -> Tuple[List[Tuple[str, bytes]], List[str], Dict[str, Any]]:
+    """In-memory variant, kept for callers that already hold the bytes (tests).
+
+    The production path uses ``_plan``/``_read_one`` so that a large archive is
+    never held in memory; this exists so a small buffer stays convenient.
+    """
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(suffix=".zip" if _is_zip(filename) else "", delete=False) as handle:
+        handle.write(content)
+        path = handle.name
+    try:
+        entries, problems, summary = _plan(filename, path)
+        members = [_read_one(filename, path, entry) for entry in entries]
+        return members, problems, summary
+    finally:
+        os.unlink(path)
 
 
 def import_uploads(
     db: Session,
     instance: KBInstance,
-    files: Iterable[Tuple[str, bytes]],
+    files: Iterable[Tuple[str, Any]],
     *,
     source_name: Optional[str] = None,
     source_id: Optional[str] = None,
@@ -259,11 +290,13 @@ def import_uploads(
 ) -> Dict[str, Any]:
     """Turn uploaded files into candidate documents against one upload source.
 
-    ``source_id`` lets a curator add to an existing upload batch; otherwise a
-    source is created or reused from ``source_name``.
+    ``files`` is a sequence of ``(display name, path or bytes)``. A **path** is
+    preferred and is what the API passes: a 5 GB archive opened by path streams,
+    while the same archive passed as bytes is 5 GB of resident memory before any
+    extraction begins. Bytes are still accepted for tests and small callers.
 
-    Every document enters as a **candidate**: an uploaded file is no more reviewed
-    than a crawled one. Duplicates are suppressed by content hash, and a changed
+    Everything enters as a **candidate**: an uploaded file is no more reviewed
+    than a crawled one. Duplicates are suppressed by content hash and a changed
     file under the same name becomes a new version — both handled by
     ``upsert_candidate``, so uploads and crawls cannot diverge on those rules.
     """
@@ -282,59 +315,101 @@ def import_uploads(
     problems: List[str] = []
     archive_summary: Dict[str, Any] = {}
 
-    queue = list(files)
-    for file_index, (filename, content) in enumerate(queue, start=1):
-        if on_progress:
-            on_progress(f"reading {_safe_name(filename)}", file_index - 1, len(queue))
-        members, member_problems, summary = _members(filename, content or b"")
-        problems.extend(member_problems)
-        if summary:
-            archive_summary.update(summary)
+    # Byte callers are materialised once, in a temp directory cleaned up at the
+    # end. Path callers — which is what the API passes — are used as they are.
+    import tempfile
 
-        for inner_name, data in members:
-            ext = os.path.splitext(inner_name)[1].lower()
-            display = _safe_name(inner_name)
-            text, note = discovery.extract_binary_text(
-                data, _CONTENT_TYPES.get(ext, ""), inner_name
-            )
-            if not (text or "").strip():
-                reason = f"no text could be extracted ({note})" if note else "no text could be extracted"
-                unreadable.append(f"{display}: {reason}")
-                continue
-
-            canonical = f"{site.url}/{display.replace(' ', '-')}"
-            payload = {
-                "url": canonical,
-                "canonical_url": canonical,
-                "title": os.path.splitext(display)[0],
-                "content_type": _CONTENT_TYPES.get(ext, "application/octet-stream"),
-                "content_text": text,
-                "crawl_metadata": {
-                    "kind": "upload",
-                    "original_filename": display,
-                    "extraction_note": note,
-                    "bytes": len(data),
-                    "uploaded_by": actor,
-                },
-            }
-            # Was this exact content already registered? Asked before the upsert,
-            # because the upsert returns the existing row on a duplicate — which
-            # would otherwise be indistinguishable from a newly created one.
-            digest = content_hash(text)
-            already = (
-                db.query(KBRegistryDocument.id)
-                .filter(
-                    KBRegistryDocument.instance_id == instance.id,
-                    KBRegistryDocument.content_hash == digest,
-                )
-                .first()
-                is not None
-            )
-            doc = upsert_candidate(db, instance, site, payload, actor=actor, commit=False)
-            if already:
-                duplicates += 1
+    scratch = tempfile.mkdtemp(prefix="kb-upload-")
+    resolved: List[Tuple[str, str]] = []
+    index = 0
+    total_work = 0
+    try:
+        for position, (display, source) in enumerate(files):
+            if isinstance(source, (bytes, bytearray)):
+                path = os.path.join(scratch, f"{position}-{_safe_name(display)}")
+                with open(path, "wb") as handle:
+                    handle.write(bytes(source))
             else:
-                created.append(doc)
+                path = str(source)
+            resolved.append((display, path))
+
+        # Plan every upload first: the archive's central directory is cheap to
+        # read and gives the real work count, so the job can say "0 of 340" from
+        # the start rather than guessing.
+        planned: List[Tuple[str, str, List[Any]]] = []
+        for display, path in resolved:
+            entries, plan_problems, summary = _plan(display, path)
+            problems.extend(plan_problems)
+            if summary:
+                archive_summary.update(summary)
+            planned.append((display, path, entries))
+            total_work += len(entries)
+
+        if on_progress:
+            on_progress(f"{total_work} document(s) to import", 0, total_work)
+
+        for display, path, entries in planned:
+            for entry in entries:
+                member_name, data = _read_one(display, path, entry)
+                index += 1
+                shown = _safe_name(member_name)
+                if on_progress:
+                    on_progress(f"reading {shown}", index - 1, total_work)
+
+                ext = os.path.splitext(member_name)[1].lower()
+                if len(data) > MAX_FILE_BYTES:
+                    problems.append(f"{shown}: expands beyond the per-file limit")
+                    continue
+                text, note = discovery.extract_binary_text(
+                    data, _CONTENT_TYPES.get(ext, ""), member_name
+                )
+                # Released before the next member is read: one document in memory
+                # at a time is the point of streaming.
+                del data
+                if not (text or "").strip():
+                    reason = (
+                        f"no text could be extracted ({note})"
+                        if note
+                        else "no text could be extracted"
+                    )
+                    unreadable.append(f"{shown}: {reason}")
+                    continue
+
+                canonical = f"{site.url}/{shown.replace(' ', '-')}"
+                payload = {
+                    "url": canonical,
+                    "canonical_url": canonical,
+                    "title": os.path.splitext(shown)[0],
+                    "content_type": _CONTENT_TYPES.get(ext, "application/octet-stream"),
+                    "content_text": text,
+                    "crawl_metadata": {
+                        "kind": "upload",
+                        "original_filename": shown,
+                        "extraction_note": note,
+                        "bytes": len(text),
+                        "uploaded_by": actor,
+                    },
+                }
+                digest = content_hash(text)
+                already = (
+                    db.query(KBRegistryDocument.id)
+                    .filter(
+                        KBRegistryDocument.instance_id == instance.id,
+                        KBRegistryDocument.content_hash == digest,
+                    )
+                    .first()
+                    is not None
+                )
+                doc = upsert_candidate(db, instance, site, payload, actor=actor, commit=False)
+                if already:
+                    duplicates += 1
+                else:
+                    created.append(doc)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+    if on_progress:
+        on_progress("saving", total_work, total_work)
 
     db.commit()
     return {

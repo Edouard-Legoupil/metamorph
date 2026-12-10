@@ -12,6 +12,7 @@ sibling of ``instance`` produced an undefined access on a fresh instance.
 from __future__ import annotations
 
 import os
+import shutil
 
 from typing import Any, Dict, List, Optional
 
@@ -974,29 +975,53 @@ async def upload_documents(
         for upload in files:
             name = os.path.basename(upload.filename or "file")
             target_path = os.path.join(staging, name)
-            size = 0
-            with open(target_path, "wb") as handle:
-                while True:
-                    # 1 MB at a time: bounded memory whatever the file size.
-                    chunk = await upload.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    size += len(chunk)
-                    total_bytes += len(chunk)
-                    if total_bytes > uploads.MAX_REQUEST_BYTES:
-                        raise HTTPException(
-                            status_code=413,
-                            detail=(
-                                f"Upload exceeded the "
-                                f"{uploads.MAX_REQUEST_BYTES / (1024 ** 3):.2f} GB limit. "
-                                "Split the archive and upload it in parts."
-                            ),
-                        )
-                    handle.write(chunk)
+
+            # Starlette has already spooled the body to a temp file, so moving it
+            # is a metadata operation and copying it is a second full write of
+            # the same bytes. A 5 GB upload paid that twice: once receiving it,
+            # once "saving" it. `shutil.move` is a rename within a filesystem.
+            source_file = getattr(upload, "file", None)
+            spooled_path = getattr(source_file, "name", None)
+            moved = False
+            if isinstance(spooled_path, str) and os.path.exists(spooled_path):
+                size = os.path.getsize(spooled_path)
+                try:
+                    shutil.move(spooled_path, target_path)
+                    moved = True
+                except OSError:
+                    moved = False
+            if not moved:
+                size = 0
+                with open(target_path, "wb") as handle:
+                    while True:
+                        chunk = await upload.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        handle.write(chunk)
+
+            total_bytes += size
+            if size > uploads.MAX_FILE_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        f"{name} is {size / (1024 ** 3):.2f} GB, over the "
+                        f"{uploads.MAX_FILE_BYTES / (1024 ** 3):.2f} GB per-file limit."
+                    ),
+                )
+            if total_bytes > uploads.MAX_REQUEST_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        f"Upload exceeded the "
+                        f"{uploads.MAX_REQUEST_BYTES / (1024 ** 3):.2f} GB limit. "
+                        "Split the archive and upload it in parts."
+                    ),
+                )
             received.append((name, target_path))
-    except HTTPException as exc:
+    except HTTPException:
         jobs.clear_staging(local_id, job_id)
-        raise exc
+        raise
     except Exception as exc:  # noqa: BLE001 - a broken socket must not 500 silently
         jobs.clear_staging(local_id, job_id)
         raise HTTPException(
@@ -1005,14 +1030,13 @@ async def upload_documents(
         ) from exc
 
     def work(db, job: str) -> Dict[str, Any]:
-        staged = []
-        for name, path in received:
-            with open(path, "rb") as handle:
-                staged.append((name, handle.read()))
+        # Paths, not bytes: an archive opened by path streams member by member,
+        # while the same archive passed as bytes is resident in full before any
+        # extraction begins.
         result = uploads.import_uploads(
             db,
             db.get(service.KBInstance, local_id),
-            staged,
+            [(name, path) for name, path in received],
             source_name=source_name,
             source_id=source_id,
             actor=actor,
@@ -1020,7 +1044,7 @@ async def upload_documents(
                 local_id, job, stage=stage, done=done, total=total
             ),
         )
-        jobs.clear_staging(local_id, job)
+        jobs.clear_staging(local_id, job_id)
         return {
             "imported": result["imported"],
             "duplicates": result["duplicates"],

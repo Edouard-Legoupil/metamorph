@@ -178,8 +178,14 @@ def _run(instance_id: str, job_id: str, work: Callable[[Session, str], Dict[str,
 
             job = db.get(KBJob, job_id)
             if job is not None:
+                # Refresh first. `work` reports progress from its own session, so
+                # this one still holds the object it loaded at start — total=1,
+                # done=0 — and writing over it erased every update the job made.
+                # That is how a finished 120-document import reported "1 of 120".
+                db.refresh(job)
                 job.status = COMPLETE
-                job.done = job.total or job.done
+                if job.total:
+                    job.done = job.total
                 job.stage = "finished"
                 job.detail = {**(job.detail or {}), **(result or {})}
                 job.finished_at = _now()

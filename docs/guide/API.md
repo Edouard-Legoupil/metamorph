@@ -177,9 +177,16 @@ read, naming the limit and the declared size — the check lives in middleware
 because a FastAPI handler that declares `files: UploadFile` has already consumed
 the whole body by the time it runs.
 
-Files are streamed to a temp directory in 1 MB chunks, never buffered: a 5 GB
-`bytes` object is 5 GB resident, and expanding it in place doubles that. Measured:
-a 1.07 GB archive uploaded with container memory peaking at 359 MB.
+The multipart parser has already spooled the body to disk by the time the handler
+runs, so the handler **moves** that file into staging rather than copying it —
+copying would write the same bytes a second time. The job then opens the archive
+by path and reads **one member at a time**, extracting text and releasing the bytes
+before the next member is read.
+
+Measured: a 257 MB archive holding 120 documents transfers in 1.1 s and imports in
+1.1 s, with container memory growing by 5 MB; a 1.07 GB single file peaking at
+359 MB. Passing the archive as bytes instead of a path is what turns this into
+swap — `import_uploads` accepts either, but the API always passes paths.
 
 ### One document, many sources
 

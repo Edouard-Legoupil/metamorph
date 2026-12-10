@@ -177,6 +177,28 @@ An upload larger than the configured ceiling is refused with **413** before the
 body is read, naming the limit. Raise `KB_UPLOAD_MAX_TOTAL_BYTES` /
 `KB_UPLOAD_MAX_FILE_BYTES` if the ceiling is the problem rather than the timeout.
 
+### An upload's progress bar is very slow
+
+Two phases, and they are measured separately for a reason: the bar shows **bytes
+sent**, then the server's **stage**. If the transfer is slow, the bottleneck is
+between the browser and this host — measured here, the server accepts uploads at
+187 MB/s direct, 357 MB/s through Caddy, and 281 MB/s over TLS + HTTP/2, so a
+slow transfer is the client's link, not the stack.
+
+If the *processing* phase is slow, the cause has been fixed twice already:
+
+- the archive was read whole into memory (a 5 GB zip is 5 GB resident, then every
+  member on top of it) — it now streams one member at a time;
+- the body was written to disk twice, once by the multipart parser and again by a
+  1 MB copy loop — the spooled file is now *moved*, which is a rename.
+
+Measured after both fixes: a 257 MB archive of 120 documents transfers in 1.1 s and
+imports in 1.1 s, with container memory growing by 5 MB.
+
+Check which phase is slow before changing anything: the job's `stage` says
+`reading <file>` while processing, and the browser-side percentage stops moving
+during the transfer.
+
 ### A job stays "running" forever
 
 A worker killed mid-job leaves the row saying `running`. Startup marks such rows

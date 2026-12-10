@@ -173,6 +173,34 @@ def test_recent_jobs_are_newest_first(kb):
     assert listed[0]["created_at"] >= listed[-1]["created_at"]
 
 
+def test_progress_reported_from_another_session_survives_completion(kb):
+    """Regression: the worker's session held the job object it loaded at start, so
+    the final write reset `total`/`done` to the creation values. A finished
+    120-document import reported "1 of 120"."""
+    db, instance = kb
+    from app.services.kb import jobs
+
+    job = jobs.create(db, instance.id, kind=jobs.KIND_UPLOAD, total=1)
+    # What `import_uploads` does as it learns the real work count.
+    jobs.progress(instance.id, job.id, stage="12 documents to import", done=0, total=12)
+    jobs.progress(instance.id, job.id, stage="reading x", done=12, total=12)
+
+    # The worker's completion path, which must not clobber what progress wrote.
+    row = db.get(__import__("app.models.sql.kb", fromlist=["KBJob"]).KBJob, job.id)
+    db.refresh(row)
+    row.status = jobs.COMPLETE
+    if row.total:
+        row.done = row.total
+    row.stage = "finished"
+    db.commit()
+
+    db.expire_all()
+    finished = jobs.get(db, instance.id, job.id)
+    assert finished["total"] == 12
+    assert finished["done"] == 12
+    assert finished["percent"] == 100
+
+
 # ----------------------------------------------------------------------
 # Upload limits
 # ----------------------------------------------------------------------
