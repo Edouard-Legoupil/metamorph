@@ -635,9 +635,12 @@ components in vocabulary order rather than the strongest. Both are pinned by
 tests now. The smoke framework and its two runs were deleted afterwards, so the
 demo instance carries no verification artifacts.
 
-The correction *write* path was not exercised on the demo corpus on purpose: it
-would leave a human label on a demo document. It is covered by seven tests
-including the re-ingestion round trip.
+6. `PATCH …/chunks/{id}/section` was also exercised on the demo corpus: chunk
+   `kbc_92b2a076efe04710` moved `other` (source `default`) → `executive_summary`
+   (source `human`), the response carrying `previous_type` and the actor. The
+   chunk was then restored to its original label and the correction and audit
+   rows removed, so the demo instance is unchanged. The re-ingestion round trip
+   is covered by tests, not by re-ingesting a demo document.
 
 | Phase | Item | Status | Evidence |
 |---|---|---|---|
