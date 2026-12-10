@@ -361,6 +361,13 @@ def _mcp_token(slug: str) -> Optional[str]:
     return hmac.new(secret.encode("utf-8"), f"mcp:{slug}".encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+def mcp_token_for_slug(slug: str) -> Optional[str]:
+    """Public alias: the gateway proxy must present the same bearer the unit
+    file carries, so a caller reaching `<slug>/mcp` needs no per-instance token
+    of its own. Unset when the deployment does not require one."""
+    return _mcp_token(slug)
+
+
 def remove_mcp_spec(slug: str) -> None:
     target = mcp_spec_path(slug)
     try:
@@ -397,6 +404,14 @@ def _unique_slug(control, name: str) -> str:
     is reused.
     """
     base = slugify(name)
+    # A slug is also a URL prefix (`/<slug>/api`, `/<slug>/mcp`). One that
+    # collides with an application route would make the knowledge base
+    # unreachable at its own address, so a reserved word is suffixed rather than
+    # refused: the curator asked for a name, not for a particular URL.
+    from app.api.instance_gateway import RESERVED_SEGMENTS
+
+    if base in RESERVED_SEGMENTS:
+        base = f"{base}-kb"
     slug = base
     suffix = 2
     while True:
@@ -453,6 +468,11 @@ def create_instance(
             version = instance.ontology_version
 
         update_instance(row.id, status="active", _skip_mirror=False)
+        # The gateway caches slug→instance briefly; a new knowledge base must be
+        # reachable at its prefix immediately, not up to 20 seconds later.
+        from app.api.instance_gateway import forget
+
+        forget(row.slug)
         mirror_to_control(row.id, ontology_version=version, status="active")
     except Exception as exc:
         log.exception("Provisioning failed for %s", row.id)
@@ -551,6 +571,9 @@ def mirror_to_instance(row: KBInstance, **fields: Any) -> None:
 def archive_instance(instance_id: str) -> KBInstance:
     row = update_instance(instance_id, status="archived")
     remove_mcp_spec(row.slug)
+    from app.api.instance_gateway import forget
+
+    forget(row.slug)
     return row
 
 
@@ -575,7 +598,169 @@ def delete_instance(instance_id: str, *, hard: bool = False) -> Dict[str, Any]:
 
     remove_mcp_spec(slug)
     drop_database(database_name or "")
+    from app.api.instance_gateway import forget
+
+    forget(slug)
     return {"deleted": True, "archived": False, "instance_id": instance_id, "database_dropped": bool(database_name)}
+
+
+def database_size_bytes(database_name: Optional[str]) -> Optional[int]:
+    """On-disk size of one instance database, or None when it has none.
+
+    Asked of PostgreSQL rather than of a filesystem: the size that matters is what
+    the database believes it uses, including indexes and TOAST, and it is the
+    number an operator needs when deciding what to archive.
+    """
+    if not database_name:
+        return None
+    control = control_session()
+    try:
+        row = control.execute(
+            text("SELECT pg_database_size(:name)"), {"name": database_name}
+        ).fetchone()
+        return int(row[0]) if row and row[0] is not None else None
+    except Exception as exc:  # noqa: BLE001 - a missing database is not an error here
+        log.info("database size unavailable for %s: %s", database_name, exc)
+        return None
+    finally:
+        control.close()
+
+
+def duplicate_instance(
+    instance_id: str,
+    *,
+    name: Optional[str] = None,
+    actor: str = "metamorph",
+) -> KBInstance:
+    """Create a new knowledge base with the same structure as an existing one.
+
+    What is copied is what a curator would otherwise rebuild by hand: the
+    **published ontology**, its **card templates**, and the declared **reference
+    sites** with their scope and crawl settings.
+
+    What is not copied: documents, entities, cards and embeddings. Those are the
+    product of running the pipeline over a corpus, they are the expensive part,
+    and a duplicate that silently carried them would double the disk cost of a
+    knowledge base while looking like a fresh start. A curator who wants the same
+    corpus re-discovers it — which is also how they get the current version of each
+    document rather than a copy of a snapshot.
+
+    Cloudflare credentials are copied deliberately (they are part of how a source
+    is reached), and the duplicate's own spec file carries them, so the source
+    works on the first crawl.
+    """
+    from . import service
+
+    control = control_session()
+    try:
+        source = control.get(KBInstance, instance_id)
+        if source is None:
+            raise KeyError(f"Knowledge base instance {instance_id} not found")
+        source_name = source.name
+    finally:
+        control.close()
+
+    target_name = (name or f"{source_name} (copy)").strip() or f"{source_name} (copy)"
+    clone = create_instance(target_name, f"Duplicate of {source_name}", actor=actor)
+
+    from app.models.sql.kb import KBCardTemplate, KBOntologyVersion, KBReferenceSite
+
+    with instance_session_for_row(clone) as (instance, db):
+        # Ontology: the latest published document becomes version 1 of the copy,
+        # so the duplicate starts at a coherent version rather than at an empty
+        # one it would have to be told to fill.
+        latest = service.latest_ontology(db, instance.id)
+        if latest is not None:
+            db.query(KBOntologyVersion).filter(
+                KBOntologyVersion.instance_id == instance.id
+            ).delete()
+            db.add(
+                KBOntologyVersion(
+                    instance_id=instance.id,
+                    version=1,
+                    status="published",
+                    document=latest.document,
+                    change_summary=f"Copied from {source_name}.",
+                    created_by=actor,
+                )
+            )
+            instance.ontology_version = 1
+
+        templates = (
+            db.query(KBCardTemplate).filter(KBCardTemplate.instance_id == instance.id).all()
+        )
+        for template in templates:
+            db.delete(template)
+        db.flush()
+
+    # Read from the source with its own session: the two instances are different
+    # databases, so this cannot be one query.
+    with instance_session(instance_id) as (_source_local, source_db):
+        source_templates = [
+            {
+                "entity_type": t.entity_type,
+                "card_code": t.card_code,
+                "name": t.name,
+                "description": t.description,
+                "sections": t.sections,
+            }
+            for t in source_db.query(KBCardTemplate)
+            .filter(KBCardTemplate.instance_id == instance_id)
+            .all()
+        ]
+        source_sites = [
+            {
+                "name": s.name,
+                "url": s.url,
+                "scope": s.scope,
+                "discovery_mode": s.discovery_mode,
+                "schedule": s.schedule,
+                "cf_access_client_id": s.cf_access_client_id,
+                "cf_access_client_secret": s.cf_access_client_secret,
+                "cf_token_url": s.cf_token_url,
+                "crawl_profile": getattr(s, "crawl_profile", "polite"),
+            }
+            for s in source_db.query(KBReferenceSite)
+            .filter(KBReferenceSite.instance_id == instance_id)
+            .all()
+        ]
+
+    with instance_session_for_row(clone) as (instance, db):
+        for template in source_templates:
+            db.add(
+                KBCardTemplate(
+                    instance_id=instance.id,
+                    entity_type=template["entity_type"],
+                    card_code=template["card_code"],
+                    name=template["name"],
+                    description=template["description"],
+                    sections=template["sections"],
+                    ontology_version=instance.ontology_version,
+                    is_default=True,
+                )
+            )
+        for site in source_sites:
+            db.add(
+                KBReferenceSite(
+                    instance_id=instance.id,
+                    name=site["name"],
+                    url=site["url"],
+                    scope=site["scope"] or {},
+                    discovery_mode=site["discovery_mode"] or "one_shot",
+                    schedule=site["schedule"],
+                    status="active",
+                    cf_access_client_id=site["cf_access_client_id"],
+                    cf_access_client_secret=site["cf_access_client_secret"],
+                    cf_token_url=site["cf_token_url"],
+                    crawl_profile=site["crawl_profile"] or "polite",
+                )
+            )
+        db.commit()
+
+    from app.api.instance_gateway import forget
+
+    forget()
+    return clone
 
 
 def list_instances(include_archived: bool = True) -> List[Dict[str, Any]]:
@@ -590,6 +775,7 @@ def list_instances(include_archived: bool = True) -> List[Dict[str, Any]]:
         out = []
         for row in rows:
             data = row.as_dict()
+            data["disk_size_bytes"] = database_size_bytes(row.database_name)
             try:
                 if row.database_name:
                     with instance_session_for_row(row) as (_, db):

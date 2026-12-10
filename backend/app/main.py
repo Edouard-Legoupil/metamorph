@@ -144,6 +144,15 @@ app = FastAPI(
 # -- error contract -------------------------------------------------------
 errors.install(app)
 
+# -- per-knowledge-base path prefixes -------------------------------------
+# Added early so it wraps everything below: `/<slug>/api/...` is rewritten to
+# the instance-scoped route before routing, and `/<slug>/mcp` is proxied to that
+# instance's own server. Both are read from the control database by slug, so no
+# configuration step is needed when an instance is created.
+from app.api.instance_gateway import InstanceGateway  # noqa: E402  (needs app)
+
+app.add_middleware(InstanceGateway)
+
 # -- perimeter ------------------------------------------------------------
 if settings.allowed_hosts and settings.allowed_hosts != ["*"]:
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
