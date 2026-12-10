@@ -62,6 +62,7 @@ def probed_docs_paths() -> List[str]:
 
 
 ONTOLOGY_PATH = _docs_file("ontology", "unhcr-knowledge-ontology.ttl")
+CORE_ONTOLOGY_PATH = _docs_file("ontology", "core-knowledge-ontology.ttl")
 CARD_TEMPLATE_PATH = _docs_file("guide", "knowledge-card.yaml")
 
 # One block per subject: from a line that starts with ":Name" up to the next such
@@ -96,13 +97,96 @@ def _section_key(name: str) -> str:
     return _slug(re.sub(r"^\s*\d+(\.\d+)*[.)]?\s*", "", name)) or _slug(name)
 
 
-def parse_turtle(ttl_text: str) -> Dict[str, Any]:
-    """Turn the authored Turtle ontology into the document the builder edits.
+_ONTOLOGY_HEADER = re.compile(
+    r"<([^>\s]+)>\s+a\s+owl:Ontology\s*;(?P<body>.*?)(?=^:|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
+_DEFAULT_PREFIX = re.compile(r"@prefix\s+:\s*<([^>]+)>")
+
+
+def ontology_header(ttl_text: str) -> Dict[str, Optional[str]]:
+    """The owl:Ontology declaration: its IRI, label, version and namespace.
+
+    Read separately from the class declarations because the ``_DECL`` pattern
+    deliberately matches only ``:Name`` subjects — the header is written with a
+    full IRI, so it was previously invisible and every parsed file inherited the
+    UNHCR name and namespace no matter what it contained.
+    """
+    header: Dict[str, Optional[str]] = {
+        "iri": None,
+        "name": None,
+        "version_label": None,
+        "namespace": None,
+        "description": None,
+    }
+    match = _ONTOLOGY_HEADER.search(ttl_text)
+    if match:
+        header["iri"] = match.group(1)
+        body = match.group("body")
+        label = _LABEL.search(body)
+        version = re.search(r"owl:versionInfo\s+\"([^\"]*)\"", body)
+        comment = _COMMENT.search(body)
+        header["name"] = _clean(label.group(1)) if label else None
+        header["version_label"] = _clean(version.group(1)) if version else None
+        header["description"] = _clean(comment.group(1)) if comment else None
+        if header["iri"]:
+            header["namespace"] = header["iri"] if header["iri"].endswith(("#", "/")) else header["iri"] + "#"
+    prefix = _DEFAULT_PREFIX.search(ttl_text)
+    if prefix:
+        header["namespace"] = prefix.group(1)
+    return header
+
+
+def _inherit_relationships(entity_types: List[Dict[str, Any]]) -> None:
+    """Give every class the relationships declared on its ancestors.
+
+    ``locatedIn`` is declared once on ``Place``; a ``Country`` is a ``Place``, so
+    a Country card must be able to render it. The parser attaches an outgoing
+    relationship only to the class named in ``rdfs:domain``, which meant a
+    subclass showed no neighbourhood at all — and the ontology editor and card
+    templates read exactly that list.
+
+    Inherited entries are marked so a UI can distinguish what a type declares
+    from what it inherits, and an existing entry with the same name wins (a
+    subclass that restates a relationship narrows it deliberately).
+    """
+    by_name = {item["name"]: item for item in entity_types}
+    for item in entity_types:
+        inherited: List[Dict[str, Any]] = []
+        seen = {rel.get("name") for rel in item.get("relationships") or []}
+        parent = item.get("parent")
+        guard = 0
+        while parent and parent in by_name and guard < 10:
+            ancestor = by_name[parent]
+            for rel in ancestor.get("relationships") or []:
+                name = rel.get("name")
+                if name and name not in seen:
+                    seen.add(name)
+                    inherited.append({**rel, "inherited": True})
+            parent = ancestor.get("parent")
+            guard += 1
+        if inherited:
+            item["relationships"] = (item.get("relationships") or []) + inherited
+
+
+def parse_turtle(
+    ttl_text: str,
+    *,
+    name: Optional[str] = None,
+    version_label: Optional[str] = None,
+    source: Optional[str] = None,
+    namespace: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Turn an authored Turtle ontology into the document the builder edits.
 
     Returns a dict with ``entity_types`` (classes with properties and outgoing
     relationships), ``relationships`` (the typed object properties), and
     ``concept_schemes``. Unknown constructs are ignored rather than crashing the
     seed: a partial ontology is still usable, and the parser reports what it saw.
+
+    Identity fields come from the file's own ``owl:Ontology`` header when it has
+    one; the keyword arguments override, and exist so a caller that knows better
+    (a test, or a legacy artefact with no header) does not get a hardcoded name.
     """
 
     classes: Dict[str, Dict[str, Any]] = {}
@@ -112,7 +196,7 @@ def parse_turtle(ttl_text: str) -> Dict[str, Any]:
     concepts: List[Dict[str, Any]] = []
 
     for match in _DECL.finditer(ttl_text):
-        name = match.group(1)
+        decl_name = match.group(1)
         block = match.group(0)
         body = match.group(2)
         type_match = re.match(r"a\s+([^;]+)", body)
@@ -122,7 +206,7 @@ def parse_turtle(ttl_text: str) -> Dict[str, Any]:
 
         label_match = _LABEL.search(block)
         comment_match = _COMMENT.search(block)
-        label = _clean(label_match.group(1)) if label_match else name
+        label = _clean(label_match.group(1)) if label_match else decl_name
         comment = _clean(comment_match.group(1)) if comment_match else ""
         parent_match = _PARENT.search(block)
         domain_match = _DOMAIN.search(block)
@@ -132,8 +216,8 @@ def parse_turtle(ttl_text: str) -> Dict[str, Any]:
         cardinality_match = _CARDINALITY.search(block)
 
         if "owl:Class" in types:
-            classes[name] = {
-                "name": name,
+            classes[decl_name] = {
+                "name": decl_name,
                 "label": label,
                 "description": comment,
                 "parent": parent_match.group(1) if parent_match else None,
@@ -143,7 +227,7 @@ def parse_turtle(ttl_text: str) -> Dict[str, Any]:
         elif "owl:ObjectProperty" in types:
             object_properties.append(
                 {
-                    "name": name,
+                    "name": decl_name,
                     "label": label,
                     "description": comment,
                     "from": domain_match.group(1) if domain_match else None,
@@ -158,7 +242,7 @@ def parse_turtle(ttl_text: str) -> Dict[str, Any]:
         elif "owl:DatatypeProperty" in types:
             datatype_properties.append(
                 {
-                    "name": name,
+                    "name": decl_name,
                     "label": label,
                     "description": comment,
                     "domain": domain_match.group(1) if domain_match else None,
@@ -170,8 +254,8 @@ def parse_turtle(ttl_text: str) -> Dict[str, Any]:
             # The ontology header carries the human-readable version.
             continue
         elif "skos:ConceptScheme" in types:
-            concept_schemes[name] = {
-                "name": name,
+            concept_schemes[decl_name] = {
+                "name": decl_name,
                 "label": label,
                 "description": comment,
                 "concepts": [],
@@ -181,7 +265,7 @@ def parse_turtle(ttl_text: str) -> Dict[str, Any]:
             pref = re.search(r'skos:prefLabel\s+"([^"]*)"', block)
             concepts.append(
                 {
-                    "name": name,
+                    "name": decl_name,
                     "label": _clean(pref.group(1)) if pref else label,
                     "scheme": scheme.group(1) if scheme else None,
                 }
@@ -206,9 +290,12 @@ def parse_turtle(ttl_text: str) -> Dict[str, Any]:
     # Represent outgoing relationships on the class as well, so the ontology
     # editor can show a type's neighbourhood without scanning every edge.
     for rel in object_properties:
-        source = classes.get(rel.get("from") or "")
-        if source is not None:
-            source["relationships"].append(
+        # Named `owner`, not `source`: `source` is a keyword argument of this
+        # function, and reusing it as a loop variable silently replaced the
+        # document's provenance with the last relation's domain class.
+        owner = classes.get(rel.get("from") or "")
+        if owner is not None:
+            owner["relationships"].append(
                 {
                     "name": rel["name"],
                     "label": rel["label"],
@@ -232,12 +319,15 @@ def parse_turtle(ttl_text: str) -> Dict[str, Any]:
         return 1 + depth(classes[parent], seen)
 
     ordered = sorted(classes.values(), key=lambda c: (depth(c), c["label"].lower()))
+    _inherit_relationships(ordered)
 
+    header = ontology_header(ttl_text)
     return {
-        "name": "UNHCR Knowledge Ontology",
-        "version_label": "0.2",
-        "source": "docs/ontology/unhcr-knowledge-ontology.ttl",
-        "namespace": "https://proposalgen.unhcr.org/ontology/hko#",
+        "name": name or header["name"] or "Knowledge Ontology",
+        "version_label": version_label or header["version_label"] or "1.0",
+        "source": source or header["iri"] or "inline",
+        "namespace": namespace or header["namespace"] or "",
+        "description": header["description"],
         "entity_types": ordered,
         "relationships": object_properties,
         "global_properties": [
@@ -314,6 +404,78 @@ def load_authored_ontology() -> Dict[str, Any]:
             "Set KB_DOCS_DIR to the directory holding ontology/ and guide/."
         )
     return parse_turtle(ONTOLOGY_PATH.read_text(encoding="utf-8"))
+
+
+def load_core_ontology() -> Dict[str, Any]:
+    """The starter ontology every new knowledge base is seeded with.
+
+    Small on purpose: twenty-three classes, five abstract, twelve relationships.
+    A knowledge base needs *some* declared types before extraction can produce a
+    fact, but seeding 80 domain types a corpus will never mention is not a
+    neutral default either — it is a vocabulary the curator did not choose.
+    """
+    if not CORE_ONTOLOGY_PATH.exists():
+        raise FileNotFoundError(
+            f"Core ontology not found. Probed: {', '.join(probed_docs_paths())}. "
+            "Set KB_DOCS_DIR to the directory holding ontology/."
+        )
+    return parse_turtle(CORE_ONTOLOGY_PATH.read_text(encoding="utf-8"))
+
+
+# ----------------------------------------------------------------------
+# Presets
+# ----------------------------------------------------------------------
+# A preset is a named starting vocabulary. Two exist: the general starter and the
+# organisational one the demo is built on. "Empty" is deliberately not offered —
+# an empty ontology extracts nothing and every card comes out blank, which reads
+# as a broken system rather than a neutral one.
+PRESET_CORE = "core"
+PRESET_UNHCR = "unhcr"
+PRESETS = (PRESET_CORE, PRESET_UNHCR)
+DEFAULT_PRESET = PRESET_CORE
+
+# Types a card is worth generating for, in the core preset. Every other type is
+# still extractable; a card template is created on demand when someone asks for
+# one. Eight is the number of questions a reader actually asks about a corpus,
+# not the number of types the ontology has.
+CORE_CARD_TYPES = (
+    "Country",
+    "Organisation",
+    "Donor",
+    "Project",
+    "Programme",
+    "Policy",
+    "Situation",
+    "Evaluation",
+)
+
+
+def normalise_preset(value: Optional[str]) -> str:
+    """A known preset name, falling back to the default.
+
+    An unknown value is not an error: a client written against an older API, or a
+    typo, must not leave an instance with no vocabulary at all.
+    """
+    candidate = (value or "").strip().lower()
+    return candidate if candidate in PRESETS else DEFAULT_PRESET
+
+
+def load_preset(name: Optional[str]) -> Dict[str, Any]:
+    """The ontology document and its card templates for a preset name."""
+    preset = normalise_preset(name)
+    if preset == PRESET_UNHCR:
+        return {
+            "name": preset,
+            "ontology": load_authored_ontology(),
+            "templates": load_authored_templates(),
+            "card_types": None,  # the authored YAML is the list
+        }
+    return {
+        "name": preset,
+        "ontology": load_core_ontology(),
+        "templates": [],
+        "card_types": list(CORE_CARD_TYPES),
+    }
 
 
 def load_authored_templates() -> List[Dict[str, Any]]:

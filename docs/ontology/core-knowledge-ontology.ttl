@@ -1,0 +1,705 @@
+################################################################################
+# METAMORPH CORE KNOWLEDGE ONTOLOGY
+################################################################################
+# Purpose:   The default starting vocabulary for a new knowledge base.
+# License:   CC BY 4.0
+# Status:    Starter set — deliberately small, extended per deployment.
+################################################################################
+#
+# WHY A STARTER ONTOLOGY AT ALL
+#
+# A knowledge base with no declared types cannot extract anything: every sentence
+# becomes an "unmapped signal" and every card is empty. An empty ontology is not
+# a neutral starting point, it is a broken one.
+#
+# WHY NOT THE FULL DOMAIN ONTOLOGY
+#
+# The UNHCR ontology (docs/ontology/unhcr-knowledge-ontology.ttl) is 80+ types
+# built for one organisation's reporting. Seeding it into an unrelated knowledge
+# base gives a curator a vocabulary they did not choose, most of which the corpus
+# will never mention. This file is the opposite: the smallest set of types that
+# still supports the questions a knowledge card asks — who, where, what was done,
+# what is known, and what governs it.
+#
+# THE DESIGN RULES FOLLOWED HERE
+#
+# 1. ABSTRACT GROUPING CLASSES, so relationships can be stated once and apply to
+#    everything below them. `locatedIn` is defined on Place; Country, Region and
+#    Settlement all inherit it. This is what RDFS domain/range already mean, and
+#    it keeps the property list short.
+#
+# 2. SHALLOW HIERARCHY. At most two levels below an abstract root. A deep
+#    hierarchy is a maintenance burden and extraction rarely distinguishes the
+#    difference between sibling subclasses.
+#
+# 3. ONE PARENT PER CLASS. Multiple inheritance is legal OWL and a disaster for a
+#    starter vocabulary: an extractor cannot choose, and a curator cannot predict
+#    which properties apply.
+#
+# 4. A DESCRIPTION ON EVERY CLASS AND PROPERTY. The description is not decoration:
+#    it is what the mapping prompt and the ontology editor show, and a type with
+#    no description is a type nobody uses correctly.
+#
+# 5. PROPERTY NAMES THAT MATCH REAL COLUMN HEADERS. Extraction resolves a table
+#    column or key-value label to a property by exact normalised match
+#    ("Population" -> population). Names are therefore the common noun, and the
+#    human-readable form lives in rdfs:label.
+#
+# 6. TYPED DATA RANGES (xsd), so a value that is a date is stored as a date and a
+#    count is not silently a string.
+#
+# 7. NO PERSONAL DATA FIELDS. There is no email or phone property. A knowledge
+#    graph of operational documents does not need to hold contact details, and a
+#    field that exists will eventually be populated.
+#
+# 8. CONTROLLED VOCABULARIES (SKOS) where a value comes from a closed list, so
+#    "WASH" and "Water, Sanitation and Hygiene" do not become two sectors.
+#
+# STANDARDS ALIGNMENT (informative, not imported)
+#
+#   schema.org  Organisation, Person, Place, Country, Event, CreativeWork, Dataset
+#   SKOS        concept schemes for closed value sets
+#   IATI        activity/sector/finance vocabulary, reflected in the programming
+#               and finance properties
+#   DCAT        Dataset description (format, update frequency)
+#
+# Nothing is owl:imported. An import would make the ontology depend on a network
+# fetch at load time, which is exactly the kind of hidden dependency this
+# deployment avoids; the alignments above are stated so a future export can map
+# them deliberately.
+#
+################################################################################
+
+@prefix :        <https://metamorph.example.org/ontology/core#> .
+@prefix rdf:     <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix owl:     <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs:    <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd:     <http://www.w3.org/2001/XMLSchema#> .
+@prefix dc:      <http://purl.org/dc/elements/1.1/> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix skos:    <http://www.w3.org/2004/02/skos/core#> .
+
+<https://metamorph.example.org/ontology/core> a owl:Ontology ;
+  rdfs:label       "Metamorph Core Knowledge Ontology" ;
+  rdfs:comment     "A small, general-purpose starter vocabulary for humanitarian and development knowledge bases: agents, places, activities, information resources, indicators and context." ;
+  owl:versionInfo  "1.0" ;
+  dc:license       "CC BY 4.0" ;
+  dcterms:description "Deliberately minimal. Twenty-three classes, five of them abstract, twelve object properties and a small SKOS layer. Extend per deployment rather than importing a domain taxonomy." .
+
+
+################################################################################
+# AGENTS — who acts
+#
+# The distinction that matters operationally is not "organisation vs person" but
+# "who gives money, who does the work, and who is accountable". Those are three
+# different questions a card answers about three different actors, so they are
+# three types even though all three are organisations.
+################################################################################
+
+:Agent a owl:Class ;
+  rdfs:label   "Agent" ;
+  rdfs:comment "Anything that can act, decide, fund or be accountable. Abstract: use a subclass." .
+
+:Organisation a owl:Class ;
+  rdfs:subClassOf :Agent ;
+  rdfs:label   "Organisation" ;
+  rdfs:comment "A body of people with a shared purpose: an agency, a company, an association, a government body." .
+
+:Donor a owl:Class ;
+  rdfs:subClassOf :Organisation ;
+  rdfs:label   "Donor" ;
+  rdfs:comment "An organisation that provides funding. Separate from Organisation because a donor card asks a different question from a partner card: what this funder requires and how they decide." .
+
+:ImplementingPartner a owl:Class ;
+  rdfs:subClassOf :Organisation ;
+  rdfs:label   "Implementing Partner" ;
+  rdfs:comment "An organisation that carries out activities, usually under an agreement with a funding or coordinating body." .
+
+:Person a owl:Class ;
+  rdfs:subClassOf :Agent ;
+  rdfs:label   "Person" ;
+  rdfs:comment "An individual in a professional capacity. Roles and affiliations are relationships, not properties, so that one person can hold more than one." .
+
+
+
+################################################################################
+# PLACES — where things happen
+#
+# One abstract Place with three concrete levels. Administrative geography is how
+# operational documents are organised, and the three levels are the ones a report
+# actually distinguishes ("Kakuma camp, Turkana County, Kenya").
+################################################################################
+
+:Place a owl:Class ;
+  rdfs:label   "Place" ;
+  rdfs:comment "A geographic entity: a country, a sub-national region, a settlement or site. Abstract: use a subclass." .
+
+:Country a owl:Class ;
+  rdfs:subClassOf :Place ;
+  rdfs:label   "Country" ;
+  rdfs:comment "A sovereign state. The usual unit of operations, funding and legal jurisdiction." .
+
+:Region a owl:Class ;
+  rdfs:subClassOf :Place ;
+  rdfs:label   "Region" ;
+  rdfs:comment "A sub-national or cross-border area smaller than a country and larger than a settlement — a province, county, district or operational zone." .
+
+:Settlement a owl:Class ;
+  rdfs:subClassOf :Place ;
+  rdfs:label   "Settlement" ;
+  rdfs:comment "A populated place where people live: a camp, a village, a town, an urban neighbourhood." .
+
+
+################################################################################
+# ACTIVITIES — what was done
+#
+# Programme and Project are distinct in every results framework: a programme is a
+# portfolio with an objective, a project is a funded unit of work with a budget
+# and a reporting obligation. Collapsing them loses the level at which most
+# evaluations report.
+################################################################################
+
+:Activity a owl:Class ;
+  rdfs:label   "Activity" ;
+  rdfs:comment "Work carried out to achieve an outcome, at any level. Abstract: use Programme or Project." .
+
+:Programme a owl:Class ;
+  rdfs:subClassOf :Activity ;
+  rdfs:label   "Programme" ;
+  rdfs:comment "A coordinated portfolio of projects pursuing one objective over a period." .
+
+:Project a owl:Class ;
+  rdfs:subClassOf :Activity ;
+  rdfs:label   "Project" ;
+  rdfs:comment "A funded unit of work with defined scope, budget and period — the level at which most evaluations and donor reports are written." .
+
+
+################################################################################
+# INFORMATION RESOURCES — what is known, and where it was said
+#
+# Documents are nodes, not just provenance: a corpus is full of documents that
+# *are* the subject ("the 2024 evaluation found…"), and a card about an
+# evaluation needs to reference it.
+################################################################################
+
+:InformationResource a owl:Class ;
+  rdfs:label   "Information Resource" ;
+  rdfs:comment "A document, dataset or other recorded artefact. Abstract: use a subclass." .
+
+:Document a owl:Class ;
+  rdfs:subClassOf :InformationResource ;
+  rdfs:label   "Document" ;
+  rdfs:comment "A written artefact: a report, an evaluation, a policy paper, a brief, a manual." .
+
+:Report a owl:Class ;
+  rdfs:subClassOf :Document ;
+  rdfs:label   "Report" ;
+  rdfs:comment "A document reporting on a period, an operation or a situation." .
+
+:Evaluation a owl:Class ;
+  rdfs:subClassOf :Document ;
+  rdfs:label   "Evaluation" ;
+  rdfs:comment "A document assessing an activity's design, performance or results. Kept separate from Report because an evaluation is evidence *about* an activity and is queried that way." .
+
+:Dataset a owl:Class ;
+  rdfs:subClassOf :InformationResource ;
+  rdfs:label   "Dataset" ;
+  rdfs:comment "Structured data published as a resource — statistics, indicators, a monitoring extract." .
+
+
+################################################################################
+# GOVERNANCE AND MEASUREMENT
+################################################################################
+
+:Policy a owl:Class ;
+  rdfs:label   "Policy" ;
+  rdfs:comment "A normative instrument: a strategy, a framework, a law, a standard operating procedure. Anything that states what must or should be done." .
+
+:Indicator a owl:Class ;
+  rdfs:label   "Indicator" ;
+  rdfs:comment "A measure used to track change: coverage, outcome, output or process. Baseline and target live here because they belong to the measure, not to the activity it measures." .
+
+:Sector a owl:Class ;
+  rdfs:label   "Sector" ;
+  rdfs:comment "A thematic area of work — water, health, education, protection. The axis along which portfolios and appeals are organised." .
+
+
+################################################################################
+# CONTEXT — the situation, and what happened
+################################################################################
+
+:Situation a owl:Class ;
+  rdfs:label   "Situation" ;
+  rdfs:comment "A described state of affairs in a place and period: a displacement crisis, an emergency, an operation's context." .
+
+:Event a owl:Class ;
+  rdfs:label   "Event" ;
+  rdfs:comment "Something that happened at a time and place. Abstract: use a subclass." .
+
+:ConflictEvent a owl:Class ;
+  rdfs:subClassOf :Event ;
+  rdfs:label   "Conflict Event" ;
+  rdfs:comment "Violence, armed conflict or a related incident affecting a population." .
+
+:HazardEvent a owl:Class ;
+  rdfs:subClassOf :Event ;
+  rdfs:label   "Hazard Event" ;
+  rdfs:comment "A natural hazard event — flood, drought, earthquake, epidemic — affecting a population." .
+
+
+################################################################################
+# OBJECT PROPERTIES — the relationships
+#
+# Twelve properties, each stated once on the broadest class it applies to, so a
+# subclass inherits it. Labels are the phrases documents actually use, because
+# extraction matches the label in prose ("Kenya is located in East Africa").
+#
+# Deliberately absent: generic "related to", "mentions" and "associated with".
+# A relation that can mean anything filters nothing, and the extraction prompt
+# uses the range to decide whether a sentence is a fact at all.
+################################################################################
+
+:locatedIn a owl:ObjectProperty ;
+  rdfs:domain  :Place ;
+  rdfs:range   :Place ;
+  rdfs:label   "located in" ;
+  rdfs:comment "A place falling within a larger place: a settlement in a region, a region in a country." .
+
+:operatesIn a owl:ObjectProperty ;
+  rdfs:domain  :Organisation ;
+  rdfs:range   :Place ;
+  rdfs:label   "operates in" ;
+  rdfs:comment "An organisation active in a place. The relationship most operational documents state about their own organisation." .
+
+:funds a owl:ObjectProperty ;
+  rdfs:domain  :Donor ;
+  rdfs:range   :Activity ;
+  rdfs:label   "funds" ;
+  rdfs:comment "A donor providing money for an activity." .
+
+:implements a owl:ObjectProperty ;
+  rdfs:domain  :Organisation ;
+  rdfs:range   :Activity ;
+  rdfs:label   "implements" ;
+  rdfs:comment "An organisation carrying out an activity." .
+
+:partnersWith a owl:ObjectProperty ;
+  rdfs:domain  :Organisation ;
+  rdfs:range   :Organisation ;
+  rdfs:label   "partners with" ;
+  rdfs:comment "A working relationship between organisations. Symmetric in practice; stored once in the direction the document states." .
+
+:worksFor a owl:ObjectProperty ;
+  rdfs:domain  :Person ;
+  rdfs:range   :Organisation ;
+  rdfs:label   "works for" ;
+  rdfs:comment "A person's affiliation. A relationship rather than a property so one person can hold several." .
+
+:appliesTo a owl:ObjectProperty ;
+  rdfs:domain  :Policy ;
+  rdfs:range   :Place ;
+  rdfs:label   "applies to" ;
+  rdfs:comment "The scope of a policy: the place or population its rules govern." .
+
+:addresses a owl:ObjectProperty ;
+  rdfs:domain  :Activity ;
+  rdfs:range   :Sector ;
+  rdfs:label   "addresses" ;
+  rdfs:comment "The sector an activity works in. The axis a portfolio is analysed along." .
+
+:measures a owl:ObjectProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   :Activity ;
+  rdfs:label   "measures" ;
+  rdfs:comment "The activity whose progress an indicator tracks." .
+
+:evaluates a owl:ObjectProperty ;
+  rdfs:domain  :Evaluation ;
+  rdfs:range   :Activity ;
+  rdfs:label   "evaluates" ;
+  rdfs:comment "The activity an evaluation assesses. This is what makes an evaluation retrievable as evidence about a specific programme." .
+
+:describes a owl:ObjectProperty ;
+  rdfs:domain  :InformationResource ;
+  rdfs:range   :Situation ;
+  rdfs:label   "describes" ;
+  rdfs:comment "The situation a document or dataset documents. The link between evidence and context." .
+
+:affects a owl:ObjectProperty ;
+  rdfs:domain  :Event ;
+  rdfs:range   :Place ;
+  rdfs:label   "affects" ;
+  rdfs:comment "The place an event impacts." .
+
+
+################################################################################
+# DATATYPE PROPERTIES — the values
+#
+# Attached to the class that owns them. A property declared on an abstract class
+# is inherited by its subclasses (startDate on Activity applies to a Programme).
+################################################################################
+
+:acronym a owl:DatatypeProperty ;
+  rdfs:domain  :Organisation ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Acronym" ;
+  rdfs:comment "The short form used in the corpus (WFP, ECHO, UNHCR)." .
+
+:website a owl:DatatypeProperty ;
+  rdfs:domain  :Organisation ;
+  rdfs:range   xsd:anyURI ;
+  rdfs:label   "Website" ;
+  rdfs:comment "The organisation's public site." .
+
+:foundedYear a owl:DatatypeProperty ;
+  rdfs:domain  :Organisation ;
+  rdfs:range   xsd:gYear ;
+  rdfs:label   "Founded" ;
+  rdfs:comment "Year the organisation was established." .
+
+:instrumentType a owl:DatatypeProperty ;
+  rdfs:domain  :Donor ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Instrument type" ;
+  rdfs:comment "The funding modality a donor uses: grant, contribution, pooled fund, loan." .
+
+:mandate a owl:DatatypeProperty ;
+  rdfs:domain  :ImplementingPartner ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Mandate" ;
+  rdfs:comment "What the partner is formally responsible for delivering." .
+
+:jobTitle a owl:DatatypeProperty ;
+  rdfs:domain  :Person ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Job title" ;
+  rdfs:comment "The person's position. Not a role in a decision — that is a relationship." .
+
+:iso3 a owl:DatatypeProperty ;
+  rdfs:domain  :Country ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "ISO 3166 code" ;
+  rdfs:comment "Three-letter country code. The stable identifier that stops 'Kenya', 'KEN' and 'Republic of Kenya' becoming three nodes." .
+
+:capital a owl:DatatypeProperty ;
+  rdfs:domain  :Country ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Capital" ;
+  rdfs:comment "The country's capital city." .
+
+:population a owl:DatatypeProperty ;
+  rdfs:domain  :Country ;
+  rdfs:range   xsd:integer ;
+  rdfs:label   "Population" ;
+  rdfs:comment "Total population. A figure, so dated: a value without an as-of date is not usable evidence." .
+
+:regionCode a owl:DatatypeProperty ;
+  rdfs:domain  :Region ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Region code" ;
+  rdfs:comment "Administrative code for the region, where the corpus uses one." .
+
+:settlementType a owl:DatatypeProperty ;
+  rdfs:domain  :Settlement ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Settlement type" ;
+  rdfs:comment "Camp, village, town, urban neighbourhood. Drawn from the SettlementTypeScheme below." .
+
+:coordinates a owl:DatatypeProperty ;
+  rdfs:domain  :Settlement ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Coordinates" ;
+  rdfs:comment "Latitude and longitude in decimal degrees, as text." .
+
+:status a owl:DatatypeProperty ;
+  rdfs:domain  :Activity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Status" ;
+  rdfs:comment "Lifecycle state: planned, active, completed, suspended, cancelled." .
+
+:startDate a owl:DatatypeProperty ;
+  rdfs:domain  :Activity ;
+  rdfs:range   xsd:date ;
+  rdfs:label   "Start date" ;
+  rdfs:comment "When the activity began or is due to begin." .
+
+:endDate a owl:DatatypeProperty ;
+  rdfs:domain  :Activity ;
+  rdfs:range   xsd:date ;
+  rdfs:label   "End date" ;
+  rdfs:comment "When the activity ended or is due to end." .
+
+:programmeCode a owl:DatatypeProperty ;
+  rdfs:domain  :Programme ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Programme code" ;
+  rdfs:comment "The identifier the organisation uses for the programme." .
+
+:budgetUsd a owl:DatatypeProperty ;
+  rdfs:domain  :Activity ;
+  rdfs:range   xsd:decimal ;
+  rdfs:label   "Budget (USD)" ;
+  rdfs:comment "Approved budget in US dollars. One currency on purpose: mixed-currency comparison is a conversion problem, not a schema problem." .
+
+:projectCode a owl:DatatypeProperty ;
+  rdfs:domain  :Project ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Project code" ;
+  rdfs:comment "The identifier the organisation uses for the project." .
+
+:beneficiaryCount a owl:DatatypeProperty ;
+  rdfs:domain  :Project ;
+  rdfs:range   xsd:integer ;
+  rdfs:label   "Beneficiaries" ;
+  rdfs:comment "Number of people reached or targeted. Dated like any figure." .
+
+:publicationDate a owl:DatatypeProperty ;
+  rdfs:domain  :InformationResource ;
+  rdfs:range   xsd:date ;
+  rdfs:label   "Publication date" ;
+  rdfs:comment "When the resource was published. The single most useful fact about evidence: undated evidence is not evidence." .
+
+:language a owl:DatatypeProperty ;
+  rdfs:domain  :InformationResource ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Language" ;
+  rdfs:comment "Primary language, as an ISO 639 code or a language name." .
+
+:url a owl:DatatypeProperty ;
+  rdfs:domain  :InformationResource ;
+  rdfs:range   xsd:anyURI ;
+  rdfs:label   "URL" ;
+  rdfs:comment "Where the resource is published." .
+
+:documentType a owl:DatatypeProperty ;
+  rdfs:domain  :Document ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Document type" ;
+  rdfs:comment "Report, brief, manual, strategy, assessment, minutes." .
+
+:pageCount a owl:DatatypeProperty ;
+  rdfs:domain  :Document ;
+  rdfs:range   xsd:integer ;
+  rdfs:label   "Pages" ;
+  rdfs:comment "Length in pages; a cheap proxy for whether a document is worth opening." .
+
+:reportNumber a owl:DatatypeProperty ;
+  rdfs:domain  :Report ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Report number" ;
+  rdfs:comment "The publisher's reference number." .
+
+:evaluationType a owl:DatatypeProperty ;
+  rdfs:domain  :Evaluation ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Evaluation type" ;
+  rdfs:comment "Formative, summative, mid-term, ex-post, real-time, meta." .
+
+:evaluationPeriod a owl:DatatypeProperty ;
+  rdfs:domain  :Evaluation ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Evaluation period" ;
+  rdfs:comment "The period the evaluation covers, as written." .
+
+:format a owl:DatatypeProperty ;
+  rdfs:domain  :Dataset ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Format" ;
+  rdfs:comment "CSV, XLSX, JSON, API, shapefile." .
+
+:updateFrequency a owl:DatatypeProperty ;
+  rdfs:domain  :Dataset ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Update frequency" ;
+  rdfs:comment "How often the dataset is refreshed. A dataset with no stated refresh is of unknown currency." .
+
+:adoptionDate a owl:DatatypeProperty ;
+  rdfs:domain  :Policy ;
+  rdfs:range   xsd:date ;
+  rdfs:label   "Adoption date" ;
+  rdfs:comment "When the instrument was adopted or entered into force." .
+
+:jurisdiction a owl:DatatypeProperty ;
+  rdfs:domain  :Policy ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Jurisdiction" ;
+  rdfs:comment "The authority that adopted it, and the level it binds." .
+
+:unit a owl:DatatypeProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Unit" ;
+  rdfs:comment "Percent, count, ratio, USD. An indicator without a unit cannot be compared." .
+
+:definition a owl:DatatypeProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Definition" ;
+  rdfs:comment "What exactly the indicator counts, including its denominator." .
+
+:frequency a owl:DatatypeProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Frequency" ;
+  rdfs:comment "How often the indicator is measured." .
+
+:baselineValue a owl:DatatypeProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   xsd:decimal ;
+  rdfs:label   "Baseline" ;
+  rdfs:comment "The starting value against which change is measured." .
+
+:targetValue a owl:DatatypeProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   xsd:decimal ;
+  rdfs:label   "Target" ;
+  rdfs:comment "The intended value at the end of the period." .
+
+:sectorCode a owl:DatatypeProperty ;
+  rdfs:domain  :Sector ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Sector code" ;
+  rdfs:comment "A code from an external vocabulary (IATI sector, cluster name), where the corpus uses one." .
+
+:situationType a owl:DatatypeProperty ;
+  rdfs:domain  :Situation ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Situation type" ;
+  rdfs:comment "Displacement, emergency, protracted crisis, recovery." .
+
+:period a owl:DatatypeProperty ;
+  rdfs:domain  :Situation ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Period" ;
+  rdfs:comment "The period the description covers, as written in the source." .
+
+:affectedPopulation a owl:DatatypeProperty ;
+  rdfs:domain  :Situation ;
+  rdfs:range   xsd:integer ;
+  rdfs:label   "Affected population" ;
+  rdfs:comment "People affected by the situation. Distinct from total population and from beneficiaries." .
+
+:eventDate a owl:DatatypeProperty ;
+  rdfs:domain  :Event ;
+  rdfs:range   xsd:date ;
+  rdfs:label   "Event date" ;
+  rdfs:comment "When the event occurred." .
+
+:eventType a owl:DatatypeProperty ;
+  rdfs:domain  :Event ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Event type" ;
+  rdfs:comment "A short classification of the event." .
+
+:conflictType a owl:DatatypeProperty ;
+  rdfs:domain  :ConflictEvent ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Conflict type" ;
+  rdfs:comment "Inter-communal, armed conflict, attack, restriction of movement." .
+
+:hazardType a owl:DatatypeProperty ;
+  rdfs:domain  :HazardEvent ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Hazard type" ;
+  rdfs:comment "Flood, drought, earthquake, epidemic, cyclone, landslide." .
+
+
+################################################################################
+# GLOBAL PROPERTIES — apply to every type
+#
+# Declared with no domain, so extraction can attach them to any entity. Deliberately
+# short: a property every type carries is a property no type is distinguished by.
+################################################################################
+
+:description a owl:DatatypeProperty ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "Description" ;
+  rdfs:comment "A short free-text description." .
+
+:externalId a owl:DatatypeProperty ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "External identifier" ;
+  rdfs:comment "The identifier used by the source system, so a node can be reconciled with it." .
+
+:sourceUrl a owl:DatatypeProperty ;
+  rdfs:range   xsd:anyURI ;
+  rdfs:label   "Source URL" ;
+  rdfs:comment "Where the fact about this entity was published." .
+
+:asOfDate a owl:DatatypeProperty ;
+  rdfs:range   xsd:date ;
+  rdfs:label   "As of" ;
+  rdfs:comment "The date a figure or statement is true for. Every number needs one." .
+
+
+################################################################################
+# CONTROLLED VOCABULARIES
+#
+# A closed value set, so that synonyms do not become separate nodes. These are
+# stored and shown; enforcement is a curator decision, not a schema constraint —
+# a corpus will always contain a sector the list does not have.
+################################################################################
+
+:SectorScheme a skos:ConceptScheme ;
+  rdfs:label       "Sector" ;
+  rdfs:comment     "Common humanitarian and development sectors. Aligned with the IATI sector vocabulary and the cluster system, without importing either." .
+
+:WASH a skos:Concept ;
+  skos:inScheme :SectorScheme ;
+  skos:prefLabel "Water, sanitation and hygiene" .
+
+:Health a skos:Concept ;
+  skos:inScheme :SectorScheme ;
+  skos:prefLabel "Health" .
+
+:Education a skos:Concept ;
+  skos:inScheme :SectorScheme ;
+  skos:prefLabel "Education" .
+
+:Protection a skos:Concept ;
+  skos:inScheme :SectorScheme ;
+  skos:prefLabel "Protection" .
+
+:Shelter a skos:Concept ;
+  skos:inScheme :SectorScheme ;
+  skos:prefLabel "Shelter and non-food items" .
+
+:FoodSecurity a skos:Concept ;
+  skos:inScheme :SectorScheme ;
+  skos:prefLabel "Food security" .
+
+:Nutrition a skos:Concept ;
+  skos:inScheme :SectorScheme ;
+  skos:prefLabel "Nutrition" .
+
+:Livelihoods a skos:Concept ;
+  skos:inScheme :SectorScheme ;
+  skos:prefLabel "Livelihoods and economic recovery" .
+
+:Logistics a skos:Concept ;
+  skos:inScheme :SectorScheme ;
+  skos:prefLabel "Logistics" .
+
+:Coordination a skos:Concept ;
+  skos:inScheme :SectorScheme ;
+  skos:prefLabel "Coordination and management" .
+
+:SettlementTypeScheme a skos:ConceptScheme ;
+  rdfs:label       "Settlement type" ;
+  rdfs:comment     "The settlement forms operational documents distinguish." .
+
+:Camp a skos:Concept ;
+  skos:inScheme :SettlementTypeScheme ;
+  skos:prefLabel "Camp" .
+
+:InformalSettlement a skos:Concept ;
+  skos:inScheme :SettlementTypeScheme ;
+  skos:prefLabel "Informal settlement" .
+
+:Village a skos:Concept ;
+  skos:inScheme :SettlementTypeScheme ;
+  skos:prefLabel "Village" .
+
+:UrbanArea a skos:Concept ;
+  skos:inScheme :SettlementTypeScheme ;
+  skos:prefLabel "Urban area" .
