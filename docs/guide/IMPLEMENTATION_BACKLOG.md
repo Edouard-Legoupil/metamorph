@@ -20,6 +20,7 @@ known to be weak. The detailed plans with evidence per item live in
 | Upload files or a zip as an alternative to a source | Done. Bounded archive expansion; unreadable and skipped files reported by name |
 | Candidate table: sortable columns, document type, filter by source, select-all | Done |
 | Document registry, candidate review, versioning, content correction | Done. Content hash is identity |
+| One document, many sources — no duplicate embeddings, full source lineage | Done. `kb_document_sources`; per-source filter uses membership |
 | Ingestion: parse, chunk, embed, extract | Done. Rules mode needs no model |
 | Hybrid retrieval with per-instance weights | Done. Reports which retriever found each hit |
 | Suggestion queue, accept / dismiss / revert | Done. Every decision audited |

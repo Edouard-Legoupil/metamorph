@@ -61,6 +61,7 @@ another knowledge base is a 404, not a cross-instance read.
 | GET/PATCH/DELETE | `/instances/{id}/documents/{document_id}` | Read / decide / remove |
 | PATCH | `…/documents/{document_id}/content` | Correct the source text (new version) |
 | GET | `…/documents/{document_id}/versions` | Version history |
+| GET | `…/documents/{document_id}/sources` | Every source that included this document |
 | GET | `…/documents/{document_id}/chunks` | Chunks with section labels |
 | PATCH | `…/documents/{document_id}/chunks/{chunk_id}/section` | Human section correction |
 | POST | `…/documents/{document_id}/ingest` | Ingest (chunk, embed, extract) |
@@ -87,6 +88,29 @@ nothing is written to disk.
 
 An upload source cannot be crawled — `POST …/sites/{id}/discover` returns **400**
 with that reason rather than queuing a job that must fail.
+
+### One document, many sources
+
+A registry document is unique by **content hash**, so the same PDF found on two
+sites — or uploaded twice under different names — is one document with one set of
+chunks, one set of embeddings and one extraction. That is the expensive work, done
+once.
+
+What a single `site_id` column could not express is that both sources included
+it. `kb_document_sources` is that join: one row per (document, source), so
+
+- `GET …/documents/{id}/sources` lists every source, with the address each used;
+- `?site_id=` filters by **membership**, so a document found by two sites appears
+  under both;
+- `?site_id=none` means no *named* source, not "no row" — every document now has
+  a link row, a sourceless one with a null `site_id`;
+- the document list carries `source_count` and `sources`, so a table can show
+  "found in 2 sources" without a second request.
+
+Re-ingesting unchanged content is skipped by comparing the stored
+`ingested_hash` against the document's content hash, so the same PDF never pays
+for its embeddings twice. A changed document has a new hash and re-ingests
+normally.
 
 ### Frameworks and mapping
 

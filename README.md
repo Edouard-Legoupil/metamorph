@@ -176,6 +176,12 @@ Every run is logged with an outcome — `ok`, `empty`, `blocked` or `error` — 
 full report. Discovery never ingests: what it surfaces enters the registry as
 **candidates** and waits for review.
 
+Duplicates are detected by **content hash**, so the same PDF found by two sites is
+one document — one set of chunks, one set of embeddings, one extraction — with
+both sources recorded against it. Filtering by source uses that membership, so a
+document found twice appears under both rather than the second source looking as
+though its crawl found nothing.
+
 ### Or upload the files instead
 
 Registering a source assumes the documents live somewhere a crawler can reach.
