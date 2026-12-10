@@ -1,0 +1,1750 @@
+"""Knowledge Base Builder API.
+
+Each instance is backed by its own PostgreSQL database and its own MCP server.
+This layer resolves the control row, then opens the instance database for the
+request; the rules themselves stay in ``app.services.kb.service``.
+
+Response shape note: the instance object always embeds its ``counts``. The
+workspace renders counts directly, and a shape where counts lived only as a
+sibling of ``instance`` produced an undefined access on a fresh instance.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from app.core import authz as authz_module
+from app.core.security import get_api_key, get_principal, require_permission
+from app.services.kb import (
+    discovery_jobs,
+    eval_seed,
+    evaluation,
+    export as export_lib,
+    governance,
+    provisioning,
+    providers as providers_lib,
+    search as search_lib,
+    service,
+    usage as usage_lib,
+)
+from app.services.kb.session import get_control_instance, instance_session
+
+router = APIRouter(prefix="/kb", tags=["knowledge-base-builder"])
+
+
+def _call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _document_row(db, instance_id: str, document_id: str):
+    """Fetch one registry document inside its instance, or 404.
+
+    The lookup carries the instance filter rather than trusting the path id:
+    a document id from another knowledge base must look like a missing document,
+    not like a cross-instance read.
+    """
+    row = (
+        db.query(service.KBRegistryDocument)
+        .filter(
+            service.KBRegistryDocument.instance_id == instance_id,
+            service.KBRegistryDocument.id == document_id,
+        )
+        .first()
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return row
+
+
+def _instance_payload(instance, counts: Dict[str, Any], journey: Optional[Dict[str, Any]] = None):
+    payload = {"instance": {**instance.as_dict(), "counts": counts}}
+    if journey is not None:
+        payload["journey"] = journey
+    return payload
+
+
+class InstanceCreate(BaseModel):
+    name: str = Field(..., min_length=1)
+    description: Optional[str] = None
+    seed_demo: bool = False
+
+
+class InstanceUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    status: Optional[str] = None
+    auto_accept_threshold: Optional[float] = None
+
+
+class OntologySave(BaseModel):
+    document: Dict[str, Any]
+    change_summary: Optional[str] = None
+
+
+class TemplateCreate(BaseModel):
+    entity_type: str
+    name: str
+    card_code: Optional[str] = None
+    description: Optional[str] = None
+    sections: List[Dict[str, Any]] = []
+    is_default: bool = False
+
+
+class TemplateUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    sections: Optional[List[Dict[str, Any]]] = None
+    entity_type: Optional[str] = None
+    # Required when the edit would change cards that already exist.
+    acknowledge_impact: bool = False
+
+
+class TemplateValidate(BaseModel):
+    entity_type: str
+    name: Optional[str] = None
+    sections: List[Dict[str, Any]]
+    # Present when validating an edit: enables impact analysis against the cards
+    # already built from this template.
+    template_id: Optional[str] = None
+
+
+class SiteCreate(BaseModel):
+    name: Optional[str] = None
+    url: str
+    scope: Dict[str, Any] = {}
+    discovery_mode: str = "one_shot"
+    schedule: Optional[str] = None
+    # Cloudflare Access, for a source behind an Access application.
+    cf_access_client_id: Optional[str] = None
+    cf_access_client_secret: Optional[str] = None
+    cf_token_url: Optional[str] = None
+
+
+class SiteUpdate(BaseModel):
+    """Partial edit of a reference site. Unset fields are left alone.
+
+    ``cf_access_client_secret`` is write-only: send a value to set it, an empty
+    string to remove it, and omit the field to keep the stored secret. It is never
+    returned by any endpoint.
+    """
+    name: Optional[str] = None
+    url: Optional[str] = None
+    scope: Optional[Dict[str, Any]] = None
+    discovery_mode: Optional[str] = None
+    schedule: Optional[str] = None
+    cf_access_client_id: Optional[str] = None
+    cf_access_client_secret: Optional[str] = None
+    cf_token_url: Optional[str] = None
+
+
+class DocumentContentUpdate(BaseModel):
+    content_text: str
+    title: Optional[str] = None
+
+
+class DiscoveryRun(BaseModel):
+    candidates: Optional[List[Dict[str, Any]]] = None
+
+
+class DocumentDecision(BaseModel):
+    decision: str
+    reason: Optional[str] = None
+
+
+class BulkDecision(BaseModel):
+    document_ids: List[str]
+    decision: str
+    reason: Optional[str] = None
+
+
+class RecrawlRequest(BaseModel):
+    content_text: str
+
+
+class SuggestionResolve(BaseModel):
+    reason: Optional[str] = None
+    chosen_value: Optional[Any] = None
+
+
+class PageEdit(BaseModel):
+    section_key: str
+    content: str
+
+
+class CommentCreate(BaseModel):
+    body: str = Field(..., min_length=1)
+    section_key: Optional[str] = None
+    kind: str = "note"
+
+
+class CommentResolve(BaseModel):
+    resolved: bool = True
+
+
+class RegenerateRequest(BaseModel):
+    """``force`` replaces a hand-edited section; default is to refuse."""
+    force: bool = False
+
+
+# ----------------------------------------------------------------------
+# Instances (control database)
+# ----------------------------------------------------------------------
+@router.get("/instances")
+def list_instances(
+    include_archived: bool = True,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    return {"instances": provisioning.list_instances(include_archived=include_archived)}
+
+
+@router.post("/instances", status_code=201)
+def create_instance(
+    payload: InstanceCreate,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    instance = _call(
+        provisioning.create_instance,
+        payload.name,
+        payload.description,
+        seed_demo=payload.seed_demo,
+        actor=api_key,
+    )
+    with instance_session(instance.id) as (local, db):
+        counts = service.instance_counts(db, local.id)
+        journey = service.journey(db, local.id)
+    return _instance_payload(instance, counts, journey)
+
+
+@router.post("/instances/seed-demo", status_code=201)
+def create_demo_instance(api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
+    existing = [
+        row
+        for row in provisioning.list_instances()
+        if row["slug"].startswith("unhcr-humanitarian-knowledge-base")
+        and row["status"] != "archived"
+    ]
+    if existing:
+        instance = _call(get_control_instance, existing[0]["id"])
+        with instance_session(instance.id) as (local, db):
+            counts = service.instance_counts(db, local.id)
+            journey = service.journey(db, local.id)
+        payload = _instance_payload(instance, counts, journey)
+        payload["reused"] = True
+        return payload
+
+    instance = _call(
+        provisioning.create_instance,
+        "UNHCR Humanitarian Knowledge Base",
+        "Demonstration instance seeded from the UNHCR Knowledge Ontology (HKO) and the six authored knowledge-card templates.",
+        seed_demo=True,
+        actor=api_key,
+    )
+    with instance_session(instance.id) as (local, db):
+        counts = service.instance_counts(db, local.id)
+        journey = service.journey(db, local.id)
+    payload = _instance_payload(instance, counts, journey)
+    payload["reused"] = False
+    return payload
+
+
+@router.get("/instances/{instance_id}")
+def get_instance(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    instance = _call(get_control_instance, instance_id)
+    with instance_session(instance.id) as (local, db):
+        counts = service.instance_counts(db, local.id)
+        journey = service.journey(db, local.id)
+    return _instance_payload(instance, counts, journey)
+
+
+@router.patch("/instances/{instance_id}")
+def update_instance(
+    instance_id: str,
+    payload: InstanceUpdate,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    instance = _call(
+        provisioning.update_instance,
+        instance_id,
+        name=payload.name,
+        description=payload.description,
+        status=payload.status,
+        auto_accept_threshold=payload.auto_accept_threshold,
+    )
+    with instance_session(instance.id) as (local, db):
+        counts = service.instance_counts(db, local.id)
+        journey = service.journey(db, local.id)
+    return _instance_payload(instance, counts, journey)
+
+
+@router.delete("/instances/{instance_id}")
+def delete_instance(
+    instance_id: str,
+    hard: bool = Query(False),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    return _call(provisioning.delete_instance, instance_id, hard=hard)
+
+
+# ----------------------------------------------------------------------
+# Membership
+# ----------------------------------------------------------------------
+@router.get("/instances/{instance_id}/members")
+def list_instance_members(
+    instance_id: str,
+    principal=Depends(require_permission(authz_module.MEMBER_READ, "{instance_id}")),
+) -> Dict[str, Any]:
+    """Who may reach this knowledge base, and with what role."""
+    from app.services import auth_sessions
+
+    return {"members": auth_sessions.list_members(instance_id)}
+
+
+class MemberGrant(BaseModel):
+    user_id: str
+    role: str = "viewer"
+
+
+@router.post("/instances/{instance_id}/members", status_code=201)
+def add_instance_member(
+    instance_id: str,
+    payload: MemberGrant,
+    principal=Depends(get_principal),
+) -> Dict[str, Any]:
+    from app.core.security import effective_role
+    from app.services import auth_sessions
+
+    role = effective_role(principal, instance_id)
+    try:
+        authz_module.require(role, authz_module.MEMBER_MANAGE)
+    except authz_module.PermissionDenied as exc:
+        raise HTTPException(403, f"Role {role!r} may not manage members.") from exc
+    try:
+        member = auth_sessions.add_member(
+            instance_id, payload.user_id, payload.role, invited_by=str(principal)
+        )
+    except KeyError as exc:
+        raise HTTPException(404, "User not found") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"member": member}
+
+
+@router.delete("/instances/{instance_id}/members/{user_id}")
+def remove_instance_member(
+    instance_id: str,
+    user_id: str,
+    principal=Depends(require_permission(authz_module.MEMBER_MANAGE, "{instance_id}")),
+) -> Dict[str, Any]:
+    from app.services import auth_sessions
+
+    if not auth_sessions.remove_member(instance_id, user_id):
+        raise HTTPException(404, "Membership not found")
+    return {"status": "removed"}
+
+
+@router.get("/instances/{instance_id}/pulse")
+def instance_pulse(
+    instance_id: str,
+    window_hours: int = Query(168, ge=1, le=8760),
+    limit: int = Query(100, ge=1, le=500),
+    principal=Depends(require_permission(authz_module.PULSE_READ, "{instance_id}")),
+) -> Dict[str, Any]:
+    """Recent activity on this knowledge base, with actors classified."""
+    with instance_session(instance_id) as (local, db):
+        return governance.instance_pulse(db, local.id, window_hours=window_hours, limit=limit)
+
+
+@router.get("/instances/{instance_id}/journey")
+def journey(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return service.journey(db, local.id)
+
+
+@router.get("/instances/{instance_id}/metrics")
+def metrics(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        data = service.metrics(db, local.id)
+        data["auto_accept"]["threshold"] = local.auto_accept_threshold
+        return data
+
+
+@router.get("/instances/{instance_id}/audit")
+def audit(
+    instance_id: str,
+    limit: int = Query(100, ge=1, le=500),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {"events": service.audit_trail(db, local.id, limit=limit)}
+
+
+# ----------------------------------------------------------------------
+# Ontology
+# ----------------------------------------------------------------------
+@router.get("/instances/{instance_id}/ontology")
+def get_ontology(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        row = service.latest_ontology(db, local.id)
+        return {
+            "ontology": row.as_dict() if row else None,
+            "population": service.ontology_population(db, local.id),
+        }
+
+
+@router.put("/instances/{instance_id}/ontology")
+def save_ontology(
+    instance_id: str,
+    payload: OntologySave,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        row = _call(
+            service.save_ontology,
+            db,
+            local,
+            payload.document,
+            change_summary=payload.change_summary,
+            actor=api_key,
+        )
+        return {"ontology": row, "population": service.ontology_population(db, local.id)}
+
+
+@router.post("/instances/{instance_id}/ontology/preset")
+def apply_ontology_preset(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        result = _call(service.apply_preset, db, local, actor=api_key)
+        return {
+            **result,
+            "ontology": service.latest_ontology(db, local.id).as_dict(),
+            "population": service.ontology_population(db, local.id),
+        }
+
+
+@router.get("/instances/{instance_id}/ontology/population")
+def ontology_population(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return service.ontology_population(db, local.id)
+
+
+@router.get("/instances/{instance_id}/ontology/unmapped")
+def ontology_unmapped(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        rows = (
+            db.query(service.KBUnmappedSignal)
+            .filter(
+                service.KBUnmappedSignal.instance_id == local.id,
+                service.KBUnmappedSignal.resolved.is_(False),
+            )
+            .order_by(service.KBUnmappedSignal.occurrences.desc())
+            .all()
+        )
+        return {"signals": [row.as_dict() for row in rows]}
+
+
+# ----------------------------------------------------------------------
+# Templates
+# ----------------------------------------------------------------------
+@router.get("/instances/{instance_id}/templates")
+def list_templates(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {"templates": service.list_templates(db, local.id)}
+
+
+@router.post("/instances/{instance_id}/templates", status_code=201)
+def create_template(
+    instance_id: str,
+    payload: TemplateCreate,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        row = _call(service.create_template, db, local, payload.model_dump(), actor=api_key)
+        return {"template": row}
+
+
+@router.patch("/instances/{instance_id}/templates/{template_id}")
+def update_template(
+    instance_id: str,
+    template_id: str,
+    payload: TemplateUpdate,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        result = _call(
+            service.update_template,
+            db,
+            local,
+            template_id,
+            payload.model_dump(exclude_unset=True),
+            actor=api_key,
+            acknowledge_impact=payload.acknowledge_impact,
+        )
+        # Split explicitly: the compliance report is about the decision, the
+        # template is the result. Sharing one dict and popping a key from it
+        # would silently strip the report from the response.
+        compliance = result.pop("compliance", None)
+        changed = result.pop("changed", False)
+        stale = result.pop("cards_marked_stale", 0)
+        return {
+            "template": result,
+            "compliance": compliance,
+            "changed": changed,
+            "cards_marked_stale": stale,
+        }
+
+
+@router.post("/instances/{instance_id}/templates/validate")
+def validate_template(
+    instance_id: str,
+    payload: TemplateValidate,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return service.validate_template(
+            db,
+            local,
+            payload.model_dump(exclude={"template_id"}),
+            template_id=payload.template_id,
+        )
+
+
+@router.post("/instances/{instance_id}/templates/generate-defaults")
+def generate_defaults(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        created = _call(service.generate_default_templates, db, local, actor=api_key)
+        return {"created": created, "templates": service.list_templates(db, local.id)}
+
+
+# ----------------------------------------------------------------------
+# Registry
+# ----------------------------------------------------------------------
+@router.get("/instances/{instance_id}/sites")
+def list_sites(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {"sites": service.list_sites(db, local.id)}
+
+
+@router.post("/instances/{instance_id}/sites", status_code=201)
+def add_site(
+    instance_id: str,
+    payload: SiteCreate,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        site = _call(service.add_site, db, local, payload.model_dump(), actor=api_key)
+        return {"site": site}
+
+
+@router.patch("/instances/{instance_id}/sites/{site_id}")
+def update_site(
+    instance_id: str,
+    site_id: str,
+    payload: SiteUpdate,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        site = _call(
+            service.update_site,
+            db,
+            local,
+            site_id,
+            payload.model_dump(exclude_unset=True),
+            actor=api_key,
+        )
+        return {"site": site}
+
+
+@router.delete("/instances/{instance_id}/sites/{site_id}")
+def remove_site(
+    instance_id: str,
+    site_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        _call(service.remove_site, db, local, site_id, actor=api_key)
+        return {"removed": True, "site_id": site_id}
+
+
+@router.post("/instances/{instance_id}/sites/{site_id}/discover", status_code=202)
+def discover_site(
+    instance_id: str,
+    site_id: str,
+    payload: Optional[DiscoveryRun] = None,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Start discovery. Returns immediately with a run to poll.
+
+    A real site takes minutes to crawl politely, which no HTTP request can hold.
+    The run is a job: this returns ``202`` with its id, and the client watches the
+    run row. ``candidates`` in the body is the deterministic path used by the demo
+    and tests, which still executes inline because it is instant.
+    """
+    if payload and payload.candidates:
+        with instance_session(instance_id) as (local, db):
+            return _call(
+                service.discover_site,
+                db,
+                local,
+                site_id,
+                candidates=payload.candidates,
+                actor=api_key,
+            )
+
+    run_id = _call(discovery_jobs.submit, instance_id, site_id, trigger="manual", actor=api_key)
+    return {"run_id": run_id, "status": "queued", "outcome": None, "async": True}
+
+
+@router.get("/instances/{instance_id}/discovery-runs/{run_id}")
+def get_discovery_run(
+    instance_id: str,
+    run_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """One run, for polling a job that is still in progress."""
+    with instance_session(instance_id) as (local, db):
+        run = db.get(service.KBDiscoveryRun, run_id)
+        if run is None or run.instance_id != local.id:
+            raise HTTPException(status_code=404, detail="Run not found")
+        return {"run": run.as_dict()}
+
+
+@router.get("/instances/{instance_id}/discovery-runs")
+def list_discovery_runs(
+    instance_id: str,
+    site_id: Optional[str] = None,
+    limit: int = Query(50, ge=1, le=200),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Discovery run log: every attempt, including the ones that found nothing.
+
+    A run that surfaced nothing is the case a curator most needs to see, so these
+    are recorded rather than inferred from an unchanged registry.
+    """
+    with instance_session(instance_id) as (local, db):
+        return {
+            "runs": service.list_discovery_runs(
+                db, local, site_id=site_id, limit=limit
+            )
+        }
+
+
+@router.get("/instances/{instance_id}/documents")
+def list_documents(
+    instance_id: str,
+    status: Optional[str] = None,
+    include_content: bool = False,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {
+            "documents": service.list_documents(
+                db, local.id, status=status, include_content=include_content
+            )
+        }
+
+
+@router.post("/instances/{instance_id}/documents/bulk")
+def bulk_document_decision(
+    instance_id: str,
+    payload: BulkDecision,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            service.bulk_set_document_status,
+            db,
+            local,
+            payload.document_ids,
+            payload.decision,
+            reason=payload.reason,
+            actor=api_key,
+        )
+
+
+@router.get("/instances/{instance_id}/documents/{document_id}")
+def get_document(
+    instance_id: str,
+    document_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        row = (
+            db.query(service.KBRegistryDocument)
+            .filter(
+                service.KBRegistryDocument.instance_id == local.id,
+                service.KBRegistryDocument.id == document_id,
+            )
+            .first()
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="Document not found")
+        return {"document": row.as_dict(include_content=True)}
+
+
+@router.patch("/instances/{instance_id}/documents/{document_id}")
+def decide_document(
+    instance_id: str,
+    document_id: str,
+    payload: DocumentDecision,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        document = _call(
+            service.set_document_status,
+            db,
+            local,
+            document_id,
+            payload.decision,
+            reason=payload.reason,
+            actor=api_key,
+        )
+        return {"document": document}
+
+
+@router.delete("/instances/{instance_id}/documents/{document_id}")
+def remove_document(
+    instance_id: str,
+    document_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        document = _call(service.remove_document, db, local, document_id, actor=api_key)
+        return {"document": document}
+
+
+@router.patch("/instances/{instance_id}/documents/{document_id}/content")
+def edit_document_content(
+    instance_id: str,
+    document_id: str,
+    payload: DocumentContentUpdate,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Correct the text of a source document: new version, diff, re-ingest pending."""
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            service.edit_document_content,
+            db,
+            local,
+            document_id,
+            payload.content_text,
+            title=payload.title,
+            actor=api_key,
+        )
+
+
+@router.post("/instances/{instance_id}/documents/{document_id}/ingest")
+def ingest_document(
+    instance_id: str,
+    document_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Re-ingest and re-index a single document."""
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            service.ingest_and_index_document, db, local, document_id, actor=api_key
+        )
+
+
+@router.post("/instances/{instance_id}/documents/{document_id}/extract")
+def extract_document(
+    instance_id: str,
+    document_id: str,
+    force: bool = Query(False, description="Re-extract a document already marked extracted"),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """(Re)derive graph facts from a document's text.
+
+    Ingestion extracts automatically. This endpoint exists for the two cases
+    where the derived facts must be rebuilt without re-ingesting: the ontology
+    changed, or an earlier extraction failed and has been fixed.
+    """
+    with instance_session(instance_id) as (local, db):
+        doc = _document_row(db, local.id, document_id)
+        result = service.extract_document_record(
+            db, local, doc, actor=api_key, force=force
+        )
+        return result
+
+
+@router.get("/instances/{instance_id}/documents/{document_id}/extraction")
+def document_extraction(
+    instance_id: str,
+    document_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """The stored extraction result for a document (state, method, stats, facts)."""
+    with instance_session(instance_id) as (local, db):
+        doc = _document_row(db, local.id, document_id)
+        metadata = doc.crawl_metadata or {}
+        return {
+            "document_id": doc.id,
+            "state": doc.extraction_state,
+            "version": doc.extraction_version,
+            "error": doc.extraction_error,
+            "extraction": metadata.get("extraction"),
+            "indexed": bool(metadata.get("indexed")),
+        }
+
+
+@router.get("/instances/{instance_id}/documents/{document_id}/versions")
+def document_versions(
+    instance_id: str,
+    document_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {"versions": service.document_versions(db, local.id, document_id)}
+
+
+@router.post("/instances/{instance_id}/documents/{document_id}/recrawl")
+def recrawl_document(
+    instance_id: str,
+    document_id: str,
+    payload: RecrawlRequest,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            service.recrawl_document, db, local, document_id, payload.content_text, actor=api_key
+        )
+
+
+
+
+
+
+# ----------------------------------------------------------------------
+# Export
+# ----------------------------------------------------------------------
+@router.get("/instances/{instance_id}/export/brief")
+def export_brief_dry_run(
+    instance_id: str,
+    include_unverified: bool = Query(False),
+    principal=Depends(require_permission(authz_module.INSTANCE_READ, "{instance_id}")),
+) -> Dict[str, Any]:
+    """What a Word export would contain: cards in, cards out, and why."""
+    with instance_session(instance_id) as (local, db):
+        return export_lib.build_plan(db, local, include_unverified=include_unverified)
+
+
+@router.post("/instances/{instance_id}/export/brief")
+def export_brief(
+    instance_id: str,
+    include_unverified: bool = Query(False),
+    title: Optional[str] = Query(None, max_length=200),
+    principal=Depends(require_permission(authz_module.INSTANCE_READ, "{instance_id}")),
+):
+    """Download a Word brief assembled from approved cards."""
+    from fastapi import Response
+
+    with instance_session(instance_id) as (local, db):
+        payload = export_lib.write_document(
+            db, local, include_unverified=include_unverified, title=title
+        )
+        slug = local.slug
+    filename = f"{slug}-brief.docx"
+    return Response(
+        content=payload,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# ----------------------------------------------------------------------
+# Ratings
+# ----------------------------------------------------------------------
+class RatingIn(BaseModel):
+    query: str = Field(min_length=1, max_length=2000)
+    result_kind: str = "document"
+    result_id: str
+    rating: int = Field(ge=1, le=5)
+    comment: Optional[str] = Field(None, max_length=2000)
+
+
+@router.post("/instances/{instance_id}/ratings", status_code=201)
+def rate_result(
+    instance_id: str,
+    payload: RatingIn,
+    principal=Depends(require_permission(authz_module.SEARCH_READ, "{instance_id}")),
+) -> Dict[str, Any]:
+    """Rate one search result. Feedback only; it does not change ranking."""
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            service.rate_result, db, local,
+            query=payload.query, result_kind=payload.result_kind,
+            result_id=payload.result_id, rating=payload.rating,
+            comment=payload.comment, rater=str(principal),
+        )
+
+
+@router.get("/instances/{instance_id}/ratings/summary")
+def rating_summary(
+    instance_id: str,
+    principal=Depends(require_permission(authz_module.SEARCH_READ, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return service.rating_summary(db, local.id)
+
+
+# ----------------------------------------------------------------------
+# Model providers
+# ----------------------------------------------------------------------
+class ProviderCreate(BaseModel):
+    kind: str
+    name: str
+    base_url: str
+    model: str
+    dimensions: Optional[int] = None
+    api_key_ref: Optional[str] = None
+    is_default: bool = True
+
+
+@router.get("/instances/{instance_id}/models/providers")
+def list_model_providers(
+    instance_id: str,
+    principal=Depends(require_permission(authz_module.SEARCH_READ, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {"providers": providers_lib.list_providers(db, local.id)}
+
+
+@router.get("/instances/{instance_id}/models/resolved")
+def resolved_model_providers(
+    instance_id: str,
+    principal=Depends(require_permission(authz_module.SEARCH_READ, "{instance_id}")),
+) -> Dict[str, Any]:
+    """What each kind currently resolves to, and where the choice came from."""
+    with instance_session(instance_id) as (local, db):
+        return {
+            kind: providers_lib.resolve(db, local.id, kind)
+            for kind in providers_lib.KINDS
+        }
+
+
+@router.post("/instances/{instance_id}/models/providers", status_code=201)
+def add_model_provider(
+    instance_id: str,
+    payload: ProviderCreate,
+    principal=Depends(require_permission(authz_module.INSTANCE_UPDATE, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            providers_lib.add_provider, db, local,
+            kind=payload.kind, name=payload.name, base_url=payload.base_url,
+            model=payload.model, dimensions=payload.dimensions,
+            api_key_ref=payload.api_key_ref, is_default=payload.is_default,
+        )
+
+
+@router.delete("/instances/{instance_id}/models/providers/{provider_id}")
+def delete_model_provider(
+    instance_id: str,
+    provider_id: str,
+    principal=Depends(require_permission(authz_module.INSTANCE_UPDATE, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        if not providers_lib.delete_provider(db, local, provider_id):
+            raise HTTPException(404, "Provider not found")
+        return {"status": "removed"}
+
+
+# ----------------------------------------------------------------------
+# Evaluation harness
+# ----------------------------------------------------------------------
+class DatasetCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    capability: str
+    description: Optional[str] = None
+    cases: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class ExperimentCreate(BaseModel):
+    dataset_id: str
+    name: str = ""
+    config: Dict[str, Any] = Field(default_factory=dict)
+
+
+@router.get("/instances/{instance_id}/evaluations/datasets")
+def list_eval_datasets(
+    instance_id: str,
+    principal=Depends(require_permission(authz_module.CARD_APPROVE, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {"datasets": evaluation.list_datasets(db, local.id)}
+
+
+@router.post("/instances/{instance_id}/evaluations/datasets", status_code=201)
+def create_eval_dataset(
+    instance_id: str,
+    payload: DatasetCreate,
+    principal=Depends(require_permission(authz_module.CARD_APPROVE, "{instance_id}")),
+) -> Dict[str, Any]:
+    from app.services.kb.evaluation import CaseIn
+
+    cases = [CaseIn(**case) for case in payload.cases]
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            evaluation.create_dataset, db, local,
+            name=payload.name, capability=payload.capability,
+            description=payload.description, cases=cases, actor=str(principal),
+        )
+
+
+class SeedRequest(BaseModel):
+    capability: str
+    name: Optional[str] = None
+
+
+@router.post("/instances/{instance_id}/evaluations/datasets/seed", status_code=201)
+def seed_eval_dataset(
+    instance_id: str,
+    payload: SeedRequest,
+    principal=Depends(require_permission(authz_module.CARD_APPROVE, "{instance_id}")),
+) -> Dict[str, Any]:
+    """Propose draft cases from this instance's own cards and documents."""
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            eval_seed.seed_dataset, db, local,
+            capability=payload.capability, name=payload.name, actor=str(principal),
+        )
+
+
+@router.get("/instances/{instance_id}/evaluations/datasets/{dataset_id}/cases")
+def list_eval_cases(
+    instance_id: str,
+    dataset_id: str,
+    principal=Depends(require_permission(authz_module.CARD_APPROVE, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {"cases": _call(evaluation.list_cases, db, local.id, dataset_id)}
+
+
+@router.get("/instances/{instance_id}/evaluations/experiments")
+def list_eval_experiments(
+    instance_id: str,
+    principal=Depends(require_permission(authz_module.CARD_APPROVE, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {"experiments": evaluation.list_experiments(db, local.id)}
+
+
+@router.post("/instances/{instance_id}/evaluations/experiments", status_code=201)
+def create_eval_experiment(
+    instance_id: str,
+    payload: ExperimentCreate,
+    principal=Depends(require_permission(authz_module.CARD_APPROVE, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            evaluation.create_experiment, db, local,
+            dataset_id=payload.dataset_id, name=payload.name,
+            config=payload.config, actor=str(principal),
+        )
+
+
+@router.post("/instances/{instance_id}/evaluations/experiments/{experiment_id}/run")
+def run_eval_experiment(
+    instance_id: str,
+    experiment_id: str,
+    principal=Depends(require_permission(authz_module.CARD_APPROVE, "{instance_id}")),
+) -> Dict[str, Any]:
+    """Run an experiment now and return the run with its per-case results."""
+    with instance_session(instance_id) as (local, db):
+        return _call(evaluation.run_experiment, db, local, experiment_id, actor=str(principal))
+
+
+@router.get("/instances/{instance_id}/evaluations/runs")
+def list_eval_runs(
+    instance_id: str,
+    experiment_id: Optional[str] = None,
+    principal=Depends(require_permission(authz_module.CARD_APPROVE, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {"runs": evaluation.list_runs(db, local.id, experiment_id=experiment_id)}
+
+
+@router.get("/instances/{instance_id}/evaluations/runs/{run_id}")
+def get_eval_run(
+    instance_id: str,
+    run_id: str,
+    principal=Depends(require_permission(authz_module.CARD_APPROVE, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return _call(evaluation.get_run, db, local.id, run_id)
+
+
+# ----------------------------------------------------------------------
+# LLM usage and footprint
+# ----------------------------------------------------------------------
+@router.get("/instances/{instance_id}/llm-usage")
+def llm_usage(
+    instance_id: str,
+    window_hours: int = Query(24 * 30, ge=1, le=8760),
+    principal=Depends(require_permission(authz_module.SEARCH_READ, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return usage_lib.usage_summary(db, local.id, window_hours=window_hours)
+
+
+@router.get("/instances/{instance_id}/llm-usage/basis")
+def llm_usage_basis(
+    instance_id: str,
+    model: str = Query(..., min_length=1),
+    principal=Depends(require_permission(authz_module.SEARCH_READ, "{instance_id}")),
+) -> Dict[str, Any]:
+    """How a model's cost and footprint figures are derived (or why they are absent)."""
+    from app.services.kb import footprint
+
+    return footprint.describe(model)
+
+
+# ----------------------------------------------------------------------
+# Card governance: locks, typed relations, freshness, search settings
+# ----------------------------------------------------------------------
+class LockRequest(BaseModel):
+    comment: str = Field(min_length=3, max_length=2000)
+
+
+@router.post("/instances/{instance_id}/pages/{page_id}/lock")
+def lock_page(
+    instance_id: str,
+    page_id: str,
+    payload: LockRequest,
+    principal=Depends(require_permission(authz_module.CARD_LOCK, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return _call(governance.lock_page, db, local, page_id, comment=payload.comment, actor=str(principal))
+
+
+@router.delete("/instances/{instance_id}/pages/{page_id}/lock")
+def unlock_page(
+    instance_id: str,
+    page_id: str,
+    force: bool = Query(False),
+    principal=Depends(require_permission(authz_module.CARD_LOCK, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            governance.unlock_page, db, local, page_id, actor=str(principal), force=force
+        )
+
+
+class RelationRequest(BaseModel):
+    from_type: str = "page"
+    from_id: str
+    relation_type: str
+    to_type: str = "document"
+    to_id: str
+    origin: str = "human"
+    status: str = "confirmed"
+    note: Optional[str] = None
+
+
+@router.get("/instances/{instance_id}/relations")
+def list_relations(
+    instance_id: str,
+    from_type: Optional[str] = None,
+    from_id: Optional[str] = None,
+    to_type: Optional[str] = None,
+    to_id: Optional[str] = None,
+    status: Optional[str] = None,
+    principal=Depends(require_permission(authz_module.SEARCH_READ, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {
+            "relations": governance.list_relations(
+                db, local.id, from_type=from_type, from_id=from_id,
+                to_type=to_type, to_id=to_id, status=status,
+            ),
+            "relation_types": list(governance.RELATION_TYPE_MATRIX),
+        }
+
+
+@router.post("/instances/{instance_id}/relations", status_code=201)
+def add_relation(
+    instance_id: str,
+    payload: RelationRequest,
+    principal=Depends(require_permission(authz_module.RELATION_MANAGE, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            governance.add_relation, db, local,
+            from_type=payload.from_type, from_id=payload.from_id,
+            relation_type=payload.relation_type,
+            to_type=payload.to_type, to_id=payload.to_id,
+            origin=payload.origin, status=payload.status, note=payload.note,
+            actor=str(principal),
+        )
+
+
+@router.post("/instances/{instance_id}/relations/{relation_id}/confirm")
+def confirm_relation(
+    instance_id: str,
+    relation_id: str,
+    principal=Depends(require_permission(authz_module.RELATION_MANAGE, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return _call(governance.confirm_relation, db, local, relation_id, actor=str(principal))
+
+
+@router.delete("/instances/{instance_id}/relations/{relation_id}")
+def delete_relation(
+    instance_id: str,
+    relation_id: str,
+    principal=Depends(require_permission(authz_module.RELATION_MANAGE, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        removed = governance.delete_relation(db, local, relation_id, actor=str(principal))
+        if not removed:
+            raise HTTPException(404, "Relation not found")
+        return {"status": "removed"}
+
+
+class FreshnessRuleRequest(BaseModel):
+    name: str = ""
+    max_age_days: int = Field(gt=0, le=3650)
+    entity_type: Optional[str] = None
+
+
+@router.get("/instances/{instance_id}/freshness/rules")
+def list_freshness_rules(
+    instance_id: str,
+    principal=Depends(require_permission(authz_module.SEARCH_READ, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {"rules": governance.list_freshness_rules(db, local.id)}
+
+
+@router.post("/instances/{instance_id}/freshness/rules", status_code=201)
+def add_freshness_rule(
+    instance_id: str,
+    payload: FreshnessRuleRequest,
+    principal=Depends(require_permission(authz_module.CARD_APPROVE, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            governance.add_freshness_rule, db, local,
+            name=payload.name, max_age_days=payload.max_age_days,
+            entity_type=payload.entity_type, actor=str(principal),
+        )
+
+
+@router.delete("/instances/{instance_id}/freshness/rules/{rule_id}")
+def delete_freshness_rule(
+    instance_id: str,
+    rule_id: str,
+    principal=Depends(require_permission(authz_module.CARD_APPROVE, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        if not governance.delete_freshness_rule(db, local, rule_id):
+            raise HTTPException(404, "Rule not found")
+        return {"status": "removed"}
+
+
+@router.post("/instances/{instance_id}/freshness/evaluate")
+def evaluate_freshness(
+    instance_id: str,
+    principal=Depends(require_permission(authz_module.CARD_APPROVE, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return governance.evaluate_freshness(db, local, actor=str(principal))
+
+
+@router.post("/instances/{instance_id}/pages/{page_id}/sections/{section_key}/verify")
+def verify_section_citations(
+    instance_id: str,
+    page_id: str,
+    section_key: str,
+    principal=Depends(require_permission(authz_module.CARD_EDIT, "{instance_id}")),
+) -> Dict[str, Any]:
+    """Check that each cited passage supports the sentence citing it."""
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            service.verify_section, db, local, page_id, section_key, actor=str(principal)
+        )
+
+
+@router.get("/instances/{instance_id}/settings/governance")
+def get_governance_settings(
+    instance_id: str,
+    principal=Depends(require_permission(authz_module.SEARCH_READ, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {"governance": governance.get_governance_settings(db, local.id)}
+
+
+@router.put("/instances/{instance_id}/settings/governance")
+def update_governance_settings(
+    instance_id: str,
+    payload: Dict[str, Any],
+    principal=Depends(require_permission(authz_module.INSTANCE_UPDATE, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {
+            "governance": _call(
+                governance.update_governance_settings, db, local, payload, actor=str(principal)
+            )
+        }
+
+
+@router.get("/instances/{instance_id}/settings/search")
+def get_search_settings(
+    instance_id: str,
+    principal=Depends(require_permission(authz_module.SEARCH_READ, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {"search": governance.get_search_settings(db, local.id)}
+
+
+@router.put("/instances/{instance_id}/settings/search")
+def update_search_settings(
+    instance_id: str,
+    payload: Dict[str, Any],
+    principal=Depends(require_permission(authz_module.INSTANCE_UPDATE, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {"search": _call(governance.update_search_settings, db, local, payload, actor=str(principal))}
+
+# ----------------------------------------------------------------------
+# Pipeline
+# ----------------------------------------------------------------------
+@router.post("/instances/{instance_id}/ingest")
+def ingest(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return service.ingest_validated(db, local, actor=api_key)
+
+
+@router.post("/instances/{instance_id}/index")
+def index(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return service.index_ingested(db, local, actor=api_key)
+
+
+@router.post("/instances/{instance_id}/pipeline")
+def run_pipeline(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        result = service.run_pipeline(db, local, actor=api_key)
+        result["journey"] = service.journey(db, local.id)
+        return result
+
+
+@router.get("/instances/{instance_id}/graph")
+def graph(
+    instance_id: str,
+    limit: int = Query(200, ge=1, le=1000),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return service.graph_view(db, local.id, limit=limit)
+
+
+@router.get("/instances/{instance_id}/search")
+def search(
+    instance_id: str,
+    q: str = Query(..., min_length=1),
+    limit: int = Query(10, ge=1, le=50),
+    mode: Optional[str] = Query(None, pattern="^(hybrid|lexical|semantic)$"),
+    section_types: Optional[str] = Query(
+        None, description="Comma-separated document section types (findings, methodology, …)"
+    ),
+    principal=Depends(require_permission(authz_module.SEARCH_READ, "{instance_id}")),
+) -> Dict[str, Any]:
+    """Hybrid search over this instance's cards and documents.
+
+    Weights come from the instance's own search settings, so an instance can lean
+    lexical or semantic without a code change. ``degraded`` reports when the
+    semantic arm could not run, rather than making the lexical half look
+    complete.
+    """
+    with instance_session(instance_id) as (local, db):
+        outcome = search_lib.hybrid_search(
+            db,
+            local.id,
+            q,
+            limit=limit,
+            mode=mode,
+            settings=governance.get_search_settings(db, local.id),
+            section_types=[t.strip() for t in (section_types or "").split(",") if t.strip()],
+        )
+        # The pre-existing UI reads `results[].document_id/title/url/snippet`,
+        # which the fused payload keeps; it also gains `kind`, `score` and
+        # `sources`. Return the document-shaped view under `results` for
+        # compatibility and the fused view under `hits`.
+        outcome["hits"] = outcome["results"]
+        return outcome
+
+
+# ----------------------------------------------------------------------
+# Suggestions
+# ----------------------------------------------------------------------
+@router.get("/instances/{instance_id}/embeddings/coverage")
+def embedding_coverage(
+    instance_id: str,
+    principal=Depends(require_permission(authz_module.SEARCH_READ, "{instance_id}")),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return service.embedding_coverage(db, local)
+
+
+class ReindexRequest(BaseModel):
+    confirm: str = Field(description="The instance slug, as a deliberate confirmation")
+
+
+@router.post("/instances/{instance_id}/embeddings/reindex")
+def reindex_embeddings(
+    instance_id: str,
+    payload: ReindexRequest,
+    principal=Depends(require_permission(authz_module.INSTANCE_UPDATE, "{instance_id}")),
+) -> Dict[str, Any]:
+    """Drop and rebuild this instance's vectors (destructive; slug-confirmed)."""
+    with instance_session(instance_id) as (local, db):
+        return _call(service.reindex_embeddings, db, local, confirm=payload.confirm, actor=str(principal))
+
+
+@router.get("/instances/{instance_id}/suggestions")
+def list_suggestions(
+    instance_id: str,
+    status: Optional[str] = None,
+    suggestion_type: Optional[str] = None,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        suggestions = service.list_suggestions(
+            db, local.id, status=status, suggestion_type=suggestion_type
+        )
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        for suggestion in suggestions:
+            grouped.setdefault(
+                suggestion["entity_type"] or "Ontology & cross-cutting", []
+            ).append(suggestion)
+        return {"suggestions": suggestions, "grouped": grouped}
+
+
+@router.post("/instances/{instance_id}/suggestions/generate")
+def generate_suggestions(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        created = service.generate_suggestions(db, local, actor=api_key)
+        return {"created": created, "suggestions": service.list_suggestions(db, local.id)}
+
+
+@router.post("/instances/{instance_id}/suggestions/auto-accept")
+def auto_accept(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return service.auto_accept(db, local, actor=api_key)
+
+
+@router.post("/instances/{instance_id}/suggestions/{suggestion_id}/accept")
+def accept_suggestion(
+    instance_id: str,
+    suggestion_id: str,
+    payload: SuggestionResolve,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        if payload.chosen_value is not None:
+            suggestion = db.get(service.KBSuggestion, suggestion_id)
+            if suggestion is not None and suggestion.instance_id == local.id:
+                suggestion.payload = {
+                    **(suggestion.payload or {}),
+                    "chosen_value": payload.chosen_value,
+                }
+                db.commit()
+        row = _call(
+            service.resolve_suggestion,
+            db,
+            local,
+            suggestion_id,
+            decision="accept",
+            reason=payload.reason,
+            actor=api_key,
+        )
+        return {"suggestion": row}
+
+
+@router.post("/instances/{instance_id}/suggestions/{suggestion_id}/dismiss")
+def dismiss_suggestion(
+    instance_id: str,
+    suggestion_id: str,
+    payload: SuggestionResolve,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        row = _call(
+            service.resolve_suggestion,
+            db,
+            local,
+            suggestion_id,
+            decision="dismiss",
+            reason=payload.reason,
+            actor=api_key,
+        )
+        return {"suggestion": row}
+
+
+@router.post("/instances/{instance_id}/suggestions/{suggestion_id}/revert")
+def revert_suggestion(
+    instance_id: str,
+    suggestion_id: str,
+    payload: Optional[SuggestionResolve] = None,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        row = _call(
+            service.revert_suggestion,
+            db,
+            local,
+            suggestion_id,
+            reason=(payload.reason if payload else None),
+            actor=api_key,
+        )
+        return {"suggestion": row}
+
+
+# ----------------------------------------------------------------------
+# Wiki pages
+# ----------------------------------------------------------------------
+@router.get("/instances/{instance_id}/pages")
+def list_pages(
+    instance_id: str,
+    search: Optional[str] = None,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {"pages": service.list_pages(db, local.id, search=search)}
+
+
+@router.get("/instances/{instance_id}/pages/{page_id}")
+def get_page(
+    instance_id: str,
+    page_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return _call(service.get_page, db, local.id, page_id)
+
+
+@router.patch("/instances/{instance_id}/pages/{page_id}")
+def edit_page(
+    instance_id: str,
+    page_id: str,
+    payload: PageEdit,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        row = _call(
+            service.edit_page_section,
+            db,
+            local,
+            page_id,
+            payload.section_key,
+            payload.content,
+            actor=api_key,
+        )
+        return {"page": row}
+
+
+@router.post("/instances/{instance_id}/pages/{page_id}/sections/{section_key}/regenerate")
+def regenerate_section(
+    instance_id: str,
+    page_id: str,
+    section_key: str,
+    payload: Optional[RegenerateRequest] = None,
+    verify: bool = Query(False, description="Run the citation check on the new section"),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Rewrite one section as sourced narrative.
+
+    Returns the new section with its ``mode``: ``narrative`` (generated prose),
+    ``evidence`` (deterministic fallback, no model), or ``gap`` (no evidence).
+    """
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            service.regenerate_section,
+            db,
+            local,
+            page_id,
+            section_key,
+            force=bool(payload.force) if payload else False,
+            verify=verify,
+            actor=api_key,
+        )
+
+
+@router.get("/instances/{instance_id}/pages/{page_id}/revisions")
+def list_revisions(
+    instance_id: str,
+    page_id: str,
+    limit: int = Query(50, ge=1, le=200),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Version history for one card, newest first (without section bodies)."""
+    with instance_session(instance_id) as (local, db):
+        return {"revisions": service.list_revisions(db, local, page_id, limit=limit)}
+
+
+@router.get("/instances/{instance_id}/pages/{page_id}/revisions/{version}")
+def get_revision(
+    instance_id: str,
+    page_id: str,
+    version: int,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """One revision, with its section bodies, for diffing."""
+    with instance_session(instance_id) as (local, db):
+        return {"revision": _call(service.get_revision, db, local, page_id, version)}
+
+
+@router.post("/instances/{instance_id}/pages/{page_id}/revisions/{version}/restore")
+def restore_revision(
+    instance_id: str,
+    page_id: str,
+    version: int,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Restore an older revision's content as a new version."""
+    with instance_session(instance_id) as (local, db):
+        return {"page": _call(service.restore_revision, db, local, page_id, version, actor=api_key)}
+
+
+@router.get("/instances/{instance_id}/pages/{page_id}/comments")
+def list_comments(
+    instance_id: str,
+    page_id: str,
+    include_resolved: bool = True,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {
+            "comments": _call(
+                service.list_comments, db, local, page_id, include_resolved=include_resolved
+            )
+        }
+
+
+@router.post("/instances/{instance_id}/pages/{page_id}/comments", status_code=201)
+def add_comment(
+    instance_id: str,
+    page_id: str,
+    payload: CommentCreate,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Attach a note, question or issue to a card or one of its sections."""
+    with instance_session(instance_id) as (local, db):
+        comment = _call(
+            service.add_comment,
+            db,
+            local,
+            page_id,
+            payload.body,
+            section_key=payload.section_key,
+            kind=payload.kind,
+            actor=api_key,
+        )
+        return {"comment": comment}
+
+
+@router.patch("/instances/{instance_id}/pages/{page_id}/comments/{comment_id}")
+def resolve_comment(
+    instance_id: str,
+    page_id: str,
+    comment_id: str,
+    payload: CommentResolve,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        comment = _call(
+            service.set_comment_resolved,
+            db,
+            local,
+            page_id,
+            comment_id,
+            payload.resolved,
+            actor=api_key,
+        )
+        return {"comment": comment}
+
+
+@router.post("/instances/{instance_id}/pages/{page_id}/regenerate")
+def regenerate_page(
+    instance_id: str,
+    page_id: str,
+    payload: Optional[RegenerateRequest] = None,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Rewrite every section of a card, reporting per-section status."""
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            service.regenerate_page,
+            db,
+            local,
+            page_id,
+            force=bool(payload.force) if payload else False,
+            actor=api_key,
+        )
+
+
+@router.post("/instances/{instance_id}/pages/{page_id}/approve")
+def approve_page(
+    instance_id: str,
+    page_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        row = _call(service.approve_page, db, local, page_id, actor=api_key)
+        return {"page": row}

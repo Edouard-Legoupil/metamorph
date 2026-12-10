@@ -1,0 +1,4893 @@
+"""Knowledge Base Builder service.
+
+One module owns the journey's state transitions. The API layer is a thin
+translation of HTTP into these calls, and the UI reads the same functions'
+outputs. Keeping the rules here — instance isolation, hashing, suggestion
+gating, auto-accept, provenance — is what makes the guarantees testable without
+a browser.
+
+Design decisions the specification asked to settle
+--------------------------------------------------
+* **Instance deletion** — archiving is the default (reversible, keeps the data);
+  ``DELETE ?hard=true`` cascades the instance and everything it owns. Both paths
+  are audited.
+* **Template changes** — existing pages are kept. A template edit does not
+  rewrite them; ``validate_template`` reports drift, and pages whose entity type
+  or fields disappear in a new ontology version are marked ``stale``.
+* **User-edited fields** — a later approved update skips any section listed in
+  ``user_edited_sections`` and records the conflict on the suggestion instead of
+  overwriting.
+* **Document leaving the registry** — soft delete (``status='rejected'`` or
+  ``'stale'``) preserves provenance; the graph keeps its nodes and the card
+  keeps its source list, but facts from that document are marked ``orphaned``.
+* **Auto-accept threshold** — per instance, default 0.9, adjustable from the UI.
+* **Suggestion cadence** — generated per ingest and on demand; the demo runs the
+  whole pipeline once, which is the batched form of the same call.
+"""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import logging
+import os
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+from sqlalchemy import func, or_, text
+from sqlalchemy.orm import Session
+
+from app.models.sql.kb import (
+    KBAuditEvent,
+    KBDiscoveryRun,
+    KBResultRating,
+    KBPageComment,
+    KBPageRevision,
+    KBCardTemplate,
+    KBChunk,
+    KBDocumentVersion,
+    KBEntity,
+    KBInstance,
+    KBOntologyVersion,
+    KBReferenceSite,
+    KBRegistryDocument,
+    KBRelationship,
+    KBSuggestion,
+    KBUnmappedSignal,
+    KBWikiPage,
+)
+from app.services.kb import (
+    compliance,
+    demo,
+    discovery,
+    extraction as extraction_lib,
+    narrative as narrative_service,
+    vectors,
+)
+from app.services.kb import ontology as ontology_lib
+
+log = logging.getLogger(__name__)
+
+ACTOR_DEFAULT = "metamorph"
+UNMAPPED_THRESHOLD = 3  # recurring before it becomes an ontology proposal
+
+
+# ----------------------------------------------------------------------
+# Small helpers
+# ----------------------------------------------------------------------
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value)
+
+
+def parse_date(value: Any) -> Optional[datetime]:
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    text = str(value).strip()
+    for pattern, fmt in (
+        (r"^\d{4}-\d{2}-\d{2}", "%Y-%m-%d"),
+        (r"^\d{4}-\d{2}", "%Y-%m"),
+        (r"^\d{4}", "%Y"),
+    ):
+        match = re.match(pattern, text)
+        if not match:
+            continue
+        try:
+            return datetime.strptime(match.group(0), fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def content_hash(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def slugify(value: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (value or "").lower()).strip("-")
+    return slug or f"kb-{uuid.uuid4().hex[:6]}"
+
+
+def _normalise(value: str) -> str:
+    return re.sub(r"\s+", " ", (value or "").strip().lower())
+
+
+def _audit(
+    db: Session,
+    instance_id: str,
+    event_type: str,
+    *,
+    actor: str = "system",
+    target_type: Optional[str] = None,
+    target_id: Optional[str] = None,
+    detail: Optional[Dict[str, Any]] = None,
+) -> KBAuditEvent:
+    event = KBAuditEvent(
+        instance_id=instance_id,
+        event_type=event_type,
+        actor=actor or "system",
+        target_type=target_type,
+        target_id=target_id,
+        detail=detail or {},
+    )
+    db.add(event)
+    return event
+
+
+def get_instance(db: Session, instance_id: str) -> KBInstance:
+    row = db.get(KBInstance, instance_id)
+    if row is None:
+        raise KeyError(f"Knowledge base instance {instance_id} not found")
+    return row
+
+
+def latest_ontology(db: Session, instance_id: str) -> Optional[KBOntologyVersion]:
+    return (
+        db.query(KBOntologyVersion)
+        .filter(KBOntologyVersion.instance_id == instance_id)
+        .order_by(KBOntologyVersion.version.desc())
+        .first()
+    )
+
+
+def ontology_document(db: Session, instance_id: str) -> Dict[str, Any]:
+    row = latest_ontology(db, instance_id)
+    return (row.document if row else {}) or {}
+
+
+def _ontology_types(document: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    return {t["name"]: t for t in document.get("entity_types", [])}
+
+
+def _type_properties(document: Dict[str, Any], entity_type: str) -> Dict[str, Dict[str, Any]]:
+    t = _ontology_types(document).get(entity_type)
+    if not t:
+        return {}
+    props = {p["name"]: p for p in t.get("properties", [])}
+    for p in document.get("global_properties", []):
+        props.setdefault(p["name"], p)
+    return props
+
+
+def _docs_for_entity(db: Session, instance_id: str, entity: KBEntity) -> List[str]:
+    docs = list((entity.provenance or {}).get("documents") or [])
+    return [d for d in docs if d]
+
+
+# ----------------------------------------------------------------------
+# Instances
+# ----------------------------------------------------------------------
+def bootstrap_ontology(db: Session, instance: KBInstance, *, actor: str = ACTOR_DEFAULT) -> None:
+    """Create version 1 of a freshly provisioned instance's ontology.
+
+    Version 1 is the authored preset, not an empty document. An empty ontology
+    is not a neutral starting point for this deployment: extraction can map
+    nothing without declared types, card templates have no entity type to attach
+    to, and every document silently produces zero facts. An operator who wants a
+    blank slate can still replace the ontology through the ontology editor —
+    but the default must be the one that works.
+
+    If the authored artefacts are absent from the image (a stripped build), the
+    fallback stays honest: an empty ontology, recorded as such.
+    """
+    if latest_ontology(db, instance.id) is not None:
+        return
+
+    document: Dict[str, Any]
+    summary: str
+    try:
+        document = ontology_lib.load_authored_ontology()
+        summary = (
+            "UNHCR Knowledge Ontology preset seeded with the instance "
+            "(docs/ontology/unhcr-knowledge-ontology.ttl)."
+        )
+    except Exception as exc:  # missing/unparseable artefacts
+        log.warning("Authored ontology unavailable, starting empty: %s", exc)
+        document = {"entity_types": [], "relationships": [], "global_properties": []}
+        summary = f"Empty ontology created with the instance ({type(exc).__name__})."
+
+    db.add(
+        KBOntologyVersion(
+            instance_id=instance.id,
+            version=1,
+            status="published",
+            document=document,
+            change_summary=summary,
+            created_by=actor,
+        )
+    )
+    instance.ontology_version = 1
+
+    # Templates come with the preset, for the same reason: a card type with no
+    # template is a card the suggestion engine can never propose.
+    if document.get("entity_types"):
+        try:
+            for template in ontology_lib.load_authored_templates():
+                db.add(
+                    KBCardTemplate(
+                        instance_id=instance.id,
+                        entity_type=template["entity_type"],
+                        card_code=template["card_code"],
+                        name=template["name"],
+                        description=template["description"],
+                        sections=template["sections"],
+                        ontology_version=1,
+                        is_default=True,
+                    )
+                )
+        except Exception as exc:
+            log.warning("Authored card templates unavailable: %s", exc)
+
+    _audit(
+        db,
+        instance.id,
+        "instance_created",
+        actor=actor,
+        target_type="instance",
+        target_id=instance.id,
+        detail={
+            "entity_types": len(document.get("entity_types") or []),
+            "relationships": len(document.get("relationships") or []),
+        },
+    )
+    db.commit()
+    _mirror_version(instance)
+
+
+def _mirror_version(instance: KBInstance) -> None:
+    """Keep the control row's ontology version in step with the instance row."""
+    from . import provisioning
+
+    provisioning.mirror_to_control(instance.id, ontology_version=instance.ontology_version)
+
+
+def instance_counts(db: Session, instance_id: str) -> Dict[str, Any]:
+    docs = dict(
+        db.query(KBRegistryDocument.status, func.count())
+        .filter(KBRegistryDocument.instance_id == instance_id)
+        .group_by(KBRegistryDocument.status)
+        .all()
+    )
+    return {
+        "sites": db.query(KBReferenceSite)
+        .filter(KBReferenceSite.instance_id == instance_id)
+        .count(),
+        "templates": db.query(KBCardTemplate)
+        .filter(KBCardTemplate.instance_id == instance_id)
+        .count(),
+        "documents": sum(docs.values()),
+        "documents_by_status": docs,
+        "entities": db.query(KBEntity)
+        .filter(KBEntity.instance_id == instance_id)
+        .count(),
+        "relationships": db.query(KBRelationship)
+        .filter(KBRelationship.instance_id == instance_id)
+        .count(),
+        "pages": db.query(KBWikiPage)
+        .filter(KBWikiPage.instance_id == instance_id)
+        .count(),
+        "pending_suggestions": db.query(KBSuggestion)
+        .filter(KBSuggestion.instance_id == instance_id, KBSuggestion.status == "pending")
+        .count(),
+        "unmapped_signals": db.query(KBUnmappedSignal)
+        .filter(KBUnmappedSignal.instance_id == instance_id, KBUnmappedSignal.resolved.is_(False))
+        .count(),
+    }
+
+
+# ----------------------------------------------------------------------
+# Presets and seeding
+# ----------------------------------------------------------------------
+def apply_preset(db: Session, instance: KBInstance, *, actor: str = ACTOR_DEFAULT) -> Dict[str, Any]:
+    """Load the authored HKO ontology and its six card templates."""
+    document = ontology_lib.load_authored_ontology()
+    templates = ontology_lib.load_authored_templates()
+
+    version = instance.ontology_version + 1
+    row = KBOntologyVersion(
+        instance_id=instance.id,
+        version=version,
+        status="published",
+        document=document,
+        change_summary="UNHCR Knowledge Ontology preset (docs/ontology/unhcr-knowledge-ontology.ttl).",
+        created_by=actor,
+    )
+    db.add(row)
+    instance.ontology_version = version
+
+    created = 0
+    for template in templates:
+        exists = (
+            db.query(KBCardTemplate)
+            .filter(
+                KBCardTemplate.instance_id == instance.id,
+                KBCardTemplate.card_code == template["card_code"],
+            )
+            .first()
+        )
+        if exists:
+            exists.name = template["name"]
+            exists.description = template["description"]
+            exists.sections = template["sections"]
+            exists.entity_type = template["entity_type"]
+            exists.ontology_version = version
+            exists.is_default = True
+        else:
+            db.add(
+                KBCardTemplate(
+                    instance_id=instance.id,
+                    entity_type=template["entity_type"],
+                    card_code=template["card_code"],
+                    name=template["name"],
+                    description=template["description"],
+                    sections=template["sections"],
+                    ontology_version=version,
+                    is_default=True,
+                )
+            )
+            created += 1
+
+    _audit(
+        db,
+        instance.id,
+        "ontology_preset_applied",
+        actor=actor,
+        target_type="ontology",
+        target_id=row.id,
+        detail={"version": version, "templates": len(templates), "created_templates": created},
+    )
+    db.commit()
+    _mirror_version(instance)
+    return {"ontology_version": version, "templates": len(templates)}
+
+
+def seed_demo_instance(db: Session, instance: KBInstance, *, actor: str = "demo-seed") -> KBInstance:
+    """Provision the demonstration instance.
+
+    Idempotent at the instance level: the demo is only seeded into a brand-new
+    instance, and each fixture document is deduplicated by content hash, so a
+    retried request cannot double the registry.
+    """
+    preset = apply_preset(db, instance, actor=actor)
+    version = preset["ontology_version"]
+
+    sites: Dict[str, KBReferenceSite] = {}
+    for spec in demo.DEMO_SITES:
+        site = KBReferenceSite(
+            instance_id=instance.id,
+            name=spec["name"],
+            url=spec["url"],
+            scope=spec.get("scope") or {},
+            discovery_mode=spec.get("discovery_mode") or "one_shot",
+            schedule=spec.get("schedule"),
+            status="active",
+            last_discovered_at=now(),
+        )
+        db.add(site)
+        db.flush()
+        sites[spec["key"]] = site
+        _audit(
+            db,
+            instance.id,
+            "reference_site_added",
+            actor=actor,
+            target_type="site",
+            target_id=site.id,
+            detail={"url": site.url, "mode": site.discovery_mode},
+        )
+
+    documents: Dict[str, KBRegistryDocument] = {}
+    for spec in demo.DEMO_DOCUMENTS:
+        doc = upsert_candidate(
+            db,
+            instance,
+            sites[spec["site_key"]],
+            {
+                "title": spec["title"],
+                "url": spec["url"],
+                "content_type": spec["content_type"],
+                "publication_date": spec["publication_date"],
+                "snippet": spec["snippet"],
+                "content_text": spec["content_text"],
+                "status": spec["status"],
+                "rejection_reason": spec.get("rejection_reason"),
+                "triples": spec.get("triples") or [],
+                "properties": spec.get("properties") or [],
+            },
+            actor=actor,
+            commit=False,
+        )
+        documents[spec["key"]] = doc
+
+    # Same bytes, second URL: proves the hash-first identity rule.
+    dup = demo.DEMO_DUPLICATE
+    duplicate = upsert_candidate(
+        db,
+        instance,
+        sites[dup["site_key"]],
+        {
+            "title": dup["title"],
+            "url": dup["url"],
+            "content_type": dup["content_type"],
+            "publication_date": dup["publication_date"],
+            "snippet": dup["snippet"],
+            "content_text": dup["content_text"],
+            "triples": [],
+            "properties": [],
+        },
+        actor=actor,
+        commit=False,
+    )
+    _audit(
+        db,
+        instance.id,
+        "duplicate_candidate_suppressed",
+        actor=actor,
+        target_type="document",
+        target_id=duplicate.id,
+        detail={"canonical_url": duplicate.canonical_url, "duplicate_of": documents["kenya-operation"].id},
+    )
+
+    db.commit()
+
+    # Ingest and index every document the fixture marked as ingested.
+    for key, spec in zip(demo.DEMO_DOCUMENTS, demo.DEMO_DOCUMENTS):
+        doc = documents.get(spec["key"])
+        if doc is None:
+            continue
+        if spec["status"] == "ingested":
+            ingest_document(db, instance, doc, actor=actor)
+            index_document(db, instance, doc, actor=actor)
+
+    # Signals that do not fit the ontology: the refinement loop's raw material.
+    for signal in demo.DEMO_UNMAPPED:
+        _record_unmapped(
+            db,
+            instance.id,
+            signal["kind"],
+            signal["label"],
+            examples=signal.get("examples") or [],
+            increment=signal.get("occurrences", 1),
+        )
+    db.commit()
+
+    # A default template for Settlement so a card can be proposed for Kakuma.
+    ensure_default_template(db, instance, "Settlement", actor=actor)
+    db.commit()
+
+    generate_suggestions(db, instance, actor=actor)
+    _seed_merge_suggestion(db, instance, actor=actor)
+    auto_accept(db, instance, actor=actor)
+
+    # Approve the demo's field-context card so Phase 10 has something to read.
+    kenya_page = (
+        db.query(KBWikiPage)
+        .filter(KBWikiPage.instance_id == instance.id, KBWikiPage.entity_type == "Country")
+        .first()
+    )
+    if kenya_page is not None:
+        kenya_page.status = "approved"
+        kenya_page.approved_at = now()
+        kenya_page.approved_by = "demo-curator"
+        _audit(
+            db,
+            instance.id,
+            "card_approved",
+            actor="demo-curator",
+            target_type="page",
+            target_id=kenya_page.id,
+        )
+
+    _audit(
+        db,
+        instance.id,
+        "demo_seeded",
+        actor=actor,
+        target_type="instance",
+        target_id=instance.id,
+        detail={"ontology_version": version},
+    )
+    db.commit()
+    return instance
+
+
+def _seed_merge_suggestion(db: Session, instance: KBInstance, *, actor: str) -> None:
+    """A seeded ambiguous entity merge, so the queue shows that case too."""
+
+    target = (
+        db.query(KBEntity)
+        .filter(KBEntity.instance_id == instance.id, KBEntity.name == "Kakuma")
+        .first()
+    )
+    if target is None:
+        return
+    existing = (
+        db.query(KBSuggestion)
+        .filter(
+            KBSuggestion.instance_id == instance.id,
+            KBSuggestion.suggestion_type == "entity_merge",
+            KBSuggestion.status.in_(["pending", "approved", "auto_accepted"]),
+        )
+        .first()
+    )
+    if existing:
+        return
+    db.add(
+        KBSuggestion(
+            instance_id=instance.id,
+            suggestion_type="entity_merge",
+            entity_type="Settlement",
+            title="Merge “Kakuma Refugee Camp” into “Kakuma”",
+            summary=(
+                "A new mention, “Kakuma Refugee Camp”, is 0.88 similar to the existing "
+                "Settlement node “Kakuma”. The pair sits in the ambiguous band, so the "
+                "merge is proposed rather than applied."
+            ),
+            justification=(
+                "Similarity 0.88 is below the 0.90 auto-merge threshold and above the "
+                "0.75 new-node threshold. Review the alias before merging."
+            ),
+            confidence=0.81,
+            payload={
+                "source_name": "Kakuma Refugee Camp",
+                "source_type": "Settlement",
+                "target_id": target.id,
+                "target_name": target.name,
+            },
+            evidence={"documents": _docs_for_entity(db, instance.id, target)},
+            entity_id=target.id,
+        )
+    )
+    _audit(
+        db,
+        instance.id,
+        "suggestion_created",
+        actor=actor,
+        target_type="suggestion",
+        detail={"type": "entity_merge", "confidence": 0.81},
+    )
+    db.commit()
+
+
+# ----------------------------------------------------------------------
+# Ontology
+# ----------------------------------------------------------------------
+def save_ontology(
+    db: Session,
+    instance: KBInstance,
+    document: Dict[str, Any],
+    *,
+    change_summary: Optional[str] = None,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    if not isinstance(document, dict):
+        raise ValueError("Ontology document must be a JSON object")
+    if not isinstance(document.get("entity_types"), list):
+        raise ValueError("Ontology document needs an 'entity_types' list")
+
+    names = set()
+    for entity_type in document["entity_types"]:
+        name = str(entity_type.get("name") or "").strip()
+        if not name:
+            raise ValueError("Every entity type needs a name")
+        if name in names:
+            raise ValueError(f"Duplicate entity type: {name}")
+        names.add(name)
+
+    for relationship in document.get("relationships") or []:
+        target = relationship.get("to")
+        if target and target not in names:
+            # Dangling range: the template validator would later fail silently.
+            raise ValueError(f"Relationship {relationship.get('name')} points at unknown type {target}")
+
+    previous = latest_ontology(db, instance.id)
+    version = (previous.version if previous else 0) + 1
+    row = KBOntologyVersion(
+        instance_id=instance.id,
+        version=version,
+        status="published",
+        document=document,
+        change_summary=change_summary or "Ontology updated.",
+        created_by=actor,
+    )
+    db.add(row)
+    instance.ontology_version = version
+
+    # Policy: pages whose entity type disappeared are marked stale; everything
+    # else is kept as-is. This is the "keep" template policy with an explicit
+    # stale signal for the cases that cannot be kept coherent.
+    if previous:
+        old_types = _ontology_types(previous.document or {})
+        new_types = _ontology_types(document)
+        removed = set(old_types) - set(new_types)
+        if removed:
+            pages = (
+                db.query(KBWikiPage)
+                .filter(KBWikiPage.instance_id == instance.id, KBWikiPage.entity_type.in_(removed))
+                .all()
+            )
+            for page in pages:
+                page.status = "stale"
+                _audit(
+                    db,
+                    instance.id,
+                    "card_marked_stale",
+                    actor=actor,
+                    target_type="page",
+                    target_id=page.id,
+                    detail={"reason": "entity type removed", "ontology_version": version},
+                )
+
+    _audit(
+        db,
+        instance.id,
+        "ontology_version_published",
+        actor=actor,
+        target_type="ontology",
+        target_id=row.id,
+        detail={"version": version, "summary": row.change_summary},
+    )
+    db.commit()
+    _mirror_version(instance)
+    return row.as_dict()
+
+
+def ontology_population(db: Session, instance_id: str) -> Dict[str, Any]:
+    document = ontology_document(db, instance_id)
+    types = _ontology_types(document)
+
+    rows = (
+        db.query(KBEntity.entity_type, func.count())
+        .filter(KBEntity.instance_id == instance_id)
+        .group_by(KBEntity.entity_type)
+        .all()
+    )
+    type_counts = {t: n for t, n in rows}
+
+    entities = (
+        db.query(KBEntity)
+        .filter(KBEntity.instance_id == instance_id)
+        .all()
+    )
+
+    stats: List[Dict[str, Any]] = []
+    for name, definition in types.items():
+        population = type_counts.get(name, 0)
+        prop_stats = []
+        for prop in definition.get("properties") or []:
+            count = sum(
+                1
+                for entity in entities
+                if entity.entity_type == name and prop["name"] in (entity.properties or {})
+            )
+            prop_stats.append(
+                {
+                    "name": prop["name"],
+                    "label": prop.get("label") or prop["name"],
+                    "population": count,
+                    "zero_population": count == 0,
+                }
+            )
+        stats.append(
+            {
+                "name": name,
+                "label": definition.get("label") or name,
+                "parent": definition.get("parent"),
+                "population": population,
+                "zero_population": population == 0,
+                "properties": prop_stats,
+                "zero_population_properties": [p["name"] for p in prop_stats if p["zero_population"]],
+            }
+        )
+
+    rel_rows = (
+        db.query(KBRelationship.predicate, func.count())
+        .filter(KBRelationship.instance_id == instance_id)
+        .group_by(KBRelationship.predicate)
+        .all()
+    )
+    rel_counts = {p: n for p, n in rel_rows}
+    relationships = []
+    for rel in document.get("relationships") or []:
+        count = rel_counts.get(rel["name"], 0)
+        relationships.append(
+            {
+                "name": rel["name"],
+                "label": rel.get("label") or rel["name"],
+                "from": rel.get("from"),
+                "to": rel.get("to"),
+                "population": count,
+                "zero_population": count == 0,
+            }
+        )
+
+    populated_types = sum(1 for s in stats if s["population"] > 0)
+    return {
+        "ontology_version": latest_ontology(db, instance_id).version if latest_ontology(db, instance_id) else 0,
+        "entity_types": stats,
+        "relationships": relationships,
+        "global_properties": document.get("global_properties") or [],
+        "concept_schemes": document.get("concept_schemes") or [],
+        "summary": {
+            "entity_types": len(stats),
+            "populated_types": populated_types,
+            "zero_population_types": [s["name"] for s in stats if s["zero_population"]],
+            "coverage": round(populated_types / len(stats), 3) if stats else 0.0,
+        },
+    }
+
+
+def _apply_ontology_patch(
+    db: Session, instance: KBInstance, patch: Dict[str, Any], *, actor: str
+) -> Dict[str, Any]:
+    document = json.loads(json.dumps(ontology_document(db, instance.id)))
+    document.setdefault("entity_types", [])
+    document.setdefault("relationships", [])
+
+    op = patch.get("op")
+    if op == "add_entity_type":
+        name = patch["name"]
+        if any(t["name"] == name for t in document["entity_types"]):
+            raise ValueError(f"Entity type {name} already exists")
+        document["entity_types"].append(
+            {
+                "name": name,
+                "label": patch.get("label") or name,
+                "description": patch.get("description") or "",
+                "parent": patch.get("parent"),
+                "properties": patch.get("properties") or [],
+                "relationships": [],
+            }
+        )
+    elif op == "add_relationship":
+        document["relationships"].append(
+            {
+                "name": patch["name"],
+                "label": patch.get("label") or patch["name"],
+                "description": patch.get("description") or "",
+                "from": patch.get("from"),
+                "to": patch.get("to"),
+                "cardinality": patch.get("cardinality") or "many-to-many",
+            }
+        )
+    elif op == "add_property":
+        target = next(
+            (t for t in document["entity_types"] if t["name"] == patch.get("entity_type")), None
+        )
+        if target is None:
+            raise ValueError(f"Unknown entity type {patch.get('entity_type')}")
+        target.setdefault("properties", []).append(
+            {
+                "name": patch["name"],
+                "label": patch.get("label") or patch["name"],
+                "type": "literal",
+                "datatype": patch.get("datatype") or "string",
+                "required": bool(patch.get("required", False)),
+                "description": patch.get("description") or "",
+            }
+        )
+    else:
+        raise ValueError(f"Unsupported ontology patch: {op}")
+
+    return save_ontology(
+        db,
+        instance,
+        document,
+        change_summary=f"Applied refinement: {op} {patch.get('name')}",
+        actor=actor,
+    )
+
+
+# ----------------------------------------------------------------------
+# Card templates
+# ----------------------------------------------------------------------
+def list_templates(db: Session, instance_id: str) -> List[Dict[str, Any]]:
+    rows = (
+        db.query(KBCardTemplate)
+        .filter(KBCardTemplate.instance_id == instance_id)
+        .order_by(KBCardTemplate.card_code)
+        .all()
+    )
+    return [row.as_dict() for row in rows]
+
+
+def _cards_for_template(db: Session, instance_id: str, template_id: str) -> List[Dict[str, Any]]:
+    """Existing pages built from a template, with the section keys they hold."""
+    rows = (
+        db.query(KBWikiPage)
+        .filter(
+            KBWikiPage.instance_id == instance_id,
+            KBWikiPage.template_id == template_id,
+        )
+        .all()
+    )
+    return [
+        {
+            "id": row.id,
+            "title": row.title,
+            "sections": list((row.sections or {}).keys()),
+        }
+        for row in rows
+    ]
+
+
+def validate_template(
+    db: Session,
+    instance: KBInstance,
+    template: Dict[str, Any],
+    *,
+    template_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Compliance report for a proposed template.
+
+    Beyond "does it parse", this answers the question an editor actually has:
+    will this template still produce compliant cards, and what does changing it
+    do to the cards that already exist?
+    """
+    document = ontology_document(db, instance.id)
+
+    existing: List[Dict[str, Any]] = []
+    known_keys: Optional[set] = None
+    if template_id:
+        row = db.get(KBCardTemplate, template_id)
+        if row is not None and row.instance_id == instance.id:
+            existing = _cards_for_template(db, instance.id, template_id)
+            known_keys = {s.get("key") for s in (row.sections or []) if s.get("key")}
+
+    return compliance.check_template(
+        template, document, existing_cards=existing, known_section_keys=known_keys
+    )
+
+
+def create_template(db: Session, instance: KBInstance, payload: Dict[str, Any], *, actor: str) -> Dict[str, Any]:
+    template = {
+        "entity_type": payload.get("entity_type"),
+        "card_code": payload.get("card_code") or f"T-{uuid.uuid4().hex[:4].upper()}",
+        "name": payload.get("name") or "Untitled card template",
+        "description": payload.get("description") or "",
+        "sections": payload.get("sections") or [],
+    }
+    report = validate_template(db, instance, template)
+    if not report["valid"]:
+        raise ValueError("; ".join(item["message"] for item in report["errors"]))
+
+    row = KBCardTemplate(
+        instance_id=instance.id,
+        entity_type=template["entity_type"],
+        card_code=template["card_code"],
+        name=template["name"],
+        description=template["description"],
+        sections=template["sections"],
+        ontology_version=instance.ontology_version,
+        version=1,
+        updated_by=actor,
+        is_default=bool(payload.get("is_default", False)),
+    )
+    db.add(row)
+    db.flush()
+    _audit(
+        db,
+        instance.id,
+        "template_created",
+        actor=actor,
+        target_type="template",
+        target_id=row.id,
+        detail={
+            "card_code": row.card_code,
+            "entity_type": row.entity_type,
+            "warnings": len(report["warnings"]),
+        },
+    )
+    db.commit()
+    return row.as_dict()
+
+
+def update_template(
+    db: Session,
+    instance: KBInstance,
+    template_id: str,
+    payload: Dict[str, Any],
+    *,
+    actor: str = ACTOR_DEFAULT,
+    acknowledge_impact: bool = False,
+) -> Dict[str, Any]:
+    """Edit a template under strict control.
+
+    Nothing is saved unless the proposal passes compliance. When the edit would
+    change cards that already exist — a section removed or added — the caller must
+    acknowledge it explicitly; acknowledging marks those cards ``stale`` and
+    records which template version they were built from, so the change is visible
+    in the card rather than discovered later.
+    """
+    row = db.get(KBCardTemplate, template_id)
+    if row is None or row.instance_id != instance.id:
+        raise KeyError("Template not found")
+
+    proposed = {
+        "entity_type": payload.get("entity_type", row.entity_type),
+        "name": payload.get("name", row.name),
+        "description": payload.get("description", row.description),
+        "sections": payload.get("sections", row.sections),
+    }
+
+    report = validate_template(db, instance, proposed, template_id=template_id)
+    if not report["valid"]:
+        messages = "; ".join(item["message"] for item in report["errors"])
+        raise ValueError(f"Template is not compliant: {messages}")
+
+    if report["impact"] and not acknowledge_impact:
+        raise ValueError(
+            "This edit changes cards that already exist. Review the impact and confirm: "
+            + " ".join(item["message"] for item in report["impact"])
+        )
+
+    changed_fields = [
+        field
+        for field in ("name", "description", "sections", "entity_type")
+        if proposed[field] != getattr(row, field)
+    ]
+    if not changed_fields:
+        return {**row.as_dict(), "compliance": report, "changed": False}
+
+    row.sections = proposed["sections"]
+    row.name = proposed["name"]
+    row.description = proposed["description"]
+    row.entity_type = proposed["entity_type"]
+    row.ontology_version = instance.ontology_version
+    row.version = (row.version or 1) + 1
+    row.updated_by = actor
+
+    # Mark affected cards stale, so a template edit is visible on the cards it
+    # changed rather than only in an audit log.
+    affected_ids = [
+        card["id"]
+        for item in report["impact"]
+        for card in item.get("affected_cards", [])
+    ]
+    for page_id in dict.fromkeys(affected_ids):
+        page = db.get(KBWikiPage, page_id)
+        if page is None:
+            continue
+        page.status = "stale"
+        _audit(
+            db,
+            instance.id,
+            "card_marked_stale",
+            actor=actor,
+            target_type="page",
+            target_id=page.id,
+            detail={"reason": "template changed", "template_version": row.version},
+        )
+
+    _audit(
+        db,
+        instance.id,
+        "template_updated",
+        actor=actor,
+        target_type="template",
+        target_id=row.id,
+        detail={
+            "version": row.version,
+            "changed": changed_fields,
+            "warnings": len(report["warnings"]),
+            "impact": [item["code"] for item in report["impact"]],
+            "cards_marked_stale": len(affected_ids),
+        },
+    )
+    db.commit()
+    db.refresh(row)
+    return {
+        **row.as_dict(),
+        "compliance": report,
+        "changed": True,
+        "cards_marked_stale": len(affected_ids),
+    }
+
+
+def ensure_default_template(
+    db: Session, instance: KBInstance, entity_type: str, *, actor: str = ACTOR_DEFAULT
+) -> KBCardTemplate:
+    existing = (
+        db.query(KBCardTemplate)
+        .filter(
+            KBCardTemplate.instance_id == instance.id,
+            KBCardTemplate.entity_type == entity_type,
+        )
+        .order_by(KBCardTemplate.is_default.desc())
+        .first()
+    )
+    if existing:
+        return existing
+
+    document = ontology_document(db, instance.id)
+    types = _ontology_types(document)
+    definition = types.get(entity_type)
+    if definition is None:
+        raise ValueError(f"Unknown entity type {entity_type}")
+
+    properties = definition.get("properties") or []
+    outgoing = definition.get("relationships") or []
+    sections = [
+        {
+            "key": "overview",
+            "name": "Overview",
+            "word_limit": 400,
+            "graph_sources": ["entity properties"],
+            "instructions": f"Summarise what is known about this {definition.get('label') or entity_type}.",
+            "fields": [p["name"] for p in properties],
+        },
+        {
+            "key": "properties",
+            "name": "Properties & Figures",
+            "word_limit": 600,
+            "graph_sources": ["entity properties"],
+            "instructions": "Report each populated property with its value, date and source.",
+            "fields": [p["name"] for p in properties],
+        },
+        {
+            "key": "relationships",
+            "name": "Relationships",
+            "word_limit": 600,
+            "graph_sources": [r["name"] for r in outgoing],
+            "instructions": "Describe the entity's relationships and their provenance.",
+            "fields": [r["name"] for r in outgoing],
+        },
+        {
+            "key": "evidence",
+            "name": "Evidence & Sources",
+            "word_limit": 400,
+            "graph_sources": ["source documents"],
+            "instructions": "List the documents that support the statements above.",
+            "fields": [],
+        },
+    ]
+    row = KBCardTemplate(
+        instance_id=instance.id,
+        entity_type=entity_type,
+        card_code=f"AUTO-{re.sub(r'[^A-Z0-9]', '', entity_type.upper())[:12]}",
+        name=f"{definition.get('label') or entity_type} Card",
+        description=f"Default template generated for the {entity_type} entity type.",
+        sections=sections,
+        ontology_version=instance.ontology_version,
+        is_default=True,
+    )
+    db.add(row)
+    db.flush()
+    _audit(
+        db,
+        instance.id,
+        "default_template_generated",
+        actor=actor,
+        target_type="template",
+        target_id=row.id,
+        detail={"entity_type": entity_type},
+    )
+    return row
+
+
+def generate_default_templates(db: Session, instance: KBInstance, *, actor: str) -> List[Dict[str, Any]]:
+    document = ontology_document(db, instance.id)
+    created = []
+    for entity_type in _ontology_types(document):
+        before = (
+            db.query(KBCardTemplate)
+            .filter(
+                KBCardTemplate.instance_id == instance.id,
+                KBCardTemplate.entity_type == entity_type,
+            )
+            .count()
+        )
+        if before:
+            continue
+        created.append(ensure_default_template(db, instance, entity_type, actor=actor).as_dict())
+    db.commit()
+    return created
+
+
+# ----------------------------------------------------------------------
+# Registry
+# ----------------------------------------------------------------------
+def list_sites(db: Session, instance_id: str) -> List[Dict[str, Any]]:
+    rows = (
+        db.query(KBReferenceSite)
+        .filter(KBReferenceSite.instance_id == instance_id)
+        .order_by(KBReferenceSite.created_at.asc())
+        .all()
+    )
+    return [row.as_dict() for row in rows]
+
+
+def add_site(db: Session, instance: KBInstance, payload: Dict[str, Any], *, actor: str) -> Dict[str, Any]:
+    url = str(payload.get("url") or "").strip()
+    if not url:
+        raise ValueError("A reference site needs a URL")
+    mode = payload.get("discovery_mode") or "one_shot"
+    site = KBReferenceSite(
+        instance_id=instance.id,
+        name=payload.get("name") or url,
+        url=url,
+        scope=payload.get("scope") or {},
+        discovery_mode=mode,
+        schedule=(payload.get("schedule") or None) if mode == "recurring" else None,
+        cf_access_client_id=(payload.get("cf_access_client_id") or None),
+        cf_access_client_secret=(payload.get("cf_access_client_secret") or None),
+        cf_token_url=(payload.get("cf_token_url") or None),
+    )
+    db.add(site)
+    db.flush()
+    _audit(
+        db,
+        instance.id,
+        "reference_site_added",
+        actor=actor,
+        target_type="site",
+        target_id=site.id,
+        detail={"url": url, "mode": site.discovery_mode},
+    )
+    db.commit()
+    return site.as_dict()
+
+
+def remove_site(db: Session, instance: KBInstance, site_id: str, *, actor: str) -> None:
+    site = db.get(KBReferenceSite, site_id)
+    if site is None or site.instance_id != instance.id:
+        raise KeyError("Reference site not found")
+    db.delete(site)
+    _audit(
+        db,
+        instance.id,
+        "reference_site_removed",
+        actor=actor,
+        target_type="site",
+        target_id=site_id,
+    )
+    db.commit()
+
+
+SITE_MODES = {"one_shot", "recurring"}
+
+
+def update_site(
+    db: Session,
+    instance: KBInstance,
+    site_id: str,
+    payload: Dict[str, Any],
+    *,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Edit a declared reference site.
+
+    The declaration is the thing a curator gets wrong first: a URL typo, a scope
+    that is too broad, a one-shot that should have been weekly. Without this,
+    correcting it meant deleting the site and re-adding it, which nulls the
+    ``site_id`` on every document already discovered there and erases the link
+    between a document and the source it came from.
+
+    Unset fields are left alone; an explicit ``null`` for ``schedule`` clears it.
+    """
+    site = db.get(KBReferenceSite, site_id)
+    if site is None or site.instance_id != instance.id:
+        raise KeyError("Reference site not found")
+
+    changed: Dict[str, Any] = {}
+
+    if "name" in payload:
+        name = (payload.get("name") or "").strip()
+        if name != site.name:
+            site.name = name or site.url
+            changed["name"] = site.name
+
+    if "url" in payload:
+        url = (payload.get("url") or "").strip()
+        if not url:
+            raise ValueError("A reference site needs a URL")
+        if url != site.url:
+            site.url = url
+            changed["url"] = url
+
+    if "scope" in payload:
+        scope = payload.get("scope")
+        if scope is not None and not isinstance(scope, dict):
+            raise ValueError("Scope must be an object")
+        if (scope or {}) != (site.scope or {}):
+            site.scope = scope or {}
+            changed["scope"] = site.scope
+
+    if "discovery_mode" in payload and payload["discovery_mode"] is not None:
+        mode = str(payload["discovery_mode"])
+        if mode not in SITE_MODES:
+            raise ValueError(f"Discovery mode must be one of {sorted(SITE_MODES)}")
+        if mode != site.discovery_mode:
+            site.discovery_mode = mode
+            changed["discovery_mode"] = mode
+
+    if "schedule" in payload:
+        # A one-shot site cannot carry a schedule; clearing the mode clears it.
+        if site.discovery_mode == "one_shot":
+            schedule = None
+        else:
+            schedule = (payload.get("schedule") or "").strip() or None
+        if schedule != site.schedule:
+            site.schedule = schedule
+            changed["schedule"] = schedule
+
+    # Cloudflare access. The secret is write-only: sending an empty string
+    # removes it, omitting the field leaves it alone, and the value is never
+    # echoed back (``as_dict`` reports presence only). Without this a site behind
+    # an Access application answers with a login page, which looks like a site
+    # with no documents.
+    if "cf_access_client_id" in payload:
+        value = (payload.get("cf_access_client_id") or "").strip() or None
+        if value != site.cf_access_client_id:
+            site.cf_access_client_id = value
+            changed["cf_access_client_id"] = bool(value)
+    if "cf_access_client_secret" in payload:
+        value = (payload.get("cf_access_client_secret") or "").strip() or None
+        if value:
+            site.cf_access_client_secret = value
+            changed["cf_access_client_secret_set"] = True
+        else:
+            site.cf_access_client_secret = None
+            changed["cf_access_client_secret_set"] = False
+    if "cf_token_url" in payload:
+        value = (payload.get("cf_token_url") or "").strip() or None
+        if value != site.cf_token_url:
+            site.cf_token_url = value
+            changed["cf_token_url"] = value
+
+    if not changed:
+        return site.as_dict()
+
+    _audit(
+        db,
+        instance.id,
+        "reference_site_updated",
+        actor=actor,
+        target_type="site",
+        target_id=site.id,
+        detail=changed,
+    )
+    db.commit()
+    return site.as_dict()
+
+
+def edit_document_content(
+    db: Session,
+    instance: KBInstance,
+    document_id: str,
+    content_text: str,
+    *,
+    title: Optional[str] = None,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Correct the text of a registry document.
+
+    This is the curator's escape hatch for a bad extraction: a PDF that parsed
+    with scrambled columns, a table that lost its headings, a section that was
+    truncated. Editing the text is editing the source of every fact derived from
+    it, so the operation is versioned and the previously derived chunks and
+    vectors are dropped.
+
+    Status policy, one rule per starting state:
+
+    * ``validated`` / ``ingested`` / ``stale`` — becomes ``validated``, because a
+      human who corrected the text has, by that act, reviewed it. The pipeline
+      re-ingests it on the next run.
+    * ``rejected`` — re-opens as ``candidate``. A rejected document is usually
+      rejected for what it said or how it parsed; correcting that is exactly the
+      reason to look at it again. It returns to the review queue rather than
+      straight to ingestion, so the decision to admit it is still a separate,
+      recorded act. The old ``rejection_reason`` is retained as history.
+    * ``failed`` — re-opens as ``candidate`` for the same reason: the fix is
+      usually what makes it ingestible.
+    * ``candidate`` — stays ``candidate``.
+
+    Editing therefore never moves a document further along than review; it can
+    only put it back into the queue.
+    """
+    doc = db.get(KBRegistryDocument, document_id)
+    if doc is None or doc.instance_id != instance.id:
+        raise KeyError("Document not found")
+
+    text = (content_text or "").strip()
+    if not text:
+        raise ValueError("Document content cannot be empty")
+
+    new_hash = content_hash(text)
+    new_title = (title or "").strip() or doc.title
+    if new_hash == doc.content_hash and new_title == doc.title:
+        return {"document": doc.as_dict(include_content=True), "changed": False, "versions": document_versions(db, instance.id, doc.id)}
+
+    previous_text = doc.content_text or ""
+    diff = "\n".join(
+        difflib.unified_diff(
+            previous_text.splitlines()[:400],
+            text.splitlines()[:400],
+            fromfile=f"v{doc.version}",
+            tofile=f"v{doc.version + 1}",
+            lineterm="",
+        )
+    )
+
+    previous_status = doc.status
+    doc.version = (doc.version or 1) + 1
+    doc.content_hash = new_hash
+    doc.content_text = text
+    doc.title = new_title
+
+    # Explicit map rather than a chain of conditionals: a status added later
+    # must be given a policy deliberately, not inherit the previous one.
+    STATUS_AFTER_EDIT = {
+        "validated": "validated",
+        "ingested": "validated",
+        "stale": "validated",
+        "rejected": "candidate",
+        "failed": "candidate",
+        "candidate": "candidate",
+    }
+    doc.status = STATUS_AFTER_EDIT.get(previous_status, "candidate")
+    doc.crawl_metadata = {
+        **(doc.crawl_metadata or {}),
+        "indexed": False,
+        "diff": diff[:8000],
+        "edited_by": actor,
+    }
+    doc.extraction_state = "pending"
+    doc.extraction_error = None
+
+    db.add(
+        KBDocumentVersion(
+            instance_id=instance.id,
+            document_id=doc.id,
+            content_hash=new_hash,
+            version=doc.version,
+            content_text=text,
+            change_summary=(diff[:2000] or f"Content edited by {actor}."),
+        )
+    )
+
+    # The old chunks described text that no longer exists. Dropping them (and
+    # their vectors) is what makes the re-ingest re-embed rather than skip.
+    db.query(KBChunk).filter(KBChunk.document_id == doc.id).delete()
+    vectors.delete_document(db, f"{instance.id}:{doc.id}")
+
+    _audit(
+        db,
+        instance.id,
+        "document_content_edited",
+        actor=actor,
+        target_type="document",
+        target_id=doc.id,
+        detail={
+            "version": doc.version,
+            "previous_status": previous_status,
+            "status": doc.status,
+            "reopened_for_review": doc.status == "candidate" and previous_status != "candidate",
+        },
+    )
+    db.commit()
+    return {
+        "document": doc.as_dict(include_content=True),
+        "changed": True,
+        "versions": document_versions(db, instance.id, doc.id),
+    }
+
+
+def ingest_and_index_document(
+    db: Session,
+    instance: KBInstance,
+    document_id: str,
+    *,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Re-ingest one document and index it, without touching the rest of the queue."""
+    doc = db.get(KBRegistryDocument, document_id)
+    if doc is None or doc.instance_id != instance.id:
+        raise KeyError("Document not found")
+    ingestion = ingest_document(db, instance, doc, actor=actor)
+    indexing = index_document(db, instance, doc, actor=actor)
+    return {"ingestion": ingestion, "indexing": indexing, "document": doc.as_dict()}
+
+
+def upsert_candidate(
+    db: Session,
+    instance: KBInstance,
+    site: Optional[KBReferenceSite],
+    candidate: Dict[str, Any],
+    *,
+    actor: str,
+    commit: bool = True,
+) -> KBRegistryDocument:
+    # The crawler supplies a hash of the fetched text; only a caller with no
+    # content at all falls back to hashing the URL, and that caller is a test.
+    text = candidate.get("content_text") or ""
+    digest = candidate.get("content_hash") or content_hash(
+        text or candidate.get("snippet") or candidate.get("url") or ""
+    )
+    canonical = (candidate.get("canonical_url") or candidate.get("url") or "").strip()
+
+    existing = (
+        db.query(KBRegistryDocument)
+        .filter(
+            KBRegistryDocument.instance_id == instance.id,
+            KBRegistryDocument.content_hash == digest,
+        )
+        .first()
+    )
+    if existing is not None:
+        _audit(
+            db,
+            instance.id,
+            "duplicate_candidate_suppressed",
+            actor=actor,
+            target_type="document",
+            target_id=existing.id,
+            detail={"url": candidate.get("url")},
+        )
+        if commit:
+            db.commit()
+        return existing
+
+    # Same canonical URL, changed bytes: this is a new version of a known
+    # document, not a new document. Keep one registry entry, append a version,
+    # compute a diff, and mark it stale so it must be re-validated before the
+    # next ingestion can use it.
+    same_url = (
+        db.query(KBRegistryDocument)
+        .filter(
+            KBRegistryDocument.instance_id == instance.id,
+            KBRegistryDocument.canonical_url == canonical,
+        )
+        .first()
+    )
+    if same_url is not None and same_url.content_hash != digest:
+        previous_hash_value = same_url.content_hash
+        previous_text = same_url.content_text or ""
+        diff = "\n".join(
+            difflib.unified_diff(
+                previous_text.splitlines()[:200],
+                (text or "").splitlines()[:200],
+                fromfile=f"v{same_url.version}",
+                tofile=f"v{same_url.version + 1}",
+                lineterm="",
+            )
+        )
+        same_url.version = (same_url.version or 1) + 1
+        same_url.content_hash = digest
+        same_url.content_text = text or same_url.content_text
+        same_url.title = candidate.get("title") or same_url.title
+        same_url.snippet = candidate.get("snippet") or same_url.snippet
+        same_url.content_type = candidate.get("content_type") or same_url.content_type
+        same_url.publication_date = parse_date(candidate.get("publication_date")) or same_url.publication_date
+        same_url.crawl_metadata = {
+            **(same_url.crawl_metadata or {}),
+            "triples": candidate.get("triples") or [],
+            "properties": candidate.get("properties") or [],
+            "indexed": False,
+            "diff": diff[:5000],
+        }
+        same_url.extraction_state = "pending"
+        same_url.extraction_error = None
+        same_url.status = "stale"
+        db.add(
+            KBDocumentVersion(
+                instance_id=instance.id,
+                document_id=same_url.id,
+                content_hash=digest,
+                version=same_url.version,
+                content_text=same_url.content_text,
+                change_summary=diff[:2000] or "Content changed on re-crawl.",
+            )
+        )
+        _audit(
+            db,
+            instance.id,
+            "document_new_version",
+            actor=actor,
+            target_type="document",
+            target_id=same_url.id,
+            detail={"version": same_url.version, "previous_hash": previous_hash_value},
+        )
+        if commit:
+            db.commit()
+        return same_url
+
+    doc = KBRegistryDocument(
+        instance_id=instance.id,
+        site_id=site.id if site else None,
+        canonical_url=canonical,
+        content_hash=digest,
+        title=candidate.get("title") or candidate.get("url") or "Untitled document",
+        content_type=candidate.get("content_type") or "text/html",
+        snippet=candidate.get("snippet"),
+        publication_date=parse_date(candidate.get("publication_date")),
+        status=candidate.get("status") or "candidate",
+        content_text=text or None,
+        crawl_metadata={
+            "triples": candidate.get("triples") or [],
+            "properties": candidate.get("properties") or [],
+            "discovered_from": site.url if site else None,
+            "requested_url": candidate.get("requested_url"),
+            "language": candidate.get("language"),
+            **(candidate.get("crawl_metadata") or {}),
+        },
+    )
+    if doc.status == "rejected":
+        doc.rejection_reason = candidate.get("rejection_reason")
+    if doc.status in {"validated", "ingested"}:
+        doc.validated_at = now()
+    db.add(doc)
+    db.flush()
+    db.add(
+        KBDocumentVersion(
+            instance_id=instance.id,
+            document_id=doc.id,
+            content_hash=digest,
+            version=1,
+            content_text=doc.content_text,
+            change_summary="First version discovered.",
+        )
+    )
+    _audit(
+        db,
+        instance.id,
+        "candidate_discovered",
+        actor=actor,
+        target_type="document",
+        target_id=doc.id,
+        detail={"url": doc.canonical_url, "status": doc.status},
+    )
+    if commit:
+        db.commit()
+    return doc
+
+
+def discover_site(
+    db: Session,
+    instance: KBInstance,
+    site_id: str,
+    *,
+    candidates: Optional[List[Dict[str, Any]]] = None,
+    actor: str = ACTOR_DEFAULT,
+    resume_state: Optional[Dict[str, Any]] = None,
+    deadline_seconds: Optional[float] = None,
+    run_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Discover candidate documents for one reference site.
+
+    Live discovery is a real crawl: the seed page plus its same-scope links, each
+    fetched and reduced to text and metadata. That is what makes re-running it
+    meaningful — a page whose text changed produces a new version, a page that did
+    not is a genuine duplicate, and a site that is protected or unreachable says so
+    instead of returning an unchanged empty list.
+
+    ``candidates`` remains the deterministic path used by the demo and by tests.
+    """
+    site = db.get(KBReferenceSite, site_id)
+    if site is None or site.instance_id != instance.id:
+        raise KeyError("Reference site not found")
+
+    report: Dict[str, Any] = {}
+    started = time.monotonic()
+    if candidates:
+        found = list(candidates)
+        # Supplied candidates are the deterministic path used by the demo and by
+        # tests; report the same fields so a run log entry has one shape.
+        report = {
+            "source": "supplied",
+            "candidates": len(found),
+            "fetched": len(found),
+            "links_found": 0,
+            "blocked": 0,
+            "robots_denied": 0,
+        }
+    else:
+        scope = site.scope or {}
+        outcome = discovery.discover(
+            site.url,
+            scope=scope,
+            client_id=site.cf_access_client_id,
+            client_secret=site.cf_access_client_secret,
+            token_url=site.cf_token_url,
+            max_depth=scope.get("max_depth"),
+            resume_state=resume_state,
+            deadline_seconds=deadline_seconds,
+        )
+        found = outcome["candidates"]
+        report = outcome["report"]
+    report["duration_ms"] = int((time.monotonic() - started) * 1000)
+
+    created = 0
+    updated = 0
+    duplicates = 0
+
+    for candidate in found:
+        canonical = (candidate.get("canonical_url") or candidate.get("url") or "").strip()
+        digest = candidate.get("content_hash") or content_hash(
+            candidate.get("content_text") or candidate.get("snippet") or candidate.get("url") or ""
+        )
+
+        same_hash = (
+            db.query(KBRegistryDocument)
+            .filter(
+                KBRegistryDocument.instance_id == instance.id,
+                KBRegistryDocument.content_hash == digest,
+            )
+            .first()
+        )
+        if same_hash is not None:
+            duplicates += 1
+            _audit(
+                db,
+                instance.id,
+                "duplicate_candidate_suppressed",
+                actor=actor,
+                target_type="document",
+                target_id=same_hash.id,
+                detail={"url": canonical},
+            )
+            continue
+
+        before = (
+            db.query(KBRegistryDocument)
+            .filter(
+                KBRegistryDocument.instance_id == instance.id,
+                KBRegistryDocument.canonical_url == canonical,
+            )
+            .first()
+        )
+        previous_version = before.version if before else None
+        doc = upsert_candidate(db, instance, site, candidate, actor=actor, commit=False)
+        if previous_version is None:
+            created += 1
+        elif doc.version != previous_version:
+            updated += 1
+        else:
+            duplicates += 1
+
+    site.last_discovered_at = now()
+    _audit(
+        db,
+        instance.id,
+        "site_discovery_run",
+        actor=actor,
+        target_type="site",
+        target_id=site.id,
+        detail={
+            "created": created,
+            "updated": updated,
+            "duplicates": duplicates,
+            "fetched": report.get("fetched"),
+            "blocked": report.get("blocked"),
+            "mode": site.discovery_mode,
+        },
+    )
+
+    outcome = _discovery_outcome(report, created + updated, blocked=report.get("blocked") or 0)
+
+    # ``run_id`` is passed by the background worker, which owns the run row and
+    # writes progress to it. Without it this is the synchronous path (the demo and
+    # the tests), which records its own single-chunk run.
+    if run_id is None:
+        run = KBDiscoveryRun(
+            instance_id=instance.id,
+            site_id=site.id,
+            trigger="scheduled" if actor == "scheduler" else "manual",
+            actor=actor,
+            status="completed",
+            outcome=outcome,
+            chunks=1,
+            remaining=int(report.get("remaining") or 0),
+            discovered=len(found),
+            created=created,
+            updated=updated,
+            duplicates=duplicates,
+            fetched=report.get("fetched") or 0,
+            blocked=report.get("blocked") or 0,
+            robots_denied=report.get("robots_denied") or 0,
+            duration_ms=report.get("duration_ms"),
+            report=report,
+        )
+        db.add(run)
+        db.commit()
+        db.refresh(run)
+        run_id = run.id
+    else:
+        # Round-trip the run id so the caller can poll it.
+        existing = db.get(KBDiscoveryRun, run_id)
+        if existing is not None:
+            existing.created = (existing.created or 0) + created
+            existing.updated = (existing.updated or 0) + updated
+            existing.duplicates = (existing.duplicates or 0) + duplicates
+            db.commit()
+
+    return {
+        "site_id": site.id,
+        "run_id": run_id,
+        "outcome": outcome,
+        "created": created,
+        "updated": updated,
+        "duplicates": duplicates,
+        "discovered": len(found),
+        "mode": site.discovery_mode,
+        "schedule": site.schedule,
+        "report": report,
+    }
+
+
+def _discovery_outcome(report: Dict[str, Any], produced: int, *, blocked: int) -> str:
+    """Classify a run so the UI can show a status instead of a count of zero.
+
+    Each value answers a different question a curator has:
+
+    * ``ok`` — worked, and new documents arrived;
+    * ``empty`` — worked, nothing new;
+    * ``partial`` — stopped early on its time or fetch budget. Not a failure: a
+      polite crawl of a large site takes longer than one request can wait, and
+      re-running resumes because collected documents are deduplicated by hash.
+      This must not be reported as an error, or a working crawl looks broken.
+    * ``blocked`` — the site refused us (auth, robots, 403);
+    * ``error`` — the crawl could not run at all.
+    """
+    if report.get("truncated"):
+        return "partial"
+    seed_failed = report.get("seed_status") in (None,)
+    if seed_failed or (report.get("errors") and blocked and produced == 0):
+        return "blocked" if blocked else "error"
+    if blocked and produced == 0:
+        return "blocked"
+    if report.get("errors") and produced == 0 and not report.get("fetched"):
+        return "error"
+    if produced == 0:
+        return "empty"
+    return "ok"
+
+
+def list_discovery_runs(
+    db: Session,
+    instance: KBInstance,
+    *,
+    site_id: Optional[str] = None,
+    limit: int = 50,
+) -> List[Dict[str, Any]]:
+    query = db.query(KBDiscoveryRun).filter(KBDiscoveryRun.instance_id == instance.id)
+    if site_id:
+        query = query.filter(KBDiscoveryRun.site_id == site_id)
+    rows = query.order_by(KBDiscoveryRun.started_at.desc()).limit(limit).all()
+    return [row.as_dict() for row in rows]
+
+
+def list_documents(
+    db: Session,
+    instance_id: str,
+    *,
+    status: Optional[str] = None,
+    include_content: bool = False,
+    limit: int = 200,
+) -> List[Dict[str, Any]]:
+    query = db.query(KBRegistryDocument).filter(KBRegistryDocument.instance_id == instance_id)
+    if status:
+        query = query.filter(KBRegistryDocument.status == status)
+    rows = query.order_by(KBRegistryDocument.discovered_at.desc()).limit(limit).all()
+    return [row.as_dict(include_content=include_content) for row in rows]
+
+
+def set_document_status(
+    db: Session,
+    instance: KBInstance,
+    document_id: str,
+    decision: str,
+    *,
+    reason: Optional[str] = None,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    doc = db.get(KBRegistryDocument, document_id)
+    if doc is None or doc.instance_id != instance.id:
+        raise KeyError("Document not found")
+    if decision not in {"validated", "rejected", "candidate"}:
+        raise ValueError("Decision must be validated, rejected, or candidate")
+
+    previous = doc.status
+    doc.status = decision
+    if decision == "validated":
+        doc.validated_at = now()
+        doc.rejection_reason = None
+    elif decision == "rejected":
+        doc.rejection_reason = reason or "Rejected by curator"
+        # Provenance-preserving soft delete: facts already derived stay in the
+        # graph, but they are flagged orphaned so cards can show the loss.
+        _mark_document_facts_orphaned(db, instance.id, doc.id, True)
+    elif decision == "candidate":
+        _mark_document_facts_orphaned(db, instance.id, doc.id, False)
+
+    _audit(
+        db,
+        instance.id,
+        "document_status_changed",
+        actor=actor,
+        target_type="document",
+        target_id=doc.id,
+        detail={"from": previous, "to": decision, "reason": reason},
+    )
+    db.commit()
+    return doc.as_dict()
+
+
+def bulk_set_document_status(
+    db: Session,
+    instance: KBInstance,
+    document_ids: List[str],
+    decision: str,
+    *,
+    reason: Optional[str] = None,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    results = []
+    for document_id in document_ids:
+        try:
+            results.append(set_document_status(db, instance, document_id, decision, reason=reason, actor=actor))
+        except Exception as exc:  # one bad id must not abort the batch
+            results.append({"id": document_id, "error": str(exc)})
+    return {"updated": len([r for r in results if "error" not in r]), "results": results}
+
+
+def remove_document(
+    db: Session, instance: KBInstance, document_id: str, *, actor: str = ACTOR_DEFAULT
+) -> Dict[str, Any]:
+    """Provenance-preserving removal.
+
+    The registry row is kept with status ``stale``; nothing the document fed into
+    the graph or a card is deleted. Facts derived from it are flagged
+    ``orphaned`` so a curator can see which statements lost their source. This is
+    the soft-delete policy the specification asks to decide; hard deletion is not
+    offered per document because it would silently rewrite approved cards.
+    """
+    doc = db.get(KBRegistryDocument, document_id)
+    if doc is None or doc.instance_id != instance.id:
+        raise KeyError("Document not found")
+    doc.status = "stale"
+    _mark_document_facts_orphaned(db, instance.id, doc.id, True)
+    _audit(
+        db,
+        instance.id,
+        "document_removed",
+        actor=actor,
+        target_type="document",
+        target_id=doc.id,
+        detail={"policy": "soft delete, provenance preserved"},
+    )
+    db.commit()
+    return doc.as_dict()
+
+
+def document_versions(db: Session, instance_id: str, document_id: str) -> List[Dict[str, Any]]:
+    rows = (
+        db.query(KBDocumentVersion)
+        .filter(
+            KBDocumentVersion.instance_id == instance_id,
+            KBDocumentVersion.document_id == document_id,
+        )
+        .order_by(KBDocumentVersion.version.desc())
+        .all()
+    )
+    return [
+        {
+            "id": row.id,
+            "version": row.version,
+            "content_hash": row.content_hash,
+            "change_summary": row.change_summary,
+            "crawled_at": iso(row.crawled_at),
+        }
+        for row in rows
+    ]
+
+
+def recrawl_document(
+    db: Session,
+    instance: KBInstance,
+    document_id: str,
+    content_text: str,
+    *,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Apply a re-crawl result: changed hash creates a new version and a diff."""
+    doc = db.get(KBRegistryDocument, document_id)
+    if doc is None or doc.instance_id != instance.id:
+        raise KeyError("Document not found")
+    site = db.get(KBReferenceSite, doc.site_id) if doc.site_id else None
+    previous_hash = doc.content_hash
+    updated = upsert_candidate(
+        db,
+        instance,
+        site,
+        {
+            "title": doc.title,
+            "url": doc.canonical_url,
+            "content_type": doc.content_type,
+            "snippet": doc.snippet,
+            "content_text": content_text,
+            "publication_date": iso(doc.publication_date),
+            "status": "stale",
+        },
+        actor=actor,
+    )
+    return {
+        "document": updated.as_dict(),
+        "changed": updated.content_hash != previous_hash,
+        "versions": document_versions(db, instance.id, doc.id),
+    }
+
+
+def _mark_document_facts_orphaned(db: Session, instance_id: str, document_id: str, orphaned: bool) -> None:
+    entities = db.query(KBEntity).filter(KBEntity.instance_id == instance_id).all()
+    for entity in entities:
+        provenance = dict(entity.provenance or {})
+        docs = list(provenance.get("documents") or [])
+        if document_id not in docs:
+            continue
+        orphaned_docs = set(provenance.get("orphaned_documents") or [])
+        if orphaned:
+            orphaned_docs.add(document_id)
+        else:
+            orphaned_docs.discard(document_id)
+        provenance["orphaned_documents"] = sorted(orphaned_docs)
+        entity.provenance = provenance
+    db.flush()
+
+
+# ----------------------------------------------------------------------
+# Ingestion
+# ----------------------------------------------------------------------
+def _chunk_text(text: str, size: int = 900) -> List[str]:
+    """Backwards-compatible chunk list.
+
+    Retained because callers outside ``ingest_document`` still expect strings.
+    The real chunker is ``chunking.chunk_text`` — token-budgeted, footnote-aware,
+    with a substance floor. ``size`` is ignored beyond a rough token estimate so
+    an old call cannot silently keep the character heuristic.
+    """
+    from app.services.kb import chunking
+
+    return chunking.chunk_text_plain(text)
+
+
+
+def extract_document_record(
+    db: Session,
+    instance: KBInstance,
+    doc: KBRegistryDocument,
+    *,
+    actor: str = ACTOR_DEFAULT,
+    force: bool = False,
+    commit: bool = True,
+) -> Dict[str, Any]:
+    """Run extraction over one document and store the facts it produced.
+
+    This is the step the pipeline was missing: ``index_document`` has always
+    read ``crawl_metadata["triples"]``, but nothing wrote that key for a real
+    document. Extraction is idempotent (re-running replaces the derived facts)
+    and versioned (``extraction_version`` increments), so an ontology change can
+    be re-applied to the whole registry without ambiguity about what ran last.
+
+    ``force`` re-extracts a document that is already marked extracted; the
+    normal path skips it. A failure is recorded on the document and re-raised so
+    the caller can report it without losing the audit trail.
+    """
+    if doc.status not in {"validated", "ingested", "stale"} and not force:
+        raise ValueError(
+            f"Document {doc.id} is {doc.status}; validate it before extracting"
+        )
+
+    # Explicit facts win over derived ones. A caller that supplies curated
+    # triples (the demo seed, an operator's corrected import, a test fixture)
+    # has stated what the document says; re-deriving over that would silently
+    # discard a human decision. Re-extraction stays available through
+    # ``force``, which is what the ontology-change path uses.
+    existing_triples = (doc.crawl_metadata or {}).get("triples") or []
+    already_analysed = (doc.crawl_metadata or {}).get("extraction") is not None
+    if existing_triples and not force and not already_analysed:
+        doc.extraction_state = "extracted"
+        doc.crawl_metadata = {
+            **(doc.crawl_metadata or {}),
+            "extraction": {
+                "method": "provided",
+                "degraded": None,
+                "stats": {
+                    "triples": len(existing_triples),
+                    "properties": len((doc.crawl_metadata or {}).get("properties") or []),
+                    "entities": len((doc.crawl_metadata or {}).get("entities") or []),
+                    "unmapped": 0,
+                },
+            },
+        }
+        _audit(
+            db,
+            instance.id,
+            "document_extraction_skipped",
+            actor=actor,
+            target_type="document",
+            target_id=doc.id,
+            detail={"reason": "explicit facts supplied", "triples": len(existing_triples)},
+        )
+        if commit:
+            db.commit()
+        return {
+            "document_id": doc.id,
+            "extraction": doc.crawl_metadata["extraction"],
+            "version": doc.extraction_version,
+        }
+
+    text = doc.content_text or doc.snippet or ""
+    title = doc.title or doc.canonical_url or "document"
+    try:
+        document = ontology_document(db, instance.id)
+        result = extraction_lib.extract_document(
+            text,
+            document,
+            document_title=title,
+            ontology_version=instance.ontology_version,
+        )
+    except Exception as exc:
+        doc.extraction_state = "failed"
+        doc.extraction_error = f"{type(exc).__name__}: {exc}"[:500]
+        doc.crawl_metadata = {
+            **(doc.crawl_metadata or {}),
+            "indexed": False,
+            "extraction_error": doc.extraction_error,
+        }
+        _audit(
+            db,
+            instance.id,
+            "document_extraction_failed",
+            actor=actor,
+            target_type="document",
+            target_id=doc.id,
+            detail={"error": doc.extraction_error},
+        )
+        if commit:
+            db.commit()
+        raise
+
+    payload = result.as_dict()
+    doc.crawl_metadata = {
+        **(doc.crawl_metadata or {}),
+        "triples": payload["triples"],
+        "properties": payload["properties"],
+        "entities": payload["entities"],
+        "extraction": payload,
+        "indexed": False,
+    }
+    doc.extraction_state = "extracted"
+    doc.extraction_error = result.degraded
+    doc.extraction_version = (doc.extraction_version or 0) + 1
+
+    for signal in payload["unmapped"]:
+        _record_unmapped(
+            db,
+            instance.id,
+            signal.get("kind") or "property",
+            signal.get("label") or "",
+            examples=signal.get("examples") or [title],
+        )
+
+    _audit(
+        db,
+        instance.id,
+        "document_extracted",
+        actor=actor,
+        target_type="document",
+        target_id=doc.id,
+        detail={
+            **payload["stats"],
+            "method": payload["method"],
+            "degraded": payload.get("degraded"),
+            "extraction_version": doc.extraction_version,
+        },
+    )
+    if commit:
+        db.commit()
+    return {"document_id": doc.id, "extraction": payload, "version": doc.extraction_version}
+
+
+def ingest_document(
+    db: Session, instance: KBInstance, doc: KBRegistryDocument, *, actor: str = ACTOR_DEFAULT
+) -> Dict[str, Any]:
+    if doc.status not in {"validated", "ingested", "stale"}:
+        raise ValueError(f"Document {doc.id} is {doc.status}; only validated documents are ingested")
+
+    existing_chunks = (
+        db.query(KBChunk).filter(KBChunk.document_id == doc.id).count()
+    )
+    if doc.status == "ingested" and existing_chunks:
+        return {"document_id": doc.id, "status": "ingested", "chunks": existing_chunks, "skipped": True}
+
+    text = doc.content_text or doc.snippet or ""
+    if not text.strip():
+        doc.status = "failed"
+        doc.crawl_metadata = {**(doc.crawl_metadata or {}), "error": "No content to ingest"}
+        _audit(
+            db,
+            instance.id,
+            "ingestion_failed",
+            actor=actor,
+            target_type="document",
+            target_id=doc.id,
+            detail={"reason": "empty content"},
+        )
+        db.commit()
+        return {"document_id": doc.id, "status": "failed", "error": "empty content"}
+
+    # Re-ingest replaces chunks; the content hash did not change, so identity is
+    # stable and the operation is idempotent.
+    db.query(KBChunk).filter(KBChunk.document_id == doc.id).delete()
+    vectors.delete_document(db, f"{instance.id}:{doc.id}")
+
+    from app.services.kb import chunking
+
+    specs = chunking.chunk_text(text)
+    chunks = [spec.text for spec in specs]
+    # The instance's embedding provider (base_url + model), so two knowledge
+    # bases can embed with different models. Falls back to the environment.
+    embed_config: Dict[str, Any] = {}
+    try:
+        from app.services.kb import providers
+
+        resolved = providers.resolve(db, instance.id, "embedding")
+        embed_config = {"base_url": resolved.get("base_url"), "model": resolved.get("model")}
+    except Exception:  # noqa: BLE001 - provider lookup is an enhancement
+        embed_config = {}
+    chunk_rows: List[KBChunk] = []
+    embedded = 0
+    for index, spec in enumerate(specs):
+        chunk = spec.text
+        vector_ref = f"{instance.id}:{doc.id}:{index}"
+        try:
+            status = vectors.store_embedding(
+                db,
+                document_id=vector_ref,
+                content=chunk,
+                document_type=doc.content_type or "kb-document",
+                document_source=doc.canonical_url,
+                embed_config=embed_config,
+                metadata={
+                    "instance_id": instance.id,
+                    "document_id": doc.id,
+                    "content_hash": doc.content_hash,
+                    "canonical_url": doc.canonical_url,
+                    "site_id": doc.site_id,
+                    "title": doc.title,
+                    "publication_date": iso(doc.publication_date),
+                    "chunk_index": index,
+                    "ontology_version": instance.ontology_version,
+                    "token_count": spec.token_count,
+                    "footnotes_inlined": spec.footnotes_inlined,
+                },
+            )
+        except Exception as exc:
+            status = "failed"
+            log.warning("Embedding store failed for %s: %s", vector_ref, exc)
+        if status == "embedded":
+            embedded += 1
+
+        chunk_row = KBChunk(
+            instance_id=instance.id,
+            document_id=doc.id,
+            chunk_index=index,
+            content=chunk,
+            embedding_ref=vector_ref,
+            embedding_status=status,
+        )
+        db.add(chunk_row)
+        chunk_rows.append(chunk_row)
+
+    doc.status = "ingested"
+    doc.ingested_at = now()
+    # Section typing runs on the persisted rows so a reader can filter by it;
+    # failure here must not fail an otherwise good ingestion.
+    section_counts: Dict[str, int] = {}
+    try:
+        from app.services.kb import section_typing
+
+        if section_typing.section_typing_enabled() and chunk_rows:
+            db.flush()
+            section_counts = section_typing.apply_to_chunks(
+                db, chunk_rows, instance_id=instance.id
+            )
+    except Exception as exc:  # noqa: BLE001 - typing is an enrichment
+        log.warning("Section typing skipped for %s: %s", doc.id, exc)
+
+    inlined = sum(len(spec.footnotes_inlined) for spec in specs)
+    doc.crawl_metadata = {
+        **(doc.crawl_metadata or {}),
+        "chunks": len(chunks),
+        "embedded": embedded,
+        "chunk_tokens": sum(spec.token_count for spec in specs),
+        "footnotes_inlined": inlined,
+        "footnote_stats": chunking.footnote_stats(text),
+        "sections": section_counts,
+    }
+    db.flush()
+
+    # Extraction is part of ingestion, not a separate chore for the operator.
+    # A document that is ingested but never extracted leaves the graph empty and
+    # every card downstream thin, which is precisely the failure this closes.
+    extraction_summary: Optional[Dict[str, Any]] = None
+    if (os.getenv("KB_EXTRACTION_ON_INGEST") or "on").strip().lower() not in {
+        "off",
+        "0",
+        "false",
+        "no",
+    }:
+        try:
+            extraction_summary = extract_document_record(
+                db, instance, doc, actor=actor, commit=False
+            )
+        except Exception as exc:  # recorded on the document by the helper
+            log.warning("Extraction failed for %s: %s", doc.id, exc)
+            extraction_summary = {
+                "document_id": doc.id,
+                "error": doc.extraction_error or str(exc)[:300],
+            }
+
+    stats = (extraction_summary or {}).get("extraction", {}).get("stats") or {}
+    _audit(
+        db,
+        instance.id,
+        "document_ingested",
+        actor=actor,
+        target_type="document",
+        target_id=doc.id,
+        detail={"chunks": len(chunks), "embedded": embedded, "extraction": stats},
+    )
+    db.commit()
+    return {
+        "document_id": doc.id,
+        "status": "ingested",
+        "chunks": len(chunks),
+        "embedded": embedded,
+        "skipped": False,
+        "extraction": (extraction_summary or {}).get("extraction"),
+    }
+
+
+def ingest_validated(db: Session, instance: KBInstance, *, actor: str = ACTOR_DEFAULT) -> Dict[str, Any]:
+    docs = (
+        db.query(KBRegistryDocument)
+        .filter(
+            KBRegistryDocument.instance_id == instance.id,
+            KBRegistryDocument.status == "validated",
+        )
+        .all()
+    )
+    results = []
+    for doc in docs:
+        try:
+            results.append(ingest_document(db, instance, doc, actor=actor))
+        except Exception as exc:
+            doc.status = "failed"
+            doc.crawl_metadata = {**(doc.crawl_metadata or {}), "error": str(exc)}
+            _audit(
+                db,
+                instance.id,
+                "ingestion_failed",
+                actor=actor,
+                target_type="document",
+                target_id=doc.id,
+                detail={"reason": str(exc)[:300]},
+            )
+            db.commit()
+            results.append({"document_id": doc.id, "status": "failed", "error": str(exc)})
+    return {"ingested": len([r for r in results if r.get("status") == "ingested"]), "results": results}
+
+
+# ----------------------------------------------------------------------
+# Indexing and entity resolution
+# ----------------------------------------------------------------------
+def index_document(
+    db: Session, instance: KBInstance, doc: KBRegistryDocument, *, actor: str = ACTOR_DEFAULT
+) -> Dict[str, Any]:
+    if doc.status != "ingested":
+        raise ValueError("Only ingested documents are indexed")
+    if (doc.crawl_metadata or {}).get("indexed"):
+        return {"document_id": doc.id, "skipped": True, "entities": 0, "relationships": 0}
+
+    document = ontology_document(db, instance.id)
+    types = _ontology_types(document)
+    provenance_base = {
+        "document_id": doc.id,
+        "title": doc.title,
+        "url": doc.canonical_url,
+        "publication_date": iso(doc.publication_date),
+        "site_id": doc.site_id,
+    }
+
+    extraction = (doc.crawl_metadata or {}).get("extraction") or {}
+    triples = (doc.crawl_metadata or {}).get("triples") or []
+    property_facts = (doc.crawl_metadata or {}).get("properties") or []
+    declared_entities = (doc.crawl_metadata or {}).get("entities") or []
+
+    entities_created = 0
+    relationships_created = 0
+
+    # Entities the extractor declared outright (a heading "Country: Kenya", a
+    # definition sentence, a table's name column) must exist even when no
+    # relationship mentions them; otherwise a table of one entity yields facts
+    # for a node that was never created.
+    for declaration in declared_entities:
+        name = (declaration or {}).get("name")
+        entity_type = (declaration or {}).get("entity_type")
+        if not name or entity_type not in types:
+            _record_unmapped(db, instance.id, "entity", str(name or ""), examples=[doc.title])
+            continue
+        _resolve_entity(
+            db,
+            instance,
+            name,
+            entity_type,
+            provenance={**provenance_base, "confidence": declaration.get("confidence")},
+            confidence=float(declaration.get("confidence") or 0.7),
+            actor=actor,
+        )
+        entities_created += 1
+
+    for triple in triples:
+        subject_name, subject_type, predicate, object_name, object_type, confidence = _unpack_triple(triple)
+        if not subject_name or not object_name:
+            continue
+        if subject_type not in types or object_type not in types:
+            _record_unmapped(
+                db,
+                instance.id,
+                "entity",
+                subject_name if subject_type not in types else object_name,
+                examples=[doc.title],
+            )
+            continue
+        subject = _resolve_entity(
+            db,
+            instance,
+            subject_name,
+            subject_type,
+            provenance={**provenance_base, "confidence": confidence},
+            confidence=float(confidence or 0.8),
+            actor=actor,
+        )
+        object_entity = _resolve_entity(
+            db,
+            instance,
+            object_name,
+            object_type,
+            provenance={**provenance_base, "confidence": confidence},
+            confidence=float(confidence or 0.8),
+            actor=actor,
+        )
+        if _upsert_relationship(db, instance, subject, predicate, object_entity, provenance_base, confidence, doc):
+            relationships_created += 1
+        entities_created += 1
+
+    for fact in property_facts:
+        entity_name, entity_type, prop_name, value, datatype, fact_date, confidence = _unpack_property(fact)
+        if entity_type not in types:
+            _record_unmapped(db, instance.id, "entity", entity_name, examples=[doc.title])
+            continue
+        props = _type_properties(document, entity_type)
+        if prop_name not in props:
+            _record_unmapped(db, instance.id, "property", prop_name, examples=[doc.title])
+            continue
+        entity = _resolve_entity(
+            db,
+            instance,
+            entity_name,
+            entity_type,
+            provenance={**provenance_base, "confidence": confidence},
+            confidence=float(confidence or 0.8),
+            actor=actor,
+        )
+        _apply_property_fact(
+            db,
+            instance,
+            entity,
+            prop_name,
+            value,
+            datatype=datatype,
+            fact_date=fact_date or iso(doc.publication_date),
+            source=provenance_base,
+            confidence=float(confidence or 0.8),
+        )
+
+    doc.crawl_metadata = {**(doc.crawl_metadata or {}), "indexed": True}
+    doc.extraction_state = "extracted" if extraction else doc.extraction_state
+    _audit(
+        db,
+        instance.id,
+        "document_indexed",
+        actor=actor,
+        target_type="document",
+        target_id=doc.id,
+        detail={"entities": entities_created, "relationships": relationships_created},
+    )
+    db.commit()
+    return {
+        "document_id": doc.id,
+        "skipped": False,
+        "entities": entities_created,
+        "relationships": relationships_created,
+    }
+
+
+def _unpack_triple(triple: Any) -> Tuple[Any, ...]:
+    if isinstance(triple, dict):
+        return (
+            triple.get("subject"),
+            triple.get("subject_type"),
+            triple.get("predicate"),
+            triple.get("object"),
+            triple.get("object_type"),
+            triple.get("confidence", 0.8),
+        )
+    values = list(triple) + [None] * (6 - len(triple))
+    return tuple(values[:6])
+
+
+def _unpack_property(fact: Any) -> Tuple[Any, ...]:
+    if isinstance(fact, dict):
+        return (
+            fact.get("entity"),
+            fact.get("entity_type"),
+            fact.get("property"),
+            fact.get("value"),
+            fact.get("datatype", "string"),
+            fact.get("fact_date"),
+            fact.get("confidence", 0.8),
+        )
+    values = list(fact) + [None] * (7 - len(fact))
+    return tuple(values[:7])
+
+
+def _source_document_ids(provenance: Dict[str, Any]) -> List[str]:
+    doc_id = provenance.get("document_id")
+    return [doc_id] if doc_id else []
+
+
+def _resolve_entity(
+    db: Session,
+    instance: KBInstance,
+    name: str,
+    entity_type: str,
+    *,
+    provenance: Dict[str, Any],
+    confidence: float,
+    actor: str,
+) -> KBEntity:
+    name = (name or "").strip()
+    target = _normalise(name)
+
+    candidates = (
+        db.query(KBEntity)
+        .filter(KBEntity.instance_id == instance.id, KBEntity.entity_type == entity_type)
+        .all()
+    )
+    exact = next((c for c in candidates if _normalise(c.name) == target), None)
+    if exact is not None:
+        _merge_provenance(db, instance, exact, provenance, confidence, actor)
+        return exact
+
+    best: Optional[KBEntity] = None
+    best_ratio = 0.0
+    for candidate in candidates:
+        ratio = difflib.SequenceMatcher(None, _normalise(candidate.name), target).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best = candidate
+
+    if best is not None and best_ratio >= 0.9:
+        _merge_provenance(db, instance, best, provenance, confidence, actor)
+        _audit(
+            db,
+            instance.id,
+            "entity_merged",
+            actor=actor,
+            target_type="entity",
+            target_id=best.id,
+            detail={"alias": name, "ratio": round(best_ratio, 3), "automatic": True},
+        )
+        return best
+
+    entity = KBEntity(
+        instance_id=instance.id,
+        entity_type=entity_type,
+        name=name,
+        properties={},
+        provenance={
+            "documents": _source_document_ids(provenance),
+            "sources": [provenance] if provenance else [],
+            "orphaned_documents": [],
+        },
+        confidence=confidence,
+        low_confidence_merge=bool(best is not None and best_ratio >= 0.75),
+    )
+    db.add(entity)
+    db.flush()
+
+    if best is not None and best_ratio >= 0.75:
+        pending_merges = (
+            db.query(KBSuggestion)
+            .filter(
+                KBSuggestion.instance_id == instance.id,
+                KBSuggestion.suggestion_type == "entity_merge",
+                KBSuggestion.status == "pending",
+            )
+            .all()
+        )
+        exists = any(
+            (s.payload or {}).get("target_id") == best.id
+            and (s.payload or {}).get("source_name") == name
+            for s in pending_merges
+        )
+        if not exists:
+            db.add(
+                KBSuggestion(
+                    instance_id=instance.id,
+                    suggestion_type="entity_merge",
+                    entity_type=entity_type,
+                    title=f"Merge “{name}” into “{best.name}”",
+                    summary=(
+                        f"Similarity {best_ratio:.2f} is in the ambiguous band. The new node "
+                        f"was created with a low-confidence flag; confirm or reject the merge."
+                    ),
+                    justification="Entity resolution produced an ambiguous candidate match.",
+                    confidence=round(best_ratio, 3),
+                    payload={
+                        "source_id": entity.id,
+                        "source_name": name,
+                        "source_type": entity_type,
+                        "target_id": best.id,
+                        "target_name": best.name,
+                    },
+                    entity_id=entity.id,
+                )
+            )
+
+    _audit(
+        db,
+        instance.id,
+        "entity_created",
+        actor=actor,
+        target_type="entity",
+        target_id=entity.id,
+        detail={"name": name, "type": entity_type, "confidence": confidence},
+    )
+    return entity
+
+
+def _merge_provenance(
+    db: Session, instance: KBInstance, entity: KBEntity, provenance: Dict[str, Any], confidence: float, actor: str
+) -> None:
+    prov = dict(entity.provenance or {})
+    docs = list(prov.get("documents") or [])
+    for doc_id in _source_document_ids(provenance):
+        if doc_id and doc_id not in docs:
+            docs.append(doc_id)
+    prov["documents"] = docs
+    sources = list(prov.get("sources") or [])
+    if provenance:
+        sources.append(provenance)
+    prov["sources"] = sources[-50:]
+    entity.provenance = prov
+    if confidence:
+        entity.confidence = max(entity.confidence or 0.0, confidence)
+    db.flush()
+
+
+def _upsert_relationship(
+    db: Session,
+    instance: KBInstance,
+    subject: KBEntity,
+    predicate: str,
+    object_entity: KBEntity,
+    provenance: Dict[str, Any],
+    confidence: float,
+    doc: KBRegistryDocument,
+) -> bool:
+    existing = (
+        db.query(KBRelationship)
+        .filter(
+            KBRelationship.instance_id == instance.id,
+            KBRelationship.subject_id == subject.id,
+            KBRelationship.object_id == object_entity.id,
+            KBRelationship.predicate == predicate,
+        )
+        .first()
+    )
+    if existing is not None:
+        prov = dict(existing.provenance or {})
+        docs = list(prov.get("documents") or [])
+        if doc.id not in docs:
+            docs.append(doc.id)
+        prov["documents"] = docs
+        existing.provenance = prov
+        existing.confidence = max(existing.confidence or 0.0, float(confidence or 0.0))
+        return False
+
+    db.add(
+        KBRelationship(
+            instance_id=instance.id,
+            subject_id=subject.id,
+            predicate=predicate,
+            object_id=object_entity.id,
+            properties={},
+            provenance={**provenance, "documents": [doc.id]},
+            confidence=float(confidence or 0.0),
+        )
+    )
+    return True
+
+
+def _apply_property_fact(
+    db: Session,
+    instance: KBInstance,
+    entity: KBEntity,
+    prop_name: str,
+    value: Any,
+    *,
+    datatype: str,
+    fact_date: Optional[str],
+    source: Dict[str, Any],
+    confidence: float,
+) -> None:
+    properties = dict(entity.properties or {})
+    history = list(properties.get(prop_name) or [])
+
+    fact = {
+        "value": value,
+        "datatype": datatype,
+        "date": fact_date,
+        "source_document_id": source.get("document_id"),
+        "source_title": source.get("title"),
+        "source_url": source.get("url"),
+        "confidence": confidence,
+        "stale": False,
+        "orphaned": False,
+    }
+
+    # Contradiction: same date, different value. Supersession: newer date, so the
+    # older fact is stale rather than contradictory.
+    for previous in history:
+        if str(previous.get("value")) == str(value):
+            previous["stale"] = False
+            properties[prop_name] = history
+            entity.properties = properties
+            db.flush()
+            return
+        if previous.get("date") and fact_date and previous["date"] == fact_date:
+            _record_contradiction(db, instance, entity, prop_name, previous, fact)
+        elif previous.get("date") and fact_date and str(previous["date"]) < str(fact_date):
+            previous["stale"] = True
+
+    history.append(fact)
+    properties[prop_name] = history
+    entity.properties = properties
+    db.flush()
+
+
+def _record_contradiction(
+    db: Session,
+    instance: KBInstance,
+    entity: KBEntity,
+    prop_name: str,
+    existing: Dict[str, Any],
+    incoming: Dict[str, Any],
+) -> None:
+    pending = (
+        db.query(KBSuggestion)
+        .filter(
+            KBSuggestion.instance_id == instance.id,
+            KBSuggestion.suggestion_type == "contradiction",
+            KBSuggestion.status == "pending",
+            KBSuggestion.entity_id == entity.id,
+        )
+        .all()
+    )
+    if any((s.payload or {}).get("property") == prop_name for s in pending):
+        return
+    db.add(
+        KBSuggestion(
+            instance_id=instance.id,
+            suggestion_type="contradiction",
+            entity_type=entity.entity_type,
+            title=f"Contradiction on {entity.name} · {prop_name}",
+            summary=(
+                f"Two sources disagree for the same date: {existing.get('value')} "
+                f"({existing.get('source_title')}) vs {incoming.get('value')} "
+                f"({incoming.get('source_title')})."
+            ),
+            justification="Same entity, same property, same fact date, different values.",
+            confidence=0.95,
+            payload={
+                "entity_id": entity.id,
+                "property": prop_name,
+                "facts": [existing, incoming],
+                "options": [existing.get("value"), incoming.get("value")],
+            },
+            evidence=[
+                {"title": existing.get("source_title"), "url": existing.get("source_url")},
+                {"title": incoming.get("source_title"), "url": incoming.get("source_url")},
+            ],
+            entity_id=entity.id,
+        )
+    )
+    _audit(
+        db,
+        instance.id,
+        "contradiction_detected",
+        actor="system",
+        target_type="entity",
+        target_id=entity.id,
+        detail={"property": prop_name},
+    )
+
+
+def _record_unmapped(
+    db: Session,
+    instance_id: str,
+    kind: str,
+    label: str,
+    *,
+    examples: Optional[List[str]] = None,
+    increment: int = 1,
+) -> None:
+    label = (label or "").strip()
+    if not label:
+        return
+    row = (
+        db.query(KBUnmappedSignal)
+        .filter(
+            KBUnmappedSignal.instance_id == instance_id,
+            KBUnmappedSignal.kind == kind,
+            KBUnmappedSignal.label == label,
+        )
+        .first()
+    )
+    if row is None:
+        db.add(
+            KBUnmappedSignal(
+                instance_id=instance_id,
+                kind=kind,
+                label=label,
+                occurrences=increment,
+                examples=examples or [],
+                last_seen_at=now(),
+            )
+        )
+    else:
+        row.occurrences = (row.occurrences or 0) + increment
+        merged = list(dict.fromkeys(list(row.examples or []) + (examples or [])))[:20]
+        row.examples = merged
+        row.last_seen_at = now()
+    db.flush()
+
+
+def index_ingested(db: Session, instance: KBInstance, *, actor: str = ACTOR_DEFAULT) -> Dict[str, Any]:
+    docs = (
+        db.query(KBRegistryDocument)
+        .filter(
+            KBRegistryDocument.instance_id == instance.id,
+            KBRegistryDocument.status == "ingested",
+        )
+        .all()
+    )
+    results = []
+    for doc in docs:
+        try:
+            if (doc.extraction_state or "pending") != "extracted" and (
+                doc.content_text or doc.snippet
+            ):
+                extract_document_record(db, instance, doc, actor=actor, commit=False)
+            results.append(index_document(db, instance, doc, actor=actor))
+        except Exception as exc:
+            _audit(
+                db,
+                instance.id,
+                "indexing_failed",
+                actor=actor,
+                target_type="document",
+                target_id=doc.id,
+                detail={"reason": str(exc)[:300]},
+            )
+            db.commit()
+            results.append({"document_id": doc.id, "skipped": True, "error": str(exc)})
+    return {
+        "indexed": len([r for r in results if not r.get("skipped")]),
+        "results": results,
+    }
+
+
+# ----------------------------------------------------------------------
+# Embedding lifecycle
+# ----------------------------------------------------------------------
+def embedding_coverage(db: Session, instance: KBInstance) -> Dict[str, Any]:
+    """How much of this instance is embedded, and what is still pending.
+
+    A coverage number is what turns "search feels bad" into a diagnosis: either
+    the documents are not embedded yet (a backlog), or they are embedded with a
+    model that no longer matches the query vector (a re-index), or the corpus is
+    simply small.
+    """
+    total_chunks = (
+        db.query(func.count(KBChunk.id))
+        .filter(KBChunk.instance_id == instance.id)
+        .scalar()
+        or 0
+    )
+    by_status = dict(
+        db.query(KBChunk.embedding_status, func.count(KBChunk.id))
+        .filter(KBChunk.instance_id == instance.id)
+        .group_by(KBChunk.embedding_status)
+        .all()
+    )
+    embedded = by_status.get("embedded", 0)
+    vector_rows = 0
+    try:
+        vector_rows = int(
+            db.execute(
+                text("SELECT count(*) FROM document_embeddings WHERE document_id LIKE :p"),
+                {"p": f"{instance.id}:%"},
+            ).scalar()
+            or 0
+        )
+    except Exception:  # table absent on a partially provisioned database
+        vector_rows = 0
+
+    documents = dict(
+        db.query(KBRegistryDocument.status, func.count())
+        .filter(KBRegistryDocument.instance_id == instance.id)
+        .group_by(KBRegistryDocument.status)
+        .all()
+    )
+    return {
+        "instance_id": instance.id,
+        "chunks": {
+            "total": total_chunks,
+            "embedded": embedded,
+            "pending": by_status.get("pending", 0),
+            "by_status": {str(k): v for k, v in by_status.items()},
+            "ratio": round(embedded / total_chunks, 3) if total_chunks else None,
+        },
+        "vector_rows": vector_rows,
+        "documents": {str(k): v for k, v in documents.items()},
+        "embedding_model": os.getenv("EMBEDDING_MODEL") or "bge-m3",
+        "dimensions": int(os.getenv("VECTOR_DIMENSIONS", "1024")),
+    }
+
+
+def reindex_embeddings(
+    db: Session, instance: KBInstance, *, confirm: str, actor: str = ACTOR_DEFAULT
+) -> Dict[str, Any]:
+    """Drop this instance's vectors and re-embed every ingested document.
+
+    Destructive by design, so it demands the instance slug as confirmation. It
+    is the operation an operator needs after changing the embedding model or its
+    dimensions — without it, the only way to re-embed is to drop tables by hand,
+    which is both undocumented and unrecoverable if the wrong table is chosen.
+
+    Scoped to this instance: the delete matches only vector ids prefixed with
+    this instance's id, so a neighbouring knowledge base is untouched.
+    """
+    if (confirm or "").strip() != instance.slug:
+        raise ValueError(
+            f"confirmation required: pass confirm={instance.slug!r} to re-embed this instance"
+        )
+
+    documents = (
+        db.query(KBRegistryDocument)
+        .filter(
+            KBRegistryDocument.instance_id == instance.id,
+            KBRegistryDocument.status == "ingested",
+        )
+        .all()
+    )
+    deleted_chunks = (
+        db.query(KBChunk).filter(KBChunk.instance_id == instance.id).delete()
+    )
+    try:
+        vectors.delete_prefix(db, f"{instance.id}:")
+    except Exception as exc:
+        log.warning("Vector prefix delete failed for %s: %s", instance.slug, exc)
+
+    embedded = failures = 0
+    results = []
+    for doc in documents:
+        try:
+            outcome = ingest_document(db, instance, doc, actor=actor)
+            embedded += int(outcome.get("embedded") or 0)
+            results.append({"document_id": doc.id, "embedded": outcome.get("embedded")})
+        except Exception as exc:
+            failures += 1
+            results.append({"document_id": doc.id, "error": str(exc)[:200]})
+
+    _audit(
+        db,
+        instance.id,
+        "embeddings_reindexed",
+        actor=actor,
+        target_type="instance",
+        target_id=instance.id,
+        detail={
+            "documents": len(documents),
+            "deleted_chunks": int(deleted_chunks or 0),
+            "embedded_chunks": embedded,
+            "failures": failures,
+        },
+    )
+    db.commit()
+    return {
+        "instance_id": instance.id,
+        "documents": len(documents),
+        "deleted_chunks": int(deleted_chunks or 0),
+        "embedded_chunks": embedded,
+        "failures": failures,
+        "coverage": embedding_coverage(db, instance),
+        "results": results,
+    }
+
+
+# ----------------------------------------------------------------------
+# Suggestions
+# ----------------------------------------------------------------------
+def list_suggestions(
+    db: Session, instance_id: str, *, status: Optional[str] = None, suggestion_type: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    query = db.query(KBSuggestion).filter(KBSuggestion.instance_id == instance_id)
+    if status:
+        query = query.filter(KBSuggestion.status == status)
+    if suggestion_type:
+        query = query.filter(KBSuggestion.suggestion_type == suggestion_type)
+    rows = query.order_by(KBSuggestion.created_at.desc()).all()
+    return [row.as_dict() for row in rows]
+
+
+def _evidence_document_ids(db: Session, instance_id: str, entity: KBEntity) -> List[str]:
+    """Documents that support an entity: graph provenance plus textual mentions.
+
+    Provenance alone under-counts: an entity extracted from one document is often
+    named in others that did not yield a triple. Counting mentions is a better
+    coverage signal for suggestion confidence, and it is what a curator would do
+    by searching the registry for the entity name.
+    """
+    ids = list(_docs_for_entity(db, instance_id, entity))
+    mentions = (
+        db.query(KBRegistryDocument.id)
+        .filter(
+            KBRegistryDocument.instance_id == instance_id,
+            KBRegistryDocument.status.in_(["validated", "ingested"]),
+            KBRegistryDocument.content_text.ilike(f"%{entity.name}%"),
+        )
+        .all()
+    )
+    for (doc_id,) in mentions:
+        if doc_id not in ids:
+            ids.append(doc_id)
+    return ids
+
+
+def generate_suggestions(db: Session, instance: KBInstance, *, actor: str = ACTOR_DEFAULT) -> List[Dict[str, Any]]:
+    created: List[Dict[str, Any]] = []
+
+    templates_by_type: Dict[str, KBCardTemplate] = {}
+    for template in (
+        db.query(KBCardTemplate)
+        .filter(KBCardTemplate.instance_id == instance.id)
+        .order_by(KBCardTemplate.is_default.desc())
+        .all()
+    ):
+        templates_by_type.setdefault(template.entity_type, template)
+
+    pages_by_entity = {
+        page.entity_id: page
+        for page in db.query(KBWikiPage).filter(KBWikiPage.instance_id == instance.id).all()
+        if page.entity_id
+    }
+
+    entities = db.query(KBEntity).filter(KBEntity.instance_id == instance.id).all()
+    for entity in entities:
+        template = templates_by_type.get(entity.entity_type)
+        if template is None:
+            continue
+        docs = _evidence_document_ids(db, instance.id, entity)
+        relationships = (
+            db.query(KBRelationship)
+            .filter(
+                KBRelationship.instance_id == instance.id,
+                or_(
+                    KBRelationship.subject_id == entity.id,
+                    KBRelationship.object_id == entity.id,
+                ),
+            )
+            .count()
+        )
+
+        page = pages_by_entity.get(entity.id)
+        if page is None:
+            if _has_open_suggestion(db, instance.id, "new_card", entity.id):
+                continue
+            confidence = min(0.97, 0.72 + 0.04 * len(docs) + 0.02 * min(relationships, 5))
+            suggestion = KBSuggestion(
+                instance_id=instance.id,
+                suggestion_type="new_card",
+                entity_type=entity.entity_type,
+                title=f"Create {template.card_code} card for {entity.name}",
+                summary=(
+                    f"{entity.name} is a {entity.entity_type} mentioned in {len(docs)} "
+                    f"document(s) with {relationships} graph relationship(s), and has no card."
+                ),
+                justification="Recurring entity with no card.",
+                confidence=round(confidence, 3),
+                payload={
+                    "entity_id": entity.id,
+                    "entity_name": entity.name,
+                    "template_id": template.id,
+                    "card_code": template.card_code,
+                },
+                evidence=[{"document_id": d} for d in docs],
+                template_id=template.id,
+                entity_id=entity.id,
+            )
+            db.add(suggestion)
+            created.append({"type": "new_card", "title": suggestion.title, "confidence": suggestion.confidence})
+            _audit(
+                db,
+                instance.id,
+                "suggestion_created",
+                actor=actor,
+                target_type="entity",
+                target_id=entity.id,
+                detail={"type": "new_card", "confidence": suggestion.confidence},
+            )
+        else:
+            newest_doc = docs[-1] if docs else None
+            if newest_doc and newest_doc not in (page.source_document_ids or []) and not _has_open_suggestion(
+                db, instance.id, "card_update", entity.id
+            ):
+                suggestion = KBSuggestion(
+                    instance_id=instance.id,
+                    suggestion_type="card_update",
+                    entity_type=entity.entity_type,
+                    title=f"Update card for {entity.name} with new evidence",
+                    summary=f"A document not cited by the current card informs {entity.name}.",
+                    justification="New supporting document since the card was last generated.",
+                    confidence=0.82,
+                    payload={
+                        "entity_id": entity.id,
+                        "page_id": page.id,
+                        "new_document_ids": [newest_doc],
+                    },
+                    evidence=[{"document_id": newest_doc}],
+                    template_id=page.template_id,
+                    entity_id=entity.id,
+                )
+                db.add(suggestion)
+                created.append({"type": "card_update", "title": suggestion.title, "confidence": 0.82})
+
+    # Ontology refinements from recurring unmapped signals.
+    signals = (
+        db.query(KBUnmappedSignal)
+        .filter(
+            KBUnmappedSignal.instance_id == instance.id,
+            KBUnmappedSignal.resolved.is_(False),
+            KBUnmappedSignal.occurrences >= UNMAPPED_THRESHOLD,
+        )
+        .all()
+    )
+    for signal in signals:
+        if _has_open_suggestion(db, instance.id, "ontology_refinement", None, key=signal.label):
+            continue
+        if signal.kind == "entity":
+            patch = {
+                "op": "add_entity_type",
+                "name": signal.label.replace(" ", ""),
+                "label": signal.label,
+                "description": f"Proposed from {signal.occurrences} unmapped extractions.",
+                "parent": "Entity",
+                "properties": [],
+            }
+        elif signal.kind == "relationship":
+            patch = {
+                "op": "add_relationship",
+                "name": signal.label,
+                "label": signal.label,
+                "from": "Entity",
+                "to": "Entity",
+                "cardinality": "many-to-many",
+                "description": f"Proposed from {signal.occurrences} unmapped extractions.",
+            }
+        else:
+            patch = {
+                "op": "add_property",
+                "entity_type": "Entity",
+                "name": signal.label,
+                "label": signal.label,
+                "datatype": "string",
+                "description": f"Proposed from {signal.occurrences} unmapped extractions.",
+            }
+        suggestion = KBSuggestion(
+            instance_id=instance.id,
+            suggestion_type="ontology_refinement",
+            entity_type=None,
+            title=f"Refine ontology: {signal.kind} “{signal.label}”",
+            summary=(
+                f"“{signal.label}” recurred {signal.occurrences} times without a mapping "
+                f"in the current ontology."
+            ),
+            justification="Unmapped extraction above the recurrence threshold.",
+            confidence=round(min(0.95, 0.7 + 0.03 * signal.occurrences), 3),
+            payload={"patch": patch, "unmapped_id": signal.id, "kind": signal.kind},
+            evidence=[{"example": e} for e in signal.examples],
+        )
+        db.add(suggestion)
+        created.append({"type": "ontology_refinement", "title": suggestion.title, "confidence": suggestion.confidence})
+
+    db.commit()
+    return created
+
+
+def _has_open_suggestion(
+    db: Session, instance_id: str, suggestion_type: str, entity_id: Optional[str], key: Optional[str] = None
+) -> bool:
+    query = db.query(KBSuggestion).filter(
+        KBSuggestion.instance_id == instance_id,
+        KBSuggestion.suggestion_type == suggestion_type,
+        KBSuggestion.status.in_(["pending", "approved", "auto_accepted"]),
+    )
+    if entity_id:
+        query = query.filter(KBSuggestion.entity_id == entity_id)
+    if key:
+        query = query.filter(KBSuggestion.title.contains(key))
+    return query.first() is not None
+
+
+def resolve_suggestion(
+    db: Session,
+    instance: KBInstance,
+    suggestion_id: str,
+    *,
+    decision: str,
+    reason: Optional[str] = None,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    suggestion = db.get(KBSuggestion, suggestion_id)
+    if suggestion is None or suggestion.instance_id != instance.id:
+        raise KeyError("Suggestion not found")
+    if suggestion.status not in {"pending"}:
+        raise ValueError(f"Suggestion is already {suggestion.status}")
+
+    if decision == "dismiss":
+        suggestion.status = "dismissed"
+        suggestion.resolution_reason = reason or "Dismissed by curator"
+    elif decision == "accept":
+        _apply_suggestion(db, instance, suggestion, actor=actor, auto=False)
+    elif decision == "revert":
+        return revert_suggestion(db, instance, suggestion_id, actor=actor, reason=reason)
+    else:
+        raise ValueError("Decision must be accept, dismiss, or revert")
+
+    suggestion.resolved_at = now()
+    suggestion.resolved_by = actor
+    if reason:
+        suggestion.resolution_reason = reason
+    _audit(
+        db,
+        instance.id,
+        f"suggestion_{suggestion.status}",
+        actor=actor,
+        target_type="suggestion",
+        target_id=suggestion.id,
+        detail={"type": suggestion.suggestion_type, "reason": reason},
+    )
+    db.commit()
+    return suggestion.as_dict()
+
+
+def auto_accept(db: Session, instance: KBInstance, *, actor: str = "auto-accept") -> Dict[str, Any]:
+    threshold = instance.auto_accept_threshold or 0.9
+    pending = (
+        db.query(KBSuggestion)
+        .filter(
+            KBSuggestion.instance_id == instance.id,
+            KBSuggestion.status == "pending",
+            KBSuggestion.confidence >= threshold,
+            KBSuggestion.suggestion_type.in_(["new_card", "card_update"]),
+        )
+        .all()
+    )
+    accepted = []
+    for suggestion in pending:
+        _apply_suggestion(db, instance, suggestion, actor=actor, auto=True)
+        suggestion.status = "auto_accepted"
+        suggestion.auto_accepted = True
+        suggestion.resolved_at = now()
+        suggestion.resolved_by = actor
+        suggestion.resolution_reason = f"Auto-accepted at confidence {suggestion.confidence} >= {threshold}"
+        _audit(
+            db,
+            instance.id,
+            "suggestion_auto_accepted",
+            actor=actor,
+            target_type="suggestion",
+            target_id=suggestion.id,
+            detail={"type": suggestion.suggestion_type, "confidence": suggestion.confidence},
+        )
+        accepted.append(suggestion.id)
+    db.commit()
+    return {"threshold": threshold, "accepted": accepted}
+
+
+def _apply_suggestion(
+    db: Session, instance: KBInstance, suggestion: KBSuggestion, *, actor: str, auto: bool
+) -> None:
+    payload = dict(suggestion.payload or {})
+    if suggestion.suggestion_type == "new_card":
+        page = _create_page(db, instance, suggestion, actor=actor)
+        payload["page_id"] = page.id
+        payload["page_snapshot"] = {"sections": page.sections}
+        suggestion.payload = payload
+        suggestion.status = "applied"
+    elif suggestion.suggestion_type == "card_update":
+        page = db.get(KBWikiPage, payload.get("page_id"))
+        if page is None:
+            raise ValueError("Target page no longer exists")
+        payload["previous_sections"] = page.sections
+        payload["previous_source_document_ids"] = page.source_document_ids
+        payload["previous_version"] = page.version
+        _update_page(db, instance, page, suggestion, actor=actor)
+        suggestion.payload = payload
+        suggestion.status = "applied"
+    elif suggestion.suggestion_type == "entity_merge":
+        _apply_entity_merge(db, instance, suggestion, actor=actor)
+        suggestion.status = "applied"
+    elif suggestion.suggestion_type == "ontology_refinement":
+        patch = payload.get("patch") or {}
+        previous = latest_ontology(db, instance.id)
+        payload["previous_version"] = previous.version if previous else None
+        payload["published_version"] = _apply_ontology_patch(db, instance, patch, actor=actor).get("version")
+        suggestion.payload = payload
+        if payload.get("unmapped_id"):
+            signal = db.get(KBUnmappedSignal, payload["unmapped_id"])
+            if signal:
+                signal.resolved = True
+        suggestion.status = "applied"
+    elif suggestion.suggestion_type == "contradiction":
+        # Resolution is an explicit arbitration. Keep the evidence and record the
+        # chosen value without destroying the rejected one.
+        entity = db.get(KBEntity, payload.get("entity_id"))
+        chosen = payload.get("chosen_value")
+        if entity is not None and chosen is not None:
+            properties = dict(entity.properties or {})
+            history = list(properties.get(payload.get("property")) or [])
+            for fact in history:
+                fact["arbitrated"] = str(fact.get("value")) == str(chosen)
+            properties[payload.get("property")] = history
+            entity.properties = properties
+        suggestion.status = "applied"
+    else:
+        suggestion.status = "applied"
+
+
+def revert_suggestion(
+    db: Session, instance: KBInstance, suggestion_id: str, *, actor: str = ACTOR_DEFAULT, reason: Optional[str] = None
+) -> Dict[str, Any]:
+    suggestion = db.get(KBSuggestion, suggestion_id)
+    if suggestion is None or suggestion.instance_id != instance.id:
+        raise KeyError("Suggestion not found")
+    if suggestion.status not in {"approved", "auto_accepted", "applied"}:
+        raise ValueError(f"Cannot revert a {suggestion.status} suggestion")
+
+    payload = dict(suggestion.payload or {})
+    if suggestion.suggestion_type == "new_card":
+        page = db.get(KBWikiPage, payload.get("page_id"))
+        if page is not None:
+            db.delete(page)
+    elif suggestion.suggestion_type == "card_update":
+        page = db.get(KBWikiPage, payload.get("page_id"))
+        if page is not None and payload.get("previous_sections") is not None:
+            page.sections = payload["previous_sections"]
+            page.source_document_ids = payload.get("previous_source_document_ids") or page.source_document_ids
+            # A revert is a new version whose content equals an older one, not a
+            # rewind: the history is append-only, so decrementing the counter
+            # would collide with the revision already recorded at that number.
+            previous_version = payload.get("previous_version")
+            page.version = (page.version or 1) + 1
+            _snapshot_page(
+                db,
+                page,
+                change_type="suggestion_reverted",
+                actor=actor,
+                summary=f"Reverted suggestion {suggestion.id}; content restored to version {previous_version}.",
+                changed_sections=list((page.sections or {}).keys()),
+            )
+    elif suggestion.suggestion_type == "entity_merge":
+        _revert_entity_merge(db, instance, suggestion, actor=actor)
+    elif suggestion.suggestion_type == "ontology_refinement":
+        previous_version = payload.get("previous_version")
+        if previous_version:
+            previous = (
+                db.query(KBOntologyVersion)
+                .filter(
+                    KBOntologyVersion.instance_id == instance.id,
+                    KBOntologyVersion.version == previous_version,
+                )
+                .first()
+            )
+            if previous:
+                new_version = instance.ontology_version + 1
+                db.add(
+                    KBOntologyVersion(
+                        instance_id=instance.id,
+                        version=new_version,
+                        status="published",
+                        document=previous.document,
+                        change_summary=f"Reverted refinement from suggestion {suggestion.id}.",
+                        created_by=actor,
+                    )
+                )
+                instance.ontology_version = new_version
+
+    suggestion.status = "reverted"
+    suggestion.resolved_at = now()
+    suggestion.resolved_by = actor
+    suggestion.resolution_reason = reason or "Reverted by curator"
+    _audit(
+        db,
+        instance.id,
+        "suggestion_reverted",
+        actor=actor,
+        target_type="suggestion",
+        target_id=suggestion.id,
+        detail={"type": suggestion.suggestion_type, "reason": reason},
+    )
+    db.commit()
+    if suggestion.suggestion_type == "ontology_refinement":
+        _mirror_version(instance)
+    return suggestion.as_dict()
+
+
+def _apply_entity_merge(
+    db: Session, instance: KBInstance, suggestion: KBSuggestion, *, actor: str
+) -> None:
+    payload = dict(suggestion.payload or {})
+    target_id = payload.get("target_id")
+    source_id = payload.get("source_id")
+    target = db.get(KBEntity, target_id)
+    if target is None:
+        raise ValueError("Merge target no longer exists")
+
+    source = db.get(KBEntity, source_id) if source_id else None
+    if source is None:
+        # The seeded merge suggestion names a mention that was not persisted as
+        # a node; create it on acceptance so the merge is real, then merge.
+        source = KBEntity(
+            instance_id=instance.id,
+            entity_type=payload.get("source_type") or target.entity_type,
+            name=payload.get("source_name") or "Unknown",
+            properties={},
+            provenance={"documents": []},
+            confidence=suggestion.confidence,
+            low_confidence_merge=True,
+        )
+        db.add(source)
+        db.flush()
+        payload["source_id"] = source.id
+        suggestion.payload = payload
+
+    moved = []
+    relationships = (
+        db.query(KBRelationship)
+        .filter(
+            KBRelationship.instance_id == instance.id,
+            or_(KBRelationship.subject_id == source.id, KBRelationship.object_id == source.id),
+        )
+        .all()
+    )
+    for rel in relationships:
+        moved.append({"id": rel.id, "subject_id": rel.subject_id, "object_id": rel.object_id})
+        if rel.subject_id == source.id:
+            rel.subject_id = target.id
+        if rel.object_id == source.id:
+            rel.object_id = target.id
+
+    target_props = dict(target.properties or {})
+    for key, values in (source.properties or {}).items():
+        target_props.setdefault(key, []).extend(values if isinstance(values, list) else [values])
+    target.properties = target_props
+
+    prov = dict(target.provenance or {})
+    docs = list(prov.get("documents") or [])
+    for doc_id in (source.provenance or {}).get("documents") or []:
+        if doc_id not in docs:
+            docs.append(doc_id)
+    prov["documents"] = docs
+    target.provenance = prov
+
+    payload["merge_snapshot"] = {
+        "source": {
+            "id": source.id,
+            "name": source.name,
+            "entity_type": source.entity_type,
+            "properties": source.properties,
+            "provenance": source.provenance,
+            "confidence": source.confidence,
+        },
+        "moved_relationships": moved,
+    }
+    suggestion.payload = payload
+
+    db.delete(source)
+    _audit(
+        db,
+        instance.id,
+        "entity_merge_applied",
+        actor=actor,
+        target_type="entity",
+        target_id=target.id,
+        detail={"source_name": payload.get("source_name"), "suggestion_id": suggestion.id},
+    )
+
+
+def _revert_entity_merge(
+    db: Session, instance: KBInstance, suggestion: KBSuggestion, *, actor: str
+) -> None:
+    payload = dict(suggestion.payload or {})
+    snapshot = payload.get("merge_snapshot") or {}
+    source_data = snapshot.get("source")
+    if not source_data:
+        return
+    source = KBEntity(
+        instance_id=instance.id,
+        name=source_data["name"],
+        entity_type=source_data["entity_type"],
+        properties=source_data.get("properties") or {},
+        provenance=source_data.get("provenance") or {},
+        confidence=source_data.get("confidence"),
+    )
+    db.add(source)
+    db.flush()
+
+    old_source_id = source_data.get("id")
+    for moved in snapshot.get("moved_relationships") or []:
+        rel = db.get(KBRelationship, moved["id"])
+        if rel is None:
+            continue
+        # Relationships were re-pointed at the merge target; restore the original
+        # endpoints, mapping the deleted source id to the recreated node.
+        rel.subject_id = (
+            source.id if moved["subject_id"] == old_source_id else moved["subject_id"]
+        )
+        rel.object_id = (
+            source.id if moved["object_id"] == old_source_id else moved["object_id"]
+        )
+
+    payload["reverted_source_id"] = source.id
+    suggestion.payload = payload
+    _audit(
+        db,
+        instance.id,
+        "entity_merge_reverted",
+        actor=actor,
+        target_type="entity",
+        target_id=source.id,
+        detail={"suggestion_id": suggestion.id},
+    )
+
+
+def _snapshot_page(
+    db: Session,
+    page: KBWikiPage,
+    *,
+    change_type: str,
+    actor: str,
+    summary: Optional[str] = None,
+    changed_sections: Optional[List[str]] = None,
+) -> KBPageRevision:
+    """Record the page's current state as a revision.
+
+    Called after every mutation, with the version the page now carries. Writing
+    the snapshot *after* the change means the newest revision always equals the
+    live card, which is what makes the history trustworthy.
+    """
+    # A revision is keyed by (page_id, version). Two code paths that change a
+    # page without bumping its version — a status change, for instance — would
+    # collide with the revision already recorded at that number and fail on the
+    # unique constraint. Bumping here is the backstop; callers should still bump
+    # deliberately so the version means something.
+    existing = (
+        db.query(KBPageRevision)
+        .filter(
+            KBPageRevision.page_id == page.id,
+            KBPageRevision.version == (page.version or 1),
+        )
+        .first()
+    )
+    if existing is not None:
+        page.version = (page.version or 1) + 1
+
+    revision = KBPageRevision(
+        instance_id=page.instance_id,
+        page_id=page.id,
+        version=page.version or 1,
+        change_type=change_type,
+        summary=(summary or "")[:2000] or None,
+        changed_sections=list(changed_sections or []),
+        status=page.status,
+        sections=page.sections or {},
+        user_edited_sections=page.user_edited_sections or [],
+        source_document_ids=page.source_document_ids or [],
+        created_by=actor,
+    )
+    db.add(revision)
+    return revision
+
+
+def backfill_baseline_revisions(db: Session, instance_id: str) -> int:
+    """Give every card without history a baseline revision.
+
+    Revision recording begins when the feature ships. Without this, the cards
+    that already exist — including approved ones — would show an empty history
+    until their next edit, which reads as a broken feature rather than a new one.
+    The baseline is labelled as such so nobody mistakes it for a recorded change.
+    """
+    pages = (
+        db.query(KBWikiPage)
+        .filter(KBWikiPage.instance_id == instance_id)
+        .all()
+    )
+    created = 0
+    for page in pages:
+        exists = (
+            db.query(KBPageRevision)
+            .filter(KBPageRevision.page_id == page.id)
+            .first()
+        )
+        if exists is not None:
+            continue
+        db.add(
+            KBPageRevision(
+                instance_id=instance_id,
+                page_id=page.id,
+                version=page.version or 1,
+                change_type="baseline",
+                summary="Baseline captured when revision history was enabled.",
+                changed_sections=list((page.sections or {}).keys()),
+                status=page.status,
+                sections=page.sections or {},
+                user_edited_sections=page.user_edited_sections or [],
+                source_document_ids=page.source_document_ids or [],
+                created_by="system",
+            )
+        )
+        created += 1
+    if created:
+        db.commit()
+    return created
+
+
+def list_revisions(
+    db: Session, instance: KBInstance, page_id: str, *, limit: int = 50
+) -> List[Dict[str, Any]]:
+    page = db.get(KBWikiPage, page_id)
+    if page is None or page.instance_id != instance.id:
+        raise KeyError("Page not found")
+    rows = (
+        db.query(KBPageRevision)
+        .filter(KBPageRevision.page_id == page_id)
+        .order_by(KBPageRevision.version.desc())
+        .limit(limit)
+        .all()
+    )
+    return [row.as_dict() for row in rows]
+
+
+def get_revision(
+    db: Session, instance: KBInstance, page_id: str, version: int
+) -> Dict[str, Any]:
+    row = (
+        db.query(KBPageRevision)
+        .filter(
+            KBPageRevision.page_id == page_id,
+            KBPageRevision.version == version,
+            KBPageRevision.instance_id == instance.id,
+        )
+        .first()
+    )
+    if row is None:
+        raise KeyError("Revision not found")
+    return row.as_dict(include_sections=True)
+
+
+def restore_revision(
+    db: Session,
+    instance: KBInstance,
+    page_id: str,
+    version: int,
+    *,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Make an older revision the current content, as a new version.
+
+    A restore is not a rewind: the history stays append-only, so the state that
+    was replaced is still inspectable and a mistaken restore can itself be
+    reverted. Manual-edit markers are cleared for sections whose text changed,
+    because the restored text is not the curator's later hand edit.
+    """
+    page = db.get(KBWikiPage, page_id)
+    if page is None or page.instance_id != instance.id:
+        raise KeyError("Page not found")
+    revision = (
+        db.query(KBPageRevision)
+        .filter(KBPageRevision.page_id == page_id, KBPageRevision.version == version)
+        .first()
+    )
+    if revision is None:
+        raise KeyError("Revision not found")
+
+    before = dict(page.sections or {})
+    restored = dict(revision.sections or {})
+    changed = [key for key in restored if (before.get(key) or {}).get("content") != (restored.get(key) or {}).get("content")]
+
+    page.sections = restored
+    page.source_document_ids = revision.source_document_ids or page.source_document_ids
+    page.user_edited_sections = [k for k in (page.user_edited_sections or []) if k not in changed]
+    page.version = (page.version or 1) + 1
+
+    _audit(
+        db,
+        instance.id,
+        "card_revision_restored",
+        actor=actor,
+        target_type="page",
+        target_id=page.id,
+        detail={"restored_version": version, "changed_sections": changed},
+    )
+    _snapshot_page(
+        db,
+        page,
+        change_type="restored",
+        actor=actor,
+        summary=f"Restored content of version {version}.",
+        changed_sections=changed,
+    )
+    db.commit()
+    db.refresh(page)
+    return page.as_dict()
+
+
+def add_comment(
+    db: Session,
+    instance: KBInstance,
+    page_id: str,
+    body: str,
+    *,
+    section_key: Optional[str] = None,
+    kind: str = "note",
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Attach a question or issue to a card, optionally to one section."""
+    page = db.get(KBWikiPage, page_id)
+    if page is None or page.instance_id != instance.id:
+        raise KeyError("Page not found")
+    text = (body or "").strip()
+    if not text:
+        raise ValueError("A comment needs text")
+    if section_key and section_key not in (page.sections or {}):
+        raise ValueError("Unknown section")
+    if kind not in {"note", "issue", "decision"}:
+        raise ValueError("Kind must be note, issue or decision")
+
+    comment = KBPageComment(
+        instance_id=instance.id,
+        page_id=page.id,
+        section_key=section_key,
+        body=text[:8000],
+        kind=kind,
+        created_by=actor,
+    )
+    db.add(comment)
+    _audit(
+        db,
+        instance.id,
+        "card_comment_added",
+        actor=actor,
+        target_type="page",
+        target_id=page.id,
+        detail={"section": section_key, "kind": kind},
+    )
+    db.commit()
+    db.refresh(comment)
+    return comment.as_dict()
+
+
+def list_comments(
+    db: Session, instance: KBInstance, page_id: str, *, include_resolved: bool = True
+) -> List[Dict[str, Any]]:
+    page = db.get(KBWikiPage, page_id)
+    if page is None or page.instance_id != instance.id:
+        raise KeyError("Page not found")
+    query = db.query(KBPageComment).filter(KBPageComment.page_id == page_id)
+    if not include_resolved:
+        query = query.filter(KBPageComment.resolved.is_(False))
+    rows = query.order_by(KBPageComment.created_at.asc()).all()
+    return [row.as_dict() for row in rows]
+
+
+def set_comment_resolved(
+    db: Session,
+    instance: KBInstance,
+    page_id: str,
+    comment_id: str,
+    resolved: bool,
+    *,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    comment = db.get(KBPageComment, comment_id)
+    if comment is None or comment.instance_id != instance.id or comment.page_id != page_id:
+        raise KeyError("Comment not found")
+    comment.resolved = bool(resolved)
+    comment.resolved_at = now() if resolved else None
+    comment.resolved_by = actor if resolved else None
+    _audit(
+        db,
+        instance.id,
+        "card_comment_resolved" if resolved else "card_comment_reopened",
+        actor=actor,
+        target_type="page",
+        target_id=page_id,
+        detail={"comment_id": comment_id},
+    )
+    db.commit()
+    db.refresh(comment)
+    return comment.as_dict()
+
+
+def _create_page(
+    db: Session, instance: KBInstance, suggestion: KBSuggestion, *, actor: str
+) -> KBWikiPage:
+    payload = dict(suggestion.payload or {})
+    entity = db.get(KBEntity, payload.get("entity_id"))
+    if entity is None:
+        raise ValueError("Entity no longer exists")
+    template = db.get(KBCardTemplate, payload.get("template_id"))
+    if template is None:
+        template = ensure_default_template(db, instance, entity.entity_type, actor=actor)
+        db.flush()
+
+    sections = {}
+    source_documents: List[str] = []
+    for section in template.sections or []:
+        # Deterministic rendering here on purpose. Creating a card happens inside
+        # an interactive request (accepting a suggestion); ten sections of
+        # generation would hold that request open for minutes. The card is
+        # created immediately in `evidence` mode and the UI summarises it right
+        # after, one section per request, where progress can be shown.
+        rendered = _render_section(db, instance, entity, section, narrative=False)
+        sections[section["key"]] = rendered
+        for source_id in rendered.get("source_document_ids") or []:
+            if source_id not in source_documents:
+                source_documents.append(source_id)
+
+    page = KBWikiPage(
+        instance_id=instance.id,
+        entity_id=entity.id,
+        template_id=template.id,
+        card_code=template.card_code,
+        entity_type=entity.entity_type,
+        title=f"{template.name}: {entity.name}",
+        status="draft",
+        sections=sections,
+        user_edited_sections=[],
+        source_document_ids=source_documents,
+        confidence=suggestion.confidence,
+        ontology_version=instance.ontology_version,
+    )
+    db.add(page)
+    db.flush()
+    _audit(
+        db,
+        instance.id,
+        "card_created",
+        actor=actor,
+        target_type="page",
+        target_id=page.id,
+        detail={"entity": entity.name, "template": template.card_code, "suggestion_id": suggestion.id},
+    )
+    _snapshot_page(
+        db,
+        page,
+        change_type="created",
+        actor=actor,
+        summary=f"Card created from {template.card_code} (suggestion {suggestion.id}).",
+        changed_sections=list(sections.keys()),
+    )
+    return page
+
+
+def _update_page(
+    db: Session, instance: KBInstance, page: KBWikiPage, suggestion: KBSuggestion, *, actor: str
+) -> None:
+    entity = db.get(KBEntity, page.entity_id) if page.entity_id else None
+    if entity is None:
+        return
+    template = db.get(KBCardTemplate, page.template_id) if page.template_id else None
+    sections = dict(page.sections or {})
+    edited = set(page.user_edited_sections or [])
+    conflicts: List[str] = []
+    sources = list(page.source_document_ids or [])
+
+    for section in (template.sections if template else []) or []:
+        key = section["key"]
+        if key in edited:
+            conflicts.append(key)
+            continue
+        # Same reasoning as card creation: an update runs inside a review action.
+        rendered = _render_section(db, instance, entity, section, narrative=False)
+        sections[key] = rendered
+        for source_id in rendered.get("source_document_ids") or []:
+            if source_id not in sources:
+                sources.append(source_id)
+
+    page.sections = sections
+    page.source_document_ids = sources
+    page.version = (page.version or 1) + 1
+    payload = dict(suggestion.payload or {})
+    payload["conflicts"] = conflicts
+    suggestion.payload = payload
+    _audit(
+        db,
+        instance.id,
+        "card_updated",
+        actor=actor,
+        target_type="page",
+        target_id=page.id,
+        detail={"suggestion_id": suggestion.id, "conflicts": conflicts},
+    )
+    _snapshot_page(
+        db,
+        page,
+        change_type="suggestion_applied",
+        actor=actor,
+        summary=f"Updated from suggestion {suggestion.id}"
+        + (f"; kept manual edits in {', '.join(conflicts)}" if conflicts else "."),
+        changed_sections=[key for key in sections.keys() if key not in edited],
+    )
+
+
+# Which graph entity types make a template section meaningful. The authored
+# templates describe sections in prose; this map lets the generator decide which
+# nearby facts belong to a section without inventing content. It is deliberately
+# conservative: an unmapped section stays a visible coverage gap.
+SECTION_TYPE_MAP = {
+    "protection": {"LegalFramework", "Policy", "SOP", "NationalLaw", "ExComConclusion", "ProtectionIncident", "Claim", "CanonicalFact"},
+    "legal": {"LegalFramework", "Policy", "SOP", "NationalLaw", "ExComConclusion", "PledgeCommitment"},
+    "population": {"Country", "Region", "Settlement", "PopulationGroup", "HouseholdProfile", "VulnerabilityProfile", "RegistrationCohort"},
+    "demographic": {"PopulationGroup", "HouseholdProfile", "VulnerabilityProfile", "RegistrationCohort"},
+    "socio": {"Indicator", "StandardIndicator", "Assessment", "Dataset", "EvidenceFinding", "VulnerabilityProfile", "HouseholdProfile"},
+    "economic": {"Indicator", "StandardIndicator", "Assessment", "Dataset", "EvidenceFinding", "VulnerabilityProfile", "HouseholdProfile"},
+    "stakeholder": {"Organisation", "UNAgency", "NGOPartner", "GovernmentAuthority", "ImplementingPartner", "Person", "FocalPoint", "ClusterSector"},
+    "partnership": {"Organisation", "UNAgency", "NGOPartner", "GovernmentAuthority", "ImplementingPartner", "ClusterSector"},
+    "durable": {"LessonsLearned", "Project", "Programme", "Evaluation", "EvidenceFinding", "Policy"},
+    "solution": {"LessonsLearned", "Project", "Programme", "Evaluation", "EvidenceFinding", "Policy"},
+    "climate": {"HazardEvent", "DisasterZone", "AccessConstraint", "Situation", "ConflictEvent"},
+    "environment": {"HazardEvent", "DisasterZone", "AccessConstraint", "Situation"},
+    "disaster": {"HazardEvent", "DisasterZone", "AccessConstraint", "Situation", "ConflictEvent"},
+    "institutional": {"Operation", "SubOffice", "Programme", "Project", "Policy", "StandardIndicator"},
+    "positioning": {"Operation", "SubOffice", "Programme", "Project", "Policy", "StandardIndicator"},
+    "programme": {"Programme", "Project", "Activity", "Operation"},
+    "portfolio": {"Programme", "Project", "Activity", "Operation"},
+    "coordination": {"ClusterSector", "UNAgency", "Organisation", "FundingAppeal", "Policy", "Operation"},
+    "architecture": {"ClusterSector", "UNAgency", "Organisation", "FundingAppeal", "Policy"},
+    "nexus": {"Programme", "Project", "UNAgency", "Policy", "Operation", "ContextCondition"},
+    "risk": {"AccessConstraint", "ConflictEvent", "HazardEvent", "ProtectionIncident", "Situation"},
+    "assumption": {"AccessConstraint", "ConflictEvent", "HazardEvent", "ProtectionIncident", "Situation"},
+}
+
+
+def _section_allowed_types(section_tokens: set) -> set:
+    allowed = set()
+    for key, types in SECTION_TYPE_MAP.items():
+        if key in section_tokens or f"{key}s" in section_tokens or f"{key}es" in section_tokens:
+            allowed |= types
+    return allowed
+
+
+def _render_section_facts(
+    db: Session, instance: KBInstance, entity: KBEntity, section: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Deterministic evidence rendering: the fallback when no model is reachable.
+
+    This is what the card used to show for every section. It is accurate and
+    unreadable: one line per graph edge and property. It stays because a card
+    must still exist when the reasoning server is down, but it is now labelled
+    ``mode = "evidence"`` so it is never mistaken for a summary.
+    """
+    name = section.get("name") or "Section"
+    keyword = _normalise(name)
+    lines: List[str] = []
+    source_documents: List[str] = []
+    stale_facts: List[str] = []
+
+    section_tokens = set(re.findall(r"[a-z]+", keyword))
+    include_all_properties = bool(
+        section_tokens
+        & {"overview", "properties", "figures", "population", "demographics", "profile", "summary"}
+    )
+
+    # Entity properties (figures with dates and source titles).
+    for prop_name, history in (entity.properties or {}).items():
+        prop_label = prop_name
+        prop_tokens = set(re.findall(r"[a-z]+", prop_name.lower()))
+        if not include_all_properties and not (section_tokens & prop_tokens):
+            continue
+        for fact in history if isinstance(history, list) else []:
+            value = fact.get("value")
+            date = fact.get("date") or "undated"
+            title = fact.get("source_title") or "source document"
+            stale = " **(stale — superseded by a newer dated fact)**" if fact.get("stale") else ""
+            if fact.get("orphaned"):
+                stale += " **(orphaned — source left the registry)**"
+            lines.append(f"- **{prop_label}**: {value} ({date}; {title}){stale}")
+            if fact.get("source_document_id") and fact["source_document_id"] not in source_documents:
+                source_documents.append(fact["source_document_id"])
+            if fact.get("stale"):
+                stale_facts.append(f"{entity.name}.{prop_name}")
+
+    # Relationships in both directions, plus one hop out from each neighbour so a
+    # fact attached to a settlement (e.g. its legal framework) can inform a
+    # country-level section. Nothing is inferred beyond an existing graph edge.
+    allowed_types = _section_allowed_types(section_tokens)
+    seen: set = set()
+
+    def _add_edge(rel: KBRelationship, focus: KBEntity, via: Optional[KBEntity] = None) -> None:
+        other_id = rel.object_id if rel.subject_id == focus.id else rel.subject_id
+        other = db.get(KBEntity, other_id)
+        if other is None or other.id == entity.id:
+            return
+        key = (rel.id, focus.id)
+        if key in seen:
+            return
+        seen.add(key)
+        direction = "→" if rel.subject_id == focus.id else "←"
+        prefix = f"via **{via.name}** " if via is not None else ""
+        lines.append(
+            f"- {prefix}{direction} **{rel.predicate}** {other.entity_type}: **{other.name}**"
+        )
+        for doc_id in (rel.provenance or {}).get("documents") or []:
+            if doc_id not in source_documents:
+                source_documents.append(doc_id)
+
+    # Breadth-first walk from the entity, bounded in both depth and breadth. A
+    # direct edge is included when its label matches the section; a deeper edge
+    # is included when its far node's type belongs to the section. Three hops is
+    # enough for Settlement → PopulationGroup → LegalFramework, which is the
+    # shape most of the authored sections need.
+    from collections import deque
+
+    relationships_by_node: Dict[str, List[KBRelationship]] = {}
+
+    def _edges(node_id: str) -> List[KBRelationship]:
+        if node_id not in relationships_by_node:
+            relationships_by_node[node_id] = (
+                db.query(KBRelationship)
+                .filter(
+                    KBRelationship.instance_id == instance.id,
+                    or_(
+                        KBRelationship.subject_id == node_id,
+                        KBRelationship.object_id == node_id,
+                    ),
+                )
+                .limit(40)
+                .all()
+            )
+        return relationships_by_node[node_id]
+
+    visited = {entity.id}
+    queue = deque([(entity, 0)])
+    while queue and len(lines) < 14:
+        node, depth = queue.popleft()
+        if depth >= 3:
+            continue
+        for rel in _edges(node.id):
+            other_id = rel.object_id if rel.subject_id == node.id else rel.subject_id
+            other = db.get(KBEntity, other_id)
+            if other is None or other.id == entity.id:
+                continue
+            rel_tokens = set(
+                re.findall(r"[a-z]+", f"{rel.predicate} {other.entity_type} {other.name}".lower())
+            )
+            matches = (depth == 0 and bool(section_tokens & rel_tokens)) or (
+                bool(allowed_types) and other.entity_type in allowed_types
+            )
+            if matches:
+                _add_edge(rel, node, via=node if node.id != entity.id else None)
+            if other.id not in visited and len(visited) < 60:
+                visited.add(other.id)
+                queue.append((other, depth + 1))
+
+    # Population-relevant sections get a direct settlement figure list.
+    if "population" in keyword or "demographic" in keyword:
+        settlements = (
+            db.query(KBEntity)
+            .filter(KBEntity.instance_id == instance.id, KBEntity.entity_type == "Settlement")
+            .all()
+        )
+        for settlement in settlements:
+            history = (settlement.properties or {}).get("populationFigure") or []
+            if history:
+                latest = sorted(history, key=lambda f: f.get("date") or "")[-1]
+                lines.append(
+                    f"- **{settlement.name} population**: {latest.get('value')} "
+                    f"({latest.get('date')}; {latest.get('source_title')})"
+                )
+
+    if not lines:
+        content = (
+            f"No indexed evidence yet for “{name}”. This is recorded as a coverage gap: "
+            "add a reference document that speaks to this section, or refine the ontology "
+            "so the extractor can map the facts."
+        )
+    else:
+        content = (
+            f"Generated from {len(lines)} indexed fact(s). Every line cites the source "
+            "document it came from; unverified assertions are deliberately omitted.\n\n"
+            + "\n".join(lines)
+        )
+
+    return {
+        "name": name,
+        "content": content,
+        "word_limit": section.get("word_limit") or 0,
+        "source_document_ids": source_documents,
+        "stale_facts": sorted(set(stale_facts)),
+        "generated": True,
+        "mode": "evidence",
+        "citations": [],
+        "citation_map": {
+            "markers": [], "resolved": [], "dangling": [], "documents": [],
+            "evidence_items": 0,
+        },
+    }
+
+
+def _render_section(
+    db: Session,
+    instance: KBInstance,
+    entity: KBEntity,
+    section: Dict[str, Any],
+    *,
+    narrative: bool = True,
+    siblings: Optional[List[Dict[str, Any]]] = None,
+    evidence: Optional[Any] = None,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Render one section, preferring generated prose.
+
+    Prose is the product: a card section that says "via Kakuma ← hostedBy
+    PopulationGroup" has recorded a graph edge, not what the reader needs to
+    know. Generation is attempted first and the deterministic rendering is the
+    documented fallback — never a silent one, because ``mode`` travels with the
+    content to the UI.
+    """
+    if narrative and narrative_service.available():
+        rendered = narrative_service.summarise_section(
+            db, instance, entity, section, siblings=siblings, evidence=evidence, actor=actor
+        )
+        if rendered.get("mode") == "narrative" and rendered.get("content"):
+            return rendered
+        # ``gap`` is a real answer (no evidence at all) and is returned as-is;
+        # ``unavailable`` means fall through to the deterministic rendering.
+        if rendered.get("mode") == "gap":
+            return rendered
+        fallback = _render_section_facts(db, instance, entity, section)
+        fallback["narrative_error"] = rendered.get("error")
+        return fallback
+
+    return _render_section_facts(db, instance, entity, section)
+
+
+# ----------------------------------------------------------------------
+# Wiki pages / consumption
+# ----------------------------------------------------------------------
+def list_pages(db: Session, instance_id: str, *, search: Optional[str] = None) -> List[Dict[str, Any]]:
+    query = db.query(KBWikiPage).filter(KBWikiPage.instance_id == instance_id)
+    if search:
+        query = query.filter(KBWikiPage.title.ilike(f"%{search}%"))
+    rows = query.order_by(KBWikiPage.entity_type.asc(), KBWikiPage.title.asc()).all()
+    return [row.as_dict() for row in rows]
+
+
+def get_page(db: Session, instance_id: str, page_id: str) -> Dict[str, Any]:
+    row = db.get(KBWikiPage, page_id)
+    if row is None or row.instance_id != instance_id:
+        raise KeyError("Page not found")
+    data = row.as_dict()
+    entities = {}
+    for doc_id in row.source_document_ids or []:
+        doc = db.get(KBRegistryDocument, doc_id)
+        if doc:
+            entities[doc_id] = {
+                "id": doc.id,
+                "title": doc.title,
+                "url": doc.canonical_url,
+                "status": doc.status,
+            }
+    data["sources"] = list(entities.values())
+    return data
+
+
+def regenerate_section(
+    db: Session,
+    instance: KBInstance,
+    page_id: str,
+    section_key: str,
+    *,
+    force: bool = False,
+    verify: bool = False,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Rewrite one section as narrative prose from the current evidence.
+
+    Manual edits are protected by default: a section whose text a curator wrote
+    is not silently replaced. ``force`` is the explicit override, and it is what
+    the UI's confirmation asks for.
+    """
+    row = db.get(KBWikiPage, page_id)
+    if row is None or row.instance_id != instance.id:
+        raise KeyError("Page not found")
+
+    sections = dict(row.sections or {})
+    if section_key not in sections:
+        raise KeyError("Section not found")
+
+    was_manual_edit = section_key in (row.user_edited_sections or [])
+    if was_manual_edit and not force:
+        raise ValueError(
+            "This section was edited by hand. Regenerating would discard that edit; "
+            "confirm to replace it."
+        )
+
+    entity = db.get(KBEntity, row.entity_id) if row.entity_id else None
+    if entity is None:
+        raise ValueError("This card is not attached to a graph entity, so it cannot be regenerated")
+
+    template = db.get(KBCardTemplate, row.template_id) if row.template_id else None
+    definition = next(
+        (s for s in (template.sections if template else []) if s.get("key") == section_key),
+        {"key": section_key, "name": sections[section_key].get("name") or section_key},
+    )
+
+    siblings = list(template.sections or []) if template else [definition]
+    rendered = _render_section(db, instance, entity, definition, siblings=siblings, actor=actor)
+    rendered = _maybe_verify_citations(
+        db, instance, rendered, page_id=row.id, verify=verify, actor=actor
+    )
+    previous = sections[section_key]
+    sections[section_key] = rendered
+    row.sections = sections
+
+    edited = [key for key in (row.user_edited_sections or []) if key != section_key]
+    row.user_edited_sections = edited
+    row.version = (row.version or 1) + 1
+
+    sources = list(row.source_document_ids or [])
+    for doc_id in rendered.get("source_document_ids") or []:
+        if doc_id not in sources:
+            sources.append(doc_id)
+    row.source_document_ids = sources
+
+    _audit(
+        db,
+        instance.id,
+        "card_section_regenerated",
+        actor=actor,
+        target_type="page",
+        target_id=row.id,
+        detail={
+            "section": section_key,
+            "mode": rendered.get("mode"),
+            "previous_mode": previous.get("mode"),
+            "was_manual_edit": was_manual_edit,
+            "forced": force,
+        },
+    )
+    _snapshot_page(
+        db,
+        row,
+        change_type="section_regenerated",
+        actor=actor,
+        summary=f"Regenerated “{definition.get('name') or section_key}” ({rendered.get('mode')})"
+        + (" replacing a manual edit." if was_manual_edit else "."),
+        changed_sections=[section_key],
+    )
+    db.commit()
+    db.refresh(row)
+    return {"page": row.as_dict(), "section": rendered, "version": row.version}
+
+
+def _maybe_verify_citations(
+    db: Session, instance: KBInstance, rendered: Dict[str, Any], *,
+    page_id: str, verify: bool, actor: str
+) -> Dict[str, Any]:
+    """Attach a citation check to a rendered section when it is wanted.
+
+    Runs when the caller asks (``verify=True``) or the instance has enabled it.
+    A section that is not narrative prose has no claims to judge and is left
+    unmarked rather than marked "verified".
+    """
+    from app.services.kb import citation_check, governance
+
+    if rendered.get("mode") != "narrative" or not rendered.get("content"):
+        return rendered
+    if not verify:
+        settings = governance.get_governance_settings(db, instance.id)
+        if not settings.get("verify_citations"):
+            return rendered
+
+    check = citation_check.verify_passages(
+        rendered.get("content") or "",
+        rendered.get("citation_map") or {},
+        instance_id=instance.id,
+        actor=actor,
+    )
+    rendered = {**rendered, "citation_check": check}
+    if check.get("status") in {"partial", "unverified"}:
+        _raise_citation_suggestion(
+            db, instance, rendered, check, page_id=page_id, actor=actor
+        )
+    return rendered
+
+
+def _raise_citation_suggestion(
+    db: Session, instance: KBInstance, rendered: Dict[str, Any],
+    check: Dict[str, Any], *, page_id: str, actor: str
+) -> None:
+    """Surface a weak citation as a reviewable suggestion, never a silent edit.
+
+    The card text is not changed: the system proposes, a curator decides. This is
+    the same invariant every other automated change follows.
+    """
+    flagged = [
+        r for r in (check.get("results") or []) if r.get("verdict") in
+        ("partially_supported", "unsupported", "cannot_assess")
+    ]
+    if not flagged:
+        return
+    db.add(
+        KBSuggestion(
+            instance_id=instance.id,
+            suggestion_type="citation_issue",
+            title=f"Citation check flagged {len(flagged)} passage(s)",
+            summary=(
+                "A cited passage was not shown to support the sentence citing it. "
+                "Review the section and either re-source the claim or remove it."
+            ),
+            justification="Automated citation verification.",
+            confidence=0.6,
+            payload={"page_id": page_id, "flagged": flagged[:10],
+                     "status": check.get("status")},
+            status="pending",
+        )
+    )
+    _audit(
+        db, instance.id, "citation_check_flagged", actor=actor,
+        target_type="page", target_id=page_id or "",
+        detail={"flagged": len(flagged), "status": check.get("status")},
+    )
+
+
+def verify_section(
+    db: Session, instance: KBInstance, page_id: str, section_key: str, *, actor: str = ACTOR_DEFAULT
+) -> Dict[str, Any]:
+    """Run the citation check on an existing section and store the result."""
+    from app.services.kb import citation_check
+
+    row = db.get(KBWikiPage, page_id)
+    if row is None or row.instance_id != instance.id:
+        raise KeyError("Page not found")
+    sections = dict(row.sections or {})
+    if section_key not in sections:
+        raise KeyError("Section not found")
+    section = dict(sections[section_key])
+    check = citation_check.verify_passages(
+        section.get("content") or "",
+        section.get("citation_map") or {},
+        instance_id=instance.id,
+        actor=actor,
+    )
+    section["citation_check"] = check
+    sections[section_key] = section
+    row.sections = sections
+    _audit(
+        db, instance.id, "citation_check_run", actor=actor, target_type="page",
+        target_id=row.id, detail={"section": section_key, "status": check.get("status")},
+    )
+    db.commit()
+    return {"section": section, "check": check}
+
+
+def regenerate_page(
+    db: Session,
+    instance: KBInstance,
+    page_id: str,
+    *,
+    force: bool = False,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Regenerate every section of a card.
+
+    Runs section by section so one failure does not cost the whole card, and
+    returns a per-section report. Manual edits are skipped unless ``force``.
+    """
+    row = db.get(KBWikiPage, page_id)
+    if row is None or row.instance_id != instance.id:
+        raise KeyError("Page not found")
+    entity = db.get(KBEntity, row.entity_id) if row.entity_id else None
+    if entity is None:
+        raise ValueError("This card is not attached to a graph entity")
+
+    template = db.get(KBCardTemplate, row.template_id) if row.template_id else None
+    definitions = list(template.sections or []) if template else [
+        {"key": key, "name": value.get("name") or key}
+        for key, value in (row.sections or {}).items()
+    ]
+
+    sections = dict(row.sections or {})
+    edited = list(row.user_edited_sections or [])
+    report: List[Dict[str, Any]] = []
+    sources = list(row.source_document_ids or [])
+
+    # One pool, one partition: each fact belongs to a single section, which is
+    # what stops the same population figure appearing in every section.
+    assigned: Dict[str, Any] = {}
+    if narrative_service.available():
+        try:
+            assigned = narrative_service.assign(
+                narrative_service.build_pool(db, instance, entity), definitions
+            )
+        except Exception as exc:  # assignment must not fail the whole card
+            log.warning("Evidence assignment failed: %s", exc)
+            assigned = {}
+
+    for definition in definitions:
+        key = definition.get("key")
+        if not key:
+            continue
+        if key not in sections and not template:
+            continue
+        if key in edited and not force:
+            report.append({"key": key, "status": "skipped_manual_edit"})
+            continue
+        rendered = _render_section(
+            db, instance, entity, definition, siblings=definitions, evidence=assigned.get(key)
+        )
+        sections[key] = rendered
+        if key in edited:
+            edited = [k for k in edited if k != key]
+        for doc_id in rendered.get("source_document_ids") or []:
+            if doc_id not in sources:
+                sources.append(doc_id)
+        report.append(
+            {
+                "key": key,
+                "status": rendered.get("mode"),
+                "words": len((rendered.get("content") or "").split()),
+            }
+        )
+
+    row.sections = sections
+    row.user_edited_sections = edited
+    row.source_document_ids = sources
+    row.version = (row.version or 1) + 1
+
+    _audit(
+        db,
+        instance.id,
+        "card_regenerated",
+        actor=actor,
+        target_type="page",
+        target_id=row.id,
+        detail={
+            "sections": {item["key"]: item["status"] for item in report},
+            "forced": force,
+        },
+    )
+    _snapshot_page(
+        db,
+        row,
+        change_type="regenerated",
+        actor=actor,
+        summary="Rewrote all sections from current evidence.",
+        changed_sections=[item["key"] for item in report if item["status"] != "skipped_manual_edit"],
+    )
+    db.commit()
+    db.refresh(row)
+    return {"page": row.as_dict(), "report": report}
+
+
+def edit_page_section(
+    db: Session, instance: KBInstance, page_id: str, section_key: str, content: str, *, actor: str
+) -> Dict[str, Any]:
+    row = db.get(KBWikiPage, page_id)
+    if row is None or row.instance_id != instance.id:
+        raise KeyError("Page not found")
+    sections = dict(row.sections or {})
+    if section_key not in sections:
+        raise KeyError("Section not found")
+    section = dict(sections[section_key])
+    section["content"] = content
+    section["generated"] = False
+    section["edited_by"] = actor
+    sections[section_key] = section
+    row.sections = sections
+    edited = list(row.user_edited_sections or [])
+    if section_key not in edited:
+        edited.append(section_key)
+    row.user_edited_sections = edited
+    row.version = (row.version or 1) + 1
+    _audit(
+        db,
+        instance.id,
+        "card_section_edited",
+        actor=actor,
+        target_type="page",
+        target_id=row.id,
+        detail={"section": section_key},
+    )
+    _snapshot_page(
+        db,
+        row,
+        change_type="section_edited",
+        actor=actor,
+        summary=f"Manual edit of “{sections[section_key].get('name') or section_key}”.",
+        changed_sections=[section_key],
+    )
+    db.commit()
+    db.refresh(row)
+    return row.as_dict()
+
+
+def approve_page(db: Session, instance: KBInstance, page_id: str, *, actor: str) -> Dict[str, Any]:
+    row = db.get(KBWikiPage, page_id)
+    if row is None or row.instance_id != instance.id:
+        raise KeyError("Page not found")
+    row.status = "approved"
+    row.approved_at = now()
+    row.approved_by = actor
+    row.version = (row.version or 1) + 1
+    _audit(
+        db,
+        instance.id,
+        "card_approved",
+        actor=actor,
+        target_type="page",
+        target_id=row.id,
+    )
+    _snapshot_page(
+        db,
+        row,
+        change_type="approved",
+        actor=actor,
+        summary="Card approved.",
+    )
+    db.commit()
+    db.refresh(row)
+    return row.as_dict()
+
+
+def graph_view(db: Session, instance_id: str, *, limit: int = 200) -> Dict[str, Any]:
+    entities = (
+        db.query(KBEntity)
+        .filter(KBEntity.instance_id == instance_id)
+        .order_by(KBEntity.entity_type, KBEntity.name)
+        .limit(limit)
+        .all()
+    )
+    ids = {e.id for e in entities}
+    relationships = [
+        r.as_dict()
+        for r in db.query(KBRelationship)
+        .filter(KBRelationship.instance_id == instance_id)
+        .limit(limit * 3)
+        .all()
+        if r.subject_id in ids and r.object_id in ids
+    ]
+    return {
+        "entities": [e.as_dict() for e in entities],
+        "relationships": relationships,
+        "count": {"entities": len(entities), "relationships": len(relationships)},
+    }
+
+
+def search_chunks(
+    db: Session, instance_id: str, query: str, *, limit: int = 10
+) -> Dict[str, Any]:
+    """Semantic search over this instance's own vector index.
+
+    The index lives in the instance database, so no cross-instance filter is
+    needed. When the embedding server is unavailable the caller gets an explicit
+    ``degraded`` reason rather than an empty list that looks like "no matches".
+    """
+    outcome = vectors.search(db, query, limit=limit)
+    if outcome["degraded"]:
+        return {"results": [], "degraded": outcome["degraded"]}
+
+    results = []
+    for hit in outcome["results"]:
+        metadata = hit["metadata"] or {}
+        doc = db.get(KBRegistryDocument, metadata.get("document_id"))
+        chunk = (
+            db.query(KBChunk)
+            .filter(
+                KBChunk.document_id == metadata.get("document_id"),
+                KBChunk.chunk_index == metadata.get("chunk_index"),
+            )
+            .first()
+        )
+        results.append(
+            {
+                "document_id": metadata.get("document_id"),
+                "title": (doc.title if doc else metadata.get("title")),
+                "url": (doc.canonical_url if doc else metadata.get("canonical_url")),
+                "snippet": (chunk.content if chunk else "")[:400],
+                "similarity": hit["similarity"],
+                "chunk_index": metadata.get("chunk_index"),
+            }
+        )
+    return {"results": results, "degraded": None}
+
+
+
+# ----------------------------------------------------------------------
+# Ratings
+# ----------------------------------------------------------------------
+def rate_result(
+    db: Session, instance: KBInstance, *, query: str, result_kind: str,
+    result_id: str, rating: int, comment: Optional[str], rater: str,
+) -> Dict[str, Any]:
+    """Record a 1-5 rating of one search result.
+
+    Idempotent per rater: rating the same result for the same query again
+    updates the row rather than adding a second opinion from the same person.
+    Feedback only — nothing here changes ranking.
+    """
+    if not 1 <= int(rating) <= 5:
+        raise ValueError("rating must be between 1 and 5")
+    existing = (
+        db.query(KBResultRating)
+        .filter(
+            KBResultRating.instance_id == instance.id,
+            KBResultRating.query == query,
+            KBResultRating.result_kind == result_kind,
+            KBResultRating.result_id == result_id,
+            KBResultRating.rater == rater,
+        )
+        .first()
+    )
+    if existing is None:
+        existing = KBResultRating(
+            instance_id=instance.id, query=query, result_kind=result_kind,
+            result_id=result_id, rating=int(rating), comment=comment, rater=rater,
+        )
+        db.add(existing)
+    else:
+        existing.rating = int(rating)
+        existing.comment = comment
+    _audit(
+        db, instance.id, "result_rated", actor=rater, target_type=result_kind,
+        target_id=result_id, detail={"rating": int(rating), "query": query[:120]},
+    )
+    db.commit()
+    db.refresh(existing)
+    return existing.as_dict()
+
+
+def rating_summary(db: Session, instance_id: str) -> Dict[str, Any]:
+    rows = (
+        db.query(KBResultRating)
+        .filter(KBResultRating.instance_id == instance_id)
+        .all()
+    )
+    by_kind: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        bucket = by_kind.setdefault(row.result_kind, {"count": 0, "total": 0})
+        bucket["count"] += 1
+        bucket["total"] += row.rating
+    for bucket in by_kind.values():
+        bucket["mean"] = round(bucket["total"] / bucket["count"], 2) if bucket["count"] else None
+        del bucket["total"]
+    return {
+        "total": len(rows),
+        "by_kind": by_kind,
+        "note": "Feedback only; ratings do not change ranking.",
+    }
+
+
+# ----------------------------------------------------------------------
+# Metrics, journey, audit
+# ----------------------------------------------------------------------
+def metrics(db: Session, instance_id: str) -> Dict[str, Any]:
+    suggestions = db.query(KBSuggestion).filter(KBSuggestion.instance_id == instance_id).all()
+
+    by_type: Dict[str, Dict[str, int]] = {}
+    by_band = {"0.0-0.6": 0, "0.6-0.75": 0, "0.75-0.9": 0, "0.9-1.0": 0}
+    for s in suggestions:
+        bucket = by_type.setdefault(s.suggestion_type, {"total": 0, "accepted": 0, "dismissed": 0, "pending": 0})
+        bucket["total"] += 1
+        if s.status in {"approved", "auto_accepted", "applied"}:
+            bucket["accepted"] += 1
+        elif s.status == "dismissed":
+            bucket["dismissed"] += 1
+        elif s.status == "pending":
+            bucket["pending"] += 1
+        score = s.confidence or 0
+        if score < 0.6:
+            by_band["0.0-0.6"] += 1
+        elif score < 0.75:
+            by_band["0.6-0.75"] += 1
+        elif score < 0.9:
+            by_band["0.75-0.9"] += 1
+        else:
+            by_band["0.9-1.0"] += 1
+
+    accepted = sum(1 for s in suggestions if s.status in {"approved", "auto_accepted", "applied"})
+    dismissed = sum(1 for s in suggestions if s.status == "dismissed")
+    auto = [s for s in suggestions if s.auto_accepted]
+    auto_reverted = [s for s in auto if s.status == "reverted"]
+
+    merges = (
+        db.query(KBAuditEvent)
+        .filter(
+            KBAuditEvent.instance_id == instance_id,
+            KBAuditEvent.event_type.in_(["entity_merged", "entity_merge_applied"]),
+        )
+        .count()
+    )
+    merge_reverts = (
+        db.query(KBAuditEvent)
+        .filter(KBAuditEvent.instance_id == instance_id, KBAuditEvent.event_type == "entity_merge_reverted")
+        .count()
+    )
+    low_confidence = (
+        db.query(KBEntity)
+        .filter(KBEntity.instance_id == instance_id, KBEntity.low_confidence_merge.is_(True))
+        .count()
+    )
+
+    population = ontology_population(db, instance_id)
+    unmapped = (
+        db.query(KBUnmappedSignal)
+        .filter(KBUnmappedSignal.instance_id == instance_id, KBUnmappedSignal.resolved.is_(False))
+        .all()
+    )
+    extracted = db.query(KBEntity).filter(KBEntity.instance_id == instance_id).count()
+    unmapped_occurrences = sum(s.occurrences or 0 for s in unmapped)
+
+    docs = dict(
+        db.query(KBRegistryDocument.status, func.count())
+        .filter(KBRegistryDocument.instance_id == instance_id)
+        .group_by(KBRegistryDocument.status)
+        .all()
+    )
+
+    pages = db.query(KBWikiPage).filter(KBWikiPage.instance_id == instance_id).all()
+
+    return {
+        "suggestions": {
+            "total": len(suggestions),
+            "acceptance_rate": round(accepted / (accepted + dismissed), 3) if (accepted + dismissed) else 0.0,
+            "accepted": accepted,
+            "dismissed": dismissed,
+            "pending": sum(1 for s in suggestions if s.status == "pending"),
+            "by_type": by_type,
+            "by_confidence_band": by_band,
+        },
+        "auto_accept": {
+            "threshold": None,  # filled by the caller from the instance
+            "accepted": len(auto),
+            "reverted": len(auto_reverted),
+            "precision": round(1 - (len(auto_reverted) / len(auto)), 3) if auto else 1.0,
+        },
+        "entity_resolution": {
+            "merges": merges,
+            "reverted_merges": merge_reverts,
+            "precision": round(1 - (merge_reverts / merges), 3) if merges else 1.0,
+            "low_confidence_nodes": low_confidence,
+        },
+        "ontology": {
+            "entity_types": population["summary"]["entity_types"],
+            "populated_types": population["summary"]["populated_types"],
+            "coverage": population["summary"]["coverage"],
+            "zero_population_types": population["summary"]["zero_population_types"],
+            "unmapped_signals": len(unmapped),
+            "unmapped_occurrences": unmapped_occurrences,
+            "unmapped_share": round(unmapped_occurrences / (extracted + unmapped_occurrences), 3)
+            if (extracted + unmapped_occurrences)
+            else 0.0,
+        },
+        "registry": {
+            "documents": sum(docs.values()),
+            "by_status": docs,
+            "ingestion_failures": docs.get("failed", 0),
+            "indexing_failures": db.query(KBAuditEvent)
+            .filter(KBAuditEvent.instance_id == instance_id, KBAuditEvent.event_type == "indexing_failed")
+            .count(),
+        },
+        "wiki": {
+            "pages": len(pages),
+            "approved": sum(1 for p in pages if p.status == "approved"),
+            "stale": sum(1 for p in pages if p.status == "stale"),
+            "user_edited": sum(1 for p in pages if p.user_edited_sections),
+        },
+    }
+
+
+def journey(db: Session, instance_id: str) -> Dict[str, Any]:
+    instance = get_instance(db, instance_id)
+    population = ontology_population(db, instance_id)
+    counts = instance_counts(db, instance_id)
+    docs = counts["documents_by_status"]
+    suggestions = db.query(KBSuggestion).filter(KBSuggestion.instance_id == instance_id).all()
+    resolved = [s for s in suggestions if s.status in {"approved", "auto_accepted", "applied", "reverted"}]
+    unmapped = counts["unmapped_signals"]
+
+    phases = [
+        {
+            "id": 1,
+            "key": "instance",
+            "title": "Create KB instance",
+            "status": "complete",
+            "detail": "Instance exists and is isolated by instance_id.",
+        },
+        {
+            "id": 2,
+            "key": "ontology",
+            "title": "Define seed ontology",
+            "status": "complete" if population["summary"]["entity_types"] else "pending",
+            "detail": f"{population['summary']['entity_types']} entity types, "
+            f"{len(population['relationships'])} relationships.",
+            "next_action": "Apply the UNHCR preset or add entity types.",
+        },
+        {
+            "id": 3,
+            "key": "templates",
+            "title": "Define card templates",
+            "status": "complete" if counts["templates"] else "pending",
+            "detail": f"{counts['templates']} templates.",
+            "next_action": "Generate default templates for entity types.",
+        },
+        {
+            "id": 4,
+            "key": "registry",
+            "title": "Registry wizard: reference sites",
+            "status": "complete" if counts["sites"] and counts["documents"] else ("partial" if counts["sites"] else "pending"),
+            "detail": f"{counts['sites']} sites, {counts['documents']} documents.",
+            "next_action": "Add a site and run discovery.",
+        },
+        {
+            "id": 5,
+            "key": "validation",
+            "title": "Validate candidate documents",
+            "status": "complete" if (docs.get("validated", 0) + docs.get("ingested", 0)) else "pending",
+            "detail": f"{docs.get('candidate', 0)} candidates awaiting review.",
+            "next_action": "Accept or reject candidates.",
+        },
+        {
+            "id": 6,
+            "key": "ingestion",
+            "title": "Ingest into the vector store",
+            "status": "complete" if docs.get("ingested", 0) else "pending",
+            "detail": f"{docs.get('ingested', 0)} ingested documents.",
+            "next_action": "Run ingestion on validated documents.",
+        },
+        {
+            "id": 7,
+            "key": "indexing",
+            "title": "Automatic indexing and entity resolution",
+            "status": "complete" if counts["entities"] else "pending",
+            "detail": f"{counts['entities']} entities, {counts['relationships']} relationships.",
+            "next_action": "Index ingested documents.",
+        },
+        {
+            "id": 8,
+            "key": "refinement",
+            "title": "Ontology refinement loop",
+            "status": "complete"
+            if any(s.suggestion_type == "ontology_refinement" and s.status in {"applied", "approved", "auto_accepted"} for s in suggestions)
+            else ("partial" if unmapped else "pending"),
+            "detail": f"ontology v{instance.ontology_version}; {unmapped} unmapped signal(s).",
+            "next_action": "Review ontology refinement proposals.",
+        },
+        {
+            "id": 9,
+            "key": "suggestions",
+            "title": "Suggestion queue and card creation",
+            "status": "complete"
+            if resolved and not any(s.status == "pending" for s in suggestions)
+            else ("partial" if suggestions else "pending"),
+            "detail": f"{len(suggestions)} suggestions, {len(resolved)} resolved, "
+            f"{sum(1 for s in suggestions if s.status == 'pending')} pending.",
+            "next_action": "Review the suggestion queue.",
+        },
+        {
+            "id": 10,
+            "key": "consumption",
+            "title": "Consumption and iteration",
+            "status": "complete" if counts["pages"] else "pending",
+            "detail": f"{counts['pages']} wiki pages.",
+            "next_action": "Open the wiki and edit a card.",
+        },
+    ]
+    completed = sum(1 for p in phases if p["status"] == "complete")
+    return {
+        "instance_id": instance_id,
+        "phases": phases,
+        "completed": completed,
+        "total": len(phases),
+        "progress": round(completed / len(phases), 3),
+        "next_phase": next((p for p in phases if p["status"] != "complete"), None),
+    }
+
+
+def audit_trail(db: Session, instance_id: str, *, limit: int = 100) -> List[Dict[str, Any]]:
+    rows = (
+        db.query(KBAuditEvent)
+        .filter(KBAuditEvent.instance_id == instance_id)
+        .order_by(KBAuditEvent.created_at.desc())
+        .limit(limit)
+        .all()
+    )
+    return [row.as_dict() for row in rows]
+
+
+def run_pipeline(db: Session, instance: KBInstance, *, actor: str = ACTOR_DEFAULT) -> Dict[str, Any]:
+    """The automatic part of the journey: ingest → index → suggest → auto-accept."""
+    ingestion = ingest_validated(db, instance, actor=actor)
+    indexing = index_ingested(db, instance, actor=actor)
+    suggestions = generate_suggestions(db, instance, actor=actor)
+    auto = auto_accept(db, instance, actor=actor)
+    return {
+        "ingestion": ingestion,
+        "indexing": indexing,
+        "suggestions_created": suggestions,
+        "auto_accept": auto,
+    }

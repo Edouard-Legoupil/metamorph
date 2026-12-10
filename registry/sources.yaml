@@ -1,0 +1,86 @@
+# Metamorph — master input-source registry
+#
+# The single place that says what this platform reads. Every input the system
+# ingests has an entry here, whether it is a crawled website, an uploaded
+# document or an API push. `app/services/source_registry.py` loads and validates
+# this file, seeds the `websites` table from `website` entries, and the wiki MCP
+# server exposes it through `wiki_sources`.
+#
+# Why a file and not only the database: the database records what has been
+# discovered, which is a growing, machine-written set. A registry records what
+# this deployment is *meant* to read, which is a small, reviewed set. The two are
+# different questions, and without the second one nobody can answer "is this
+# source sanctioned?" or "what do we ingest, in total?".
+#
+# Rules enforced by the validator (see `validate()`):
+#   * `id` is unique and matches `^[a-z0-9][a-z0-9-]{2,62}$`
+#   * `kind` is one of: website, document, feed, api
+#   * `website` entries carry a `url`; everything else carries a `locator`
+#   * `enabled: true` for a website requires `scrape_frequency`
+#   * `trust` is one of: authoritative, institutional, secondary, community
+
+version: "1.0.0"
+
+# Who to ask about an entry. Recorded once rather than repeated per source.
+owner: parcimonie-knowledge-team
+
+defaults:
+  # Applied to any website entry that does not override them.
+  scrape_frequency: weekly
+  max_pages: 50
+  max_depth: 3
+  respect_robots: true
+  crawl_delay: 1.0
+  same_domain_only: true
+  trust: secondary
+
+sources:
+  # ---------------------------------------------------------------------------
+  # Crawled websites
+  # ---------------------------------------------------------------------------
+  - id: example-org
+    kind: website
+    enabled: false
+    url: https://example.org
+    title: Example organisation
+    trust: secondary
+    language: en
+    topics: [demo]
+    notes: >
+      Placeholder entry. Kept disabled so the schema is exercised by the test
+      suite without anything crawling the public internet. Enable only after the
+      domain has been reviewed.
+
+  # ---------------------------------------------------------------------------
+  # Uploaded documents
+  # ---------------------------------------------------------------------------
+  # `locator` for a document is the directory the file is expected in, relative
+  # to the instance root. Files that arrive through POST /api/v1/ingestion/ingest
+  # land in `originals/` and are recorded in the database rather than here; this
+  # entry documents that intake exist and who owns it.
+  - id: manual-uploads
+    kind: document
+    enabled: true
+    locator: originals
+    title: Operator document uploads
+    trust: authoritative
+    language: mixed
+    topics: [ingestion]
+    notes: >
+      Documents pushed through the ingestion endpoint or dropped into
+      originals/. Embedded into the vector store at ingestion time.
+
+  # ---------------------------------------------------------------------------
+  # External APIs
+  # ---------------------------------------------------------------------------
+  - id: un-data-commons
+    kind: api
+    enabled: false
+    locator: https://unsd-datacommons.gcp.un-icc.cloud/mcp
+    title: UN Statistical Data Commons (MCP)
+    trust: institutional
+    language: en
+    topics: [statistics, development]
+    notes: >
+      Also registered in mcp-hub as a remote streamable-HTTP MCP server. Listed
+      here because it is an input source for knowledge cards, not only a tool.
