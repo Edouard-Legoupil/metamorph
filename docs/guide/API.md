@@ -9,6 +9,29 @@ base. All are reachable from an agent; only the HTTP API writes.
 
 ---
 
+## One address per knowledge base
+
+Every knowledge base is reachable under its own slug, on the application port,
+with no second port to remember:
+
+```
+https://host/<slug>/api/v1/...      the instance-scoped API
+https://host/<slug>/mcp             its MCP server (streamed)
+https://host/<slug>/redoc           ReDoc for that API
+https://host/<slug>/openapi.json    its OpenAPI document
+```
+
+`/<slug>/api/v1/x` is a **rewrite** to `/api/v1/kb/instances/<id>/x` inside the
+same process — one auth check, one error contract, no second surface to keep in
+step. `/<slug>/mcp` is a **proxy** to that instance's own MCP process, streamed so
+server-sent events survive. A slug that does not resolve is not claimed: the
+request falls through to the normal routes, which is why a knowledge base cannot
+shadow the application even if it is named `api`.
+
+The per-instance OpenAPI document keeps only the routes that take this instance
+and drops the `{instance_id}` parameter, because the prefix already names it. A
+reader sees `GET /unhcr-kb/api/v1/documents`, not a template to fill in.
+
 ## Authentication
 
 Two credentials, resolved by one dependency:
@@ -41,6 +64,8 @@ another knowledge base is a 404, not a cross-instance read.
 |---|---|---|
 | GET | `/instances` | List, with counts |
 | POST | `/instances` | Create (provisions database + MCP port). Body: `name`, `description`, `seed_demo`, `ontology_preset` (`core` default, `unhcr`) |
+| POST | `/instances/{id}/duplicate` | Copy the ontology, card templates and sources into a new knowledge base (no documents, cards or embeddings) |
+| GET | `/instances/{id}/storage` | Disk used by this knowledge base's database, with counts |
 | POST | `/instances/seed-demo` | Create the demo instance |
 | GET/PATCH/DELETE | `/instances/{id}` | Read / update / delete |
 | GET | `/instances/{id}/journey`, `/metrics`, `/pulse`, `/audit` | Progress and activity |
@@ -62,6 +87,9 @@ another knowledge base is a 404, not a cross-instance read.
 | PATCH | `…/documents/{document_id}/content` | Correct the source text (new version) |
 | GET | `…/documents/{document_id}/versions` | Version history |
 | GET | `…/documents/{document_id}/sources` | Every source that included this document |
+| GET/PUT | `…/pages/{page_id}/sections` | List every section of one card (see below) |
+| GET | `…/pages/{page_id}/sections/{section_key}` | One section, with its card for context |
+| PUT | `…/pages/{page_id}/sections/{section_key}` | Replace one section's prose |
 | GET | `…/documents/{document_id}/chunks` | Chunks with section labels |
 | PATCH | `…/documents/{document_id}/chunks/{chunk_id}/section` | Human section correction |
 | POST | `…/documents/{document_id}/ingest` | Ingest (chunk, embed, extract) |
@@ -88,6 +116,28 @@ nothing is written to disk.
 
 An upload source cannot be crawled — `POST …/sites/{id}/discover` returns **400**
 with that reason rather than queuing a job that must fail.
+
+### Card sections
+
+A card is composed of named sections — overview, findings, recommendations — and a
+section is the unit a reader reads, a curator edits, a verifier checks and an agent
+cites. They therefore have their own routes rather than being a key inside one
+large page document.
+
+`GET …/pages/{id}/sections` returns them in **template order** (falling back to
+generation order when the template has changed), each with:
+
+- `content` and `name`, plus the template's `instructions` and `word_limit`;
+- `mode` — `narrative`, `evidence`, `facts` or `empty`. This is the honesty flag:
+  an empty string would read as "there is nothing on this subject" when the truth
+  may be that the model was unreachable;
+- `edited` / `edited_by` — whether a human changed it, so a regeneration knows
+  what it must not overwrite;
+- `citations` and `citation_count`.
+
+`PUT …/sections/{key}` replaces one section's prose and nothing else: citations,
+mode and provenance are produced by the generator, and letting a caller set them
+would let an edited section claim a source it does not have.
 
 ### One document, many sources
 
@@ -142,6 +192,7 @@ deltas, and only runs a significance test when the sample supports one.
 
 | Group | Paths |
 |---|---|
+| Design review | `POST /assistant/review` — `{kind: "ontology"\|"template", document}` returns mechanical findings plus optional model commentary |
 | Ontology | `GET/PUT /ontology`, `POST /ontology/preset` (`{"preset": "core"}` or `"unhcr"`; omitted = the instance's own), `GET /ontology/population`, `GET /ontology/unmapped` |
 | Templates | `GET/POST /templates`, `PATCH /templates/{id}`, `POST /templates/validate`, `POST /templates/generate-defaults` |
 | Pages (cards) | `GET/POST /pages`, `PATCH /pages/{id}`, `POST /pages/{id}/approve`, `…/regenerate`, `…/lock`, `…/revisions`, `…/comments` |

@@ -86,7 +86,9 @@ general-purpose starter rather than a domain taxonomy:
   a card template for each card-worthy type. Small enough to read, broad enough
   to extract.
 - **`unhcr`** — the 83-class UNHCR Knowledge Ontology and its six authored card
-  templates, for a deployment that is UNHCR (and used by the demo).
+  templates. Still selectable through the API and used by the demo, but no longer
+  offered in the creation screen: a new knowledge base starts from the general
+  vocabulary unless someone asks otherwise.
 
 An empty ontology is deliberately not offered: extraction can map nothing without
 declared types, so "empty" is a broken start rather than a neutral one. The
@@ -117,6 +119,22 @@ The application's primary journey is reached at `/kb`. Each knowledge base is a
 its own loopback port (`http://127.0.0.1:85xx/mcp`). The control database holds
 only the instance registry, so one instance's data cannot be read through
 another's connection.
+
+### One address per knowledge base
+
+Each knowledge base has a single prefix on the application port, so a link can be
+handed to a person or an agent without a port number:
+
+```
+/<slug>/api/v1/...      the instance-scoped API
+/<slug>/mcp             its MCP server
+/<slug>/redoc           ReDoc for that API
+```
+
+The API prefix is a rewrite to the instance route inside the same process — one
+auth check, no second surface to keep in step. MCP is proxied to the instance's own
+server, streamed so server-sent events survive. The vignette on `/kb` links to the
+ReDoc page for that knowledge base.
 
 ### The interface has four layers
 

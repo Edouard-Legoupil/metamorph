@@ -107,9 +107,12 @@ a starting vocabulary:
 
 - **Core starter ontology** (default) — 24 general classes with generated card
   templates. Right for almost any corpus.
-- **UNHCR ontology preset** — the 83-class HKO and its six authored cards.
 - **Full demonstration** — the UNHCR preset plus sample sites, documents, graph
   and cards.
+
+(The UNHCR ontology is still available through the API — `ontology_preset:
+"unhcr"` — and in the ontology workspace as *Use UNHCR ontology*, but it is no
+longer offered as a starting point in this screen.)
 
 An empty ontology is not an option: with no declared types extraction produces
 nothing, so a "blank slate" was really a broken start.
@@ -177,6 +180,12 @@ service token fixes. See [OPS.md](./OPS.md#troubleshooting).
 - **Cards** (`/cards`) — curated prose with per-claim citations
 - **Search** (`/search`) — hybrid, and honest when the semantic arm is degraded
 - **Workspace → Cards** — history and discussion per card
+
+Every view is addressable: the workspace keeps its tab, focused card and focused
+section in the URL, so the **Permalink** button in the workspace header copies a
+link to exactly what you are looking at. Each knowledge base also answers at
+`/<slug>/api/v1`, `/<slug>/mcp` and `/<slug>/redoc` — the last is the link the
+vignette offers as *API documentation*.
 
 ---
 

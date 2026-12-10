@@ -21,6 +21,11 @@ known to be weak. The detailed plans with evidence per item live in
 | Candidate table: sortable columns, document type, filter by source, select-all | Done |
 | Document registry, candidate review, versioning, content correction | Done. Content hash is identity |
 | One document, many sources — no duplicate embeddings, full source lineage | Done. `kb_document_sources`; per-source filter uses membership |
+| Per-knowledge-base address: `/<slug>/api`, `/<slug>/mcp`, `/<slug>/redoc` | Done. API is a rewrite, MCP a streamed proxy |
+| Card sections as their own resources (list, read, replace) | Done |
+| Duplicate a knowledge base (structure, not corpus) | Done |
+| Disk size per knowledge base | Done. `pg_database_size`, shown in the vignette |
+| Design review assistant for ontologies and templates | Done. Mechanical checks always; model commentary optional and labelled |
 | Ingestion: parse, chunk, embed, extract | Done. Rules mode needs no model |
 | Hybrid retrieval with per-instance weights | Done. Reports which retriever found each hit |
 | Suggestion queue, accept / dismiss / revert | Done. Every decision audited |
