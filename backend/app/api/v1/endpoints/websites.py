@@ -18,6 +18,7 @@ from app.models.sql.website import (
     Website, WebsiteStatus, DiscoveredFile, FileStatus, 
     ScrapeSession, ScrapeSessionStatus, IngestionJob, IngestionJobStatus, FileType
 )
+from app.services import document_access
 from app.services.website_crawler.crawler import WebsiteCrawler, CloudflareConfig
 from app.services.preview_service import preview_service
 from app.services.ingestion_manager import ingestion_manager
@@ -284,7 +285,10 @@ async def create_website(
         
         cf_access_client_id=website_data.cf_access_client_id,
         cf_access_client_secret=website_data.cf_access_client_secret,
-        cf_token_url=website_data.cf_token_url or settings.cf_token_url,
+        # No `or settings.cf_token_url` here: the token URL is read through the
+        # resolver at crawl time, so the row stores what the operator typed and a
+        # deployment-level change reaches every site without editing them.
+        cf_token_url=website_data.cf_token_url,
         
         status=WebsiteStatus.PENDING,
     )
@@ -927,12 +931,20 @@ async def run_scrape_session(
         if not db_website or not db_session:
             return
         
-        # Configure crawler
+        # Configure crawler. The site's own credential wins; the deployment's
+        # (cfAccessClientId/cfAccessClientSecret in the environment) is the
+        # fallback, so one configuration covers every site the way
+        # proposal-drafter works.
+        credential = document_access.resolve_credentials(
+            db_website.cf_access_client_id,
+            db_website.cf_access_client_secret,
+            db_website.cf_token_url,
+        )
         cloudflare_config = CloudflareConfig(
-            enabled=bool(db_website.cf_access_client_id and db_website.cf_access_client_secret),
-            cf_access_client_id=db_website.cf_access_client_id or "",
-            cf_access_client_secret=db_website.cf_access_client_secret or "",
-            token_url=db_website.cf_token_url or "",
+            enabled=bool(credential["client_id"] and credential["client_secret"]),
+            cf_access_client_id=credential["client_id"] or "",
+            cf_access_client_secret=credential["client_secret"] or "",
+            token_url=credential["token_url"] or "",
         )
         
         crawler = WebsiteCrawler(

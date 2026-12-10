@@ -9,6 +9,11 @@ interface Site {
   cf_access_client_id?: string | null;
   cf_token_url?: string | null;
   has_cloudflare_credentials?: boolean;
+  // Whether a fetch will actually be authenticated, and whose credential it is.
+  // A deployment credential covers every site, so "configured" alone is
+  // ambiguous in a list.
+  cloudflare_effective?: boolean;
+  cloudflare_source?: "site" | "deployment" | null;
   discovery_mode: string;
   schedule: string | null;
   status: string;
@@ -515,9 +520,10 @@ export default function RegistryPanel({
                             {Array.isArray(site.scope?.url_patterns) && site.scope.url_patterns.length > 0 && (
                               <div className="ds-field__hint">patterns: {site.scope.url_patterns.join(", ")}</div>
                             )}
-                            {site.has_cloudflare_credentials && (
+                            {site.cloudflare_effective && (
                               <div className="ds-field__hint">
-                                <i className="fa-solid fa-lock" aria-hidden="true" /> Cloudflare Access configured
+                                <i className="fa-solid fa-lock" aria-hidden="true" /> Cloudflare Access
+                                {site.cloudflare_source === "deployment" ? " (deployment credential)" : " configured"}
                               </div>
                             )}
                           </td>

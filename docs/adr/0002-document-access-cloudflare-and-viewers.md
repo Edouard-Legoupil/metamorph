@@ -33,6 +33,13 @@ disagreed about how to authenticate.
    token), `throttled` (slow down). The crawler retries with a credential only for
    `access`.
 
+6. **A site's credential wins, and the deployment's is the fallback.** The
+   environment (`cfAccessClientId` / `cfAccessClientSecret` — the names
+   proposal-drafter uses) is read through `resolve_credentials`, so a deployment
+   is configured once. A *half* site credential is not completed from the
+   environment: an id with no secret is a typo, and pairing it with a secret that
+   belongs to a different token turns a mistake into a mystery.
+
 ---
 
 ## Why
@@ -70,6 +77,13 @@ cannot distinguish from a document with no content. Proposal-drafter resolves th
   and an arrangement with the publisher, not a crawler setting.
 - A viewer link and a direct link to the same report deduplicate to one document,
   because both resolve to the same URL before entering the queue.
-- `CloudflareConfig.token_url` defaults to empty. Deployments that set it keep the
-  exchange, and the bearer is added *alongside* the service token rather than
-  instead of it.
+- `CloudflareConfig.token_url` defaults to empty, and so does
+  `settings.cf_token_url`. Deployments that set it keep the exchange, and the
+  bearer is added *alongside* the service token rather than instead of it.
+- A site list reports two separate facts, because a single "configured" badge was
+  ambiguous: `has_cloudflare_credentials` (this site carries a secret — what the
+  edit form needs) and `cloudflare_source` / `cloudflare_effective` (will a fetch
+  be authenticated, and by whom). A bare site on a configured deployment reads as
+  "Cloudflare Access (deployment credential)" rather than "not configured".
+- The discovery report carries `credential_source`, so a run that finds nothing
+  says whether a credential was even in play.

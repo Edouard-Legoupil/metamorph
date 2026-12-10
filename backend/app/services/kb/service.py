@@ -60,6 +60,7 @@ from app.models.sql.kb import (
     KBUnmappedSignal,
     KBWikiPage,
 )
+from app.services import document_access
 from app.services.kb import (
     compliance,
     demo,
@@ -1129,7 +1130,24 @@ def list_sites(db: Session, instance_id: str) -> List[Dict[str, Any]]:
         .order_by(KBReferenceSite.created_at.asc())
         .all()
     )
-    return [row.as_dict() for row in rows]
+    out = []
+    for row in rows:
+        data = row.as_dict()
+        credential = document_access.resolve_credentials(
+            row.cf_access_client_id, row.cf_access_client_secret, row.cf_token_url
+        )
+        # Two different questions, two different fields:
+        #   has_cloudflare_credentials — does THIS SITE carry a secret? The edit
+        #     form uses it to decide whether a blank secret means "keep".
+        #   cloudflare_source / cloudflare_effective — will a fetch actually be
+        #     authenticated, and whose credential is it? A deployment credential
+        #     applies to every site, so "configured" alone would be ambiguous.
+        data["cloudflare_source"] = credential["source"]
+        data["cloudflare_effective"] = bool(
+            credential["client_id"] and credential["client_secret"]
+        )
+        out.append(data)
+    return out
 
 
 def add_site(db: Session, instance: KBInstance, payload: Dict[str, Any], *, actor: str) -> Dict[str, Any]:
@@ -1618,18 +1636,25 @@ def discover_site(
         }
     else:
         scope = site.scope or {}
+        credential = document_access.resolve_credentials(
+            site.cf_access_client_id, site.cf_access_client_secret, site.cf_token_url
+        )
         outcome = discovery.discover(
             site.url,
             scope=scope,
-            client_id=site.cf_access_client_id,
-            client_secret=site.cf_access_client_secret,
-            token_url=site.cf_token_url,
+            client_id=credential["client_id"],
+            client_secret=credential["client_secret"],
+            token_url=credential["token_url"],
             max_depth=scope.get("max_depth"),
             resume_state=resume_state,
             deadline_seconds=deadline_seconds,
         )
         found = outcome["candidates"]
         report = outcome["report"]
+        # The report says whether a credential was used and whose it was: "auth:
+        # None" next to a 403 is the difference between a missing credential and
+        # a site that refuses one.
+        report["credential_source"] = credential["source"]
     report["duration_ms"] = int((time.monotonic() - started) * 1000)
 
     created = 0

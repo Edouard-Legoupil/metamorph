@@ -163,6 +163,63 @@ def pdf_viewer_document_url(url: str) -> Optional[str]:
 
 
 # ----------------------------------------------------------------------
+# Where the credential comes from
+# ----------------------------------------------------------------------
+SITE = "site"
+DEPLOYMENT = "deployment"
+
+
+def resolve_credentials(
+    client_id: Optional[str] = None,
+    client_secret: Optional[str] = None,
+    token_url: Optional[str] = None,
+) -> Dict[str, Optional[str]]:
+    """The credential to use for a fetch: the site's, else the deployment's.
+
+    Proposal-drafter configures Cloudflare once for the whole process, in the
+    environment, and every fetch picks it up. Metamorph required the credential
+    on each reference site or website row and never consulted the deployment
+    setting — so a deployment configured exactly as proposal-drafter expects
+    still crawled as an anonymous client, and the failure looked like a site with
+    nothing on it.
+
+    A site-level value wins, including a *half* value: if a curator typed only a
+    client id, that is a mistake worth surfacing rather than silently completing
+    from the environment with a secret that belongs to a different token.
+
+    ``source`` is returned so a run report and a screen can say *which*
+    credential was used — "configured" is ambiguous when the answer is "by the
+    deployment, for every site".
+    """
+    site_id = (client_id or "").strip()
+    site_secret = (client_secret or "").strip()
+    site_url = (token_url or "").strip()
+
+    if site_id or site_secret:
+        return {
+            "client_id": site_id or None,
+            "client_secret": site_secret or None,
+            "token_url": site_url or None,
+            "source": SITE,
+        }
+
+    from app.core.config import settings
+
+    deployment_id = (getattr(settings, "cf_access_client_id", "") or "").strip()
+    deployment_secret = (getattr(settings, "cf_access_client_secret", "") or "").strip()
+    deployment_url = (getattr(settings, "cf_token_url", "") or "").strip()
+    if deployment_id or deployment_secret:
+        return {
+            "client_id": deployment_id or None,
+            "client_secret": deployment_secret or None,
+            "token_url": deployment_url or None,
+            "source": DEPLOYMENT,
+        }
+
+    return {"client_id": None, "client_secret": None, "token_url": site_url or None, "source": None}
+
+
+# ----------------------------------------------------------------------
 # What kind of block is this?
 # ----------------------------------------------------------------------
 CHALLENGE = "challenge"

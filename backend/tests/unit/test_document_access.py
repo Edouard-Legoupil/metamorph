@@ -166,6 +166,70 @@ def test_resolve_returns_the_input_when_there_is_nothing_to_unwrap():
 
 
 # ----------------------------------------------------------------------
+# Where the credential comes from
+# ----------------------------------------------------------------------
+@pytest.fixture()
+def no_deployment_credential(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "cf_access_client_id", "")
+    monkeypatch.setattr(settings, "cf_access_client_secret", "")
+    monkeypatch.setattr(settings, "cf_token_url", "")
+    return settings
+
+
+def test_a_site_credential_is_used_as_given(no_deployment_credential):
+    resolved = da.resolve_credentials("site-id", "site-secret", "https://team/cdn-cgi/access/token")
+    assert resolved == {
+        "client_id": "site-id",
+        "client_secret": "site-secret",
+        "token_url": "https://team/cdn-cgi/access/token",
+        "source": da.SITE,
+    }
+
+
+def test_a_bare_site_row_falls_back_to_the_deployment_credential(monkeypatch, no_deployment_credential):
+    """Proposal-drafter configures Cloudflare once in the environment. Metamorph
+    required it per site and never looked at the deployment setting, so that
+    configuration did nothing."""
+    monkeypatch.setattr(no_deployment_credential, "cf_access_client_id", "deploy-id")
+    monkeypatch.setattr(no_deployment_credential, "cf_access_client_secret", "deploy-secret")
+
+    resolved = da.resolve_credentials(None, None, None)
+    assert resolved["client_id"] == "deploy-id"
+    assert resolved["client_secret"] == "deploy-secret"
+    assert resolved["source"] == da.DEPLOYMENT
+
+
+def test_half_a_site_credential_wins_and_is_not_completed_from_the_environment(
+    monkeypatch, no_deployment_credential
+):
+    """A site with an id and no secret is a mistake. Completing it from the
+    environment would pair an id with a secret that belongs to a different
+    token, and the failure would look like a bad credential rather than a typo."""
+    monkeypatch.setattr(no_deployment_credential, "cf_access_client_id", "deploy-id")
+    monkeypatch.setattr(no_deployment_credential, "cf_access_client_secret", "deploy-secret")
+
+    resolved = da.resolve_credentials("site-id", "", None)
+    assert resolved["client_id"] == "site-id"
+    assert resolved["client_secret"] is None
+    assert resolved["source"] == da.SITE
+    assert da.service_token_headers(resolved["client_id"], resolved["client_secret"]) == {}
+
+
+def test_no_credential_anywhere_reports_none(no_deployment_credential):
+    resolved = da.resolve_credentials(None, None, None)
+    assert resolved["client_id"] is None
+    assert resolved["source"] is None
+
+
+def test_whitespace_is_not_a_credential(no_deployment_credential):
+    resolved = da.resolve_credentials("   ", "  ", None)
+    assert resolved["client_id"] is None
+    assert resolved["source"] is None
+
+
+# ----------------------------------------------------------------------
 # What kind of block is this?
 # ----------------------------------------------------------------------
 def test_a_bot_challenge_is_not_solved_by_a_service_token():

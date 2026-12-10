@@ -126,11 +126,10 @@ class Settings(BaseSettings):
     cf_access_client_secret: str = Field(
         default_factory=lambda: os.getenv("cfAccessClientSecret", "")
     )
-    cf_token_url: str = Field(
-        default_factory=lambda: os.getenv(
-            "CF_TOKEN_URL", "https://www.cloudflare.com/cdn-cgi/access/cfaccess"
-        )
-    )
+    # Empty by default: a Cloudflare Access token endpoint belongs to the
+    # deployment's own Access domain, so a global default cannot be correct.
+    # A hardcoded one used to make a working service token look broken.
+    cf_token_url: str = Field(default_factory=lambda: os.getenv("CF_TOKEN_URL", ""))
 
     # -- frontend ----------------------------------------------------------
     frontend_build_dir: str = Field(
