@@ -627,3 +627,30 @@
 /* Long URLs and hashes must not force a horizontal scrollbar in a narrow pane. */
 .kb-workspace__content code,
 .kb-workspace__content .ds-field__hint { overflow-wrap: anywhere; }
+
+/* ---- sortable table headers -------------------------------------------
+   A column header that sorts is a button, not a div: it must be reachable by
+   keyboard and announce its state. The button inherits the header's look so the
+   table still reads as a table. */
+.ds-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35em;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ds-sort:hover { color: var(--color-accent, currentColor); text-decoration: underline; }
+.ds-sort:focus-visible { outline: 2px solid var(--color-accent, currentColor); outline-offset: 2px; border-radius: 2px; }
+.ds-sort__caret { font-size: 0.72em; opacity: 0.55; }
+.ds-sort[aria-pressed="true"] .ds-sort__caret { opacity: 1; }
+th[aria-sort="ascending"] .ds-sort,
+th[aria-sort="descending"] .ds-sort { font-weight: 700; }
+th[aria-sort="ascending"] .ds-sort__caret,
+th[aria-sort="descending"] .ds-sort__caret { opacity: 1; }

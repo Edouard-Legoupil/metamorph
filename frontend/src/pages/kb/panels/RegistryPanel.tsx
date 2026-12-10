@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { kbDelete, kbGet, kbPatch, kbPost, statusTone, shortHash, formatDate } from "../kbApi";
+import { initialDirection, sortRows, typeLabel, type SortKey } from "../candidates";
 import type { KBInstance } from "../WorkspacePage";
 
 interface Site {
@@ -14,6 +15,8 @@ interface Site {
   // ambiguous in a list.
   cloudflare_effective?: boolean;
   cloudflare_source?: "site" | "deployment" | null;
+  // polite | standard | aggressive — how hard this site is fetched.
+  crawl_profile?: string | null;
   discovery_mode: string;
   schedule: string | null;
   status: string;
@@ -89,18 +92,26 @@ export default function RegistryPanel({
   const [busy, setBusy] = useState(false);
   const [statusFilter, setStatusFilter] = useState(view === "candidates" ? "candidate" : "all");
   const [selected, setSelected] = useState<string[]>([]);
+  // Which column the candidate table is ordered by. Default is newest-first,
+  // which is what a curator opening a fresh crawl wants to look at.
+  const [sort, setSort] = useState<{ key: SortKey; dir: "asc" | "desc" }>({
+    key: "discovered_at",
+    dir: "desc",
+  });
   const [reason, setReason] = useState("");
   const [openDoc, setOpenDoc] = useState<string | null>(null);
   const [openContent, setOpenContent] = useState<Record<string, Document & { content_text?: string }>>({});
   const [siteForm, setSiteForm] = useState({
     name: "", url: "", discovery_mode: "one_shot", schedule: "", patterns: "", scope_depth: 2,
     document_hosts: "",
+    crawl_profile: "polite",
     cf_access_client_id: "", cf_access_client_secret: "", cf_token_url: "",
   });
   const [editingSite, setEditingSite] = useState<string | null>(null);
   const [siteDraft, setSiteDraft] = useState({
     name: "", url: "", discovery_mode: "one_shot", schedule: "", patterns: "", scope_depth: 2,
     document_hosts: "",
+    crawl_profile: "polite",
     cf_access_client_id: "", cf_access_client_secret: "", cf_token_url: "",
   });
   const [editingContent, setEditingContent] = useState<{ docId: string; text: string; title: string } | null>(null);
@@ -137,9 +148,38 @@ export default function RegistryPanel({
   }, [view]);
 
   const filtered = useMemo(
-    () => documents.filter((doc) => statusFilter === "all" || doc.status === statusFilter),
-    [documents, statusFilter]
+    () =>
+      sortRows(
+        documents.filter((doc) => statusFilter === "all" || doc.status === statusFilter),
+        sort.key,
+        sort.dir
+      ),
+    [documents, statusFilter, sort]
   );
+
+  // Select-all operates on what is on screen, not on the whole registry: a
+  // curator who filtered to "candidate" and pressed select-all means those.
+  const selectable = useMemo(
+    () => filtered.filter((doc) => doc.status === "candidate").map((doc) => doc.id),
+    [filtered]
+  );
+  const allSelected = selectable.length > 0 && selectable.every((id) => selected.includes(id));
+  const someSelected = selectable.some((id) => selected.includes(id)) && !allSelected;
+
+  const toggleSort = (key: SortKey) =>
+    setSort((prev) =>
+      prev.key === key
+        ? { key, dir: prev.dir === "asc" ? "desc" : "asc" }
+        : { key, dir: initialDirection(key) }
+    );
+
+  const toggleAll = () =>
+    setSelected((prev) => {
+      if (allSelected) return prev.filter((id) => !selectable.includes(id));
+      const next = new Set(prev);
+      selectable.forEach((id) => next.add(id));
+      return Array.from(next);
+    });
 
   const run = async (fn: () => Promise<any>, success?: string) => {
     setBusy(true);
@@ -172,7 +212,8 @@ export default function RegistryPanel({
               .map((p) => p.trim())
               .filter(Boolean),
             max_depth: siteForm.scope_depth,
-            document_hosts: siteForm.document_hosts
+            document_hosts: siteForm.document_hosts,
+            crawl_profile: siteForm.crawl_profile
               .split(",")
               .map((h) => h.trim())
               .filter(Boolean),
@@ -185,7 +226,7 @@ export default function RegistryPanel({
     );
     setSiteForm({
       name: "", url: "", discovery_mode: "one_shot", schedule: "", patterns: "", scope_depth: 2,
-      document_hosts: "",
+      document_hosts: "", crawl_profile: "polite",
       cf_access_client_id: "", cf_access_client_secret: "", cf_token_url: "",
     });
   };
@@ -261,7 +302,8 @@ export default function RegistryPanel({
           scope: {
             ...(patterns.length ? { url_patterns: patterns } : {}),
             max_depth: siteDraft.scope_depth,
-            document_hosts: siteDraft.document_hosts
+            document_hosts: siteDraft.document_hosts,
+            crawl_profile: siteDraft.crawl_profile
               .split(",")
               .map((h) => h.trim())
               .filter(Boolean),
@@ -450,6 +492,25 @@ export default function RegistryPanel({
                   other host a PDF is served from — a CDN or data portal.
                 </span>
               </div>
+              <div className="ds-field">
+                <label>
+                  Crawl profile{" "}
+                  <span className="ds-field__hint">how hard this site is fetched</span>
+                </label>
+                <select
+                  value={siteForm.crawl_profile}
+                  onChange={(e) => setSiteForm({ ...siteForm, crawl_profile: e.target.value })}
+                >
+                  <option value="polite">Polite — identifies itself, low rate</option>
+                  <option value="standard">Standard — browser headers, keeps cookies</option>
+                  <option value="aggressive">Aggressive — published interfaces first, retries, HTTP/2</option>
+                </select>
+                <span className="ds-field__hint">
+                  Aggressive mines feeds, sitemaps and structured data before crawling. It
+                  never solves a CAPTCHA, rotates proxies, or cycles user-agents: if a site
+                  still refuses, use a Cloudflare service token or ask the publisher.
+                </span>
+              </div>
             </div>
 
             <details style={{ marginBottom: "var(--space-3)" }}>
@@ -585,6 +646,7 @@ export default function RegistryPanel({
                                     patterns: (site.scope?.url_patterns || []).join(", "),
                                     scope_depth: Number(site.scope?.max_depth ?? 2),
                                     document_hosts: (site.scope?.document_hosts || []).join(", "),
+                                    crawl_profile: site.crawl_profile || "polite",
                                     cf_access_client_id: site.cf_access_client_id || "",
                                     cf_access_client_secret: "",
                                     cf_token_url: site.cf_token_url || "",
@@ -772,6 +834,21 @@ export default function RegistryPanel({
                                     </select>
                                   </div>
                                   <div className="ds-field">
+                                    <label>Crawl profile</label>
+                                    <select
+                                      value={siteDraft.crawl_profile}
+                                      onChange={(e) => setSiteDraft({ ...siteDraft, crawl_profile: e.target.value })}
+                                    >
+                                      <option value="polite">Polite</option>
+                                      <option value="standard">Standard</option>
+                                      <option value="aggressive">Aggressive</option>
+                                    </select>
+                                    <span className="ds-field__hint">
+                                      Aggressive reads feeds and structured data first, and retries a
+                                      transient block once. It does not defeat a bot challenge.
+                                    </span>
+                                  </div>
+                                  <div className="ds-field">
                                     <label>
                                       Cloudflare client ID{" "}
                                       {site.has_cloudflare_credentials && <span className="ds-badge ds-badge--success">configured</span>}
@@ -911,12 +988,70 @@ export default function RegistryPanel({
             <table className="ds-table ds-table--stack">
               <thead>
                 <tr>
-                  {view === "candidates" && <th scope="col" aria-label="Select" />}
-                  <th scope="col">Document</th>
-                  <th scope="col">Status</th>
-                  <th scope="col">Hash</th>
-                  <th scope="col">Published</th>
-                  <th scope="col">Actions</th>
+                  {view === "candidates" && (
+                    <th scope="col" aria-label="Select all">
+                      <input
+                        type="checkbox"
+                        checked={allSelected}
+                        ref={(el) => {
+                          // Indeterminate is the only honest state for "some of
+                          // these are selected"; a plain checkbox would claim
+                          // none are.
+                          if (el) el.indeterminate = someSelected;
+                        }}
+                        onChange={toggleAll}
+                        disabled={selectable.length === 0}
+                        aria-label={
+                          allSelected
+                            ? "Deselect all candidates"
+                            : `Select all ${selectable.length} candidates`
+                        }
+                        title={
+                          selectable.length === 0
+                            ? "No candidates in this view"
+                            : `Select all ${selectable.length} candidate(s) shown`
+                        }
+                      />
+                    </th>
+                  )}
+                  {([
+                    ["title", "Document"],
+                    ["type", "Type"],
+                    ["status", "Status"],
+                    [null, "Hash"],
+                    ["publication_date", "Published"],
+                    [null, "Actions"],
+                  ] as Array<[SortKey | null, string]>).map(([key, label]) =>
+                    key ? (
+                      <th
+                        key={label}
+                        scope="col"
+                        aria-sort={
+                          sort.key === key
+                            ? sort.dir === "asc"
+                              ? "ascending"
+                              : "descending"
+                            : "none"
+                        }
+                      >
+                        <button
+                          type="button"
+                          className="ds-sort"
+                          onClick={() => toggleSort(key)}
+                          title={`Sort by ${label.toLowerCase()}`}
+                        >
+                          {label}
+                          <span aria-hidden="true" className="ds-sort__caret">
+                            {sort.key === key ? (sort.dir === "asc" ? "▲" : "▼") : "↕"}
+                          </span>
+                        </button>
+                      </th>
+                    ) : (
+                      <th key={label} scope="col">
+                        {label}
+                      </th>
+                    )
+                  )}
                 </tr>
               </thead>
               <tbody>
@@ -958,6 +1093,11 @@ export default function RegistryPanel({
                           {doc.crawl_metadata?.fetched_at ? ` · fetched ${formatDate(doc.crawl_metadata.fetched_at)}` : ""}
                         </div>
                       </td>
+                      <td data-label="Type">
+                        <span className="ds-badge" title={doc.content_type}>
+                          {typeLabel(doc.content_type)}
+                        </span>
+                      </td>
                       <td data-label="Status">
                         <span className={`ds-badge ${statusTone(doc.status)}`}>{doc.status}</span>
                       </td>
@@ -988,7 +1128,7 @@ export default function RegistryPanel({
                     </tr>
                     {openDoc === doc.id && (
                       <tr>
-                        <td colSpan={view === "candidates" ? 6 : 5}>
+                        <td colSpan={view === "candidates" ? 7 : 6}>
                           <div style={{ padding: "var(--space-2)" }}>
                             <p style={{ marginTop: 0 }}>{doc.snippet || "No snippet."}</p>
                             {doc.status === "rejected" && doc.rejection_reason && (
