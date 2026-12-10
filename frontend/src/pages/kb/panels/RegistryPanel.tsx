@@ -1,0 +1,1109 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { kbDelete, kbGet, kbPatch, kbPost, statusTone, shortHash, formatDate } from "../kbApi";
+import type { KBInstance } from "../WorkspacePage";
+
+interface Site {
+  id: string;
+  name: string;
+  url: string;
+  cf_access_client_id?: string | null;
+  cf_token_url?: string | null;
+  has_cloudflare_credentials?: boolean;
+  discovery_mode: string;
+  schedule: string | null;
+  status: string;
+  last_discovered_at: string | null;
+  scope: any;
+}
+
+interface Document {
+  id: string;
+  site_id: string | null;
+  title: string;
+  canonical_url: string;
+  content_hash: string;
+  content_type: string;
+  snippet: string | null;
+  publication_date: string | null;
+  status: string;
+  version: number;
+  discovered_at: string;
+  rejection_reason: string | null;
+  crawl_metadata: Record<string, any>;
+}
+
+interface DiscoveryRun {
+  id: string;
+  site_id: string;
+  trigger: string;
+  actor: string;
+  status: "queued" | "running" | "completed" | "failed" | "interrupted";
+  outcome: "ok" | "empty" | "partial" | "blocked" | "error";
+  chunks: number;
+  remaining: number;
+  discovered: number;
+  created: number;
+  updated: number;
+  duplicates: number;
+  fetched: number;
+  blocked: number;
+  robots_denied: number;
+  duration_ms: number | null;
+  started_at: string;
+  report: Record<string, any>;
+}
+
+const OUTCOME_LABEL: Record<string, { text: string; tone: string; hint: string }> = {
+  ok: { text: "found documents", tone: "ds-badge--success", hint: "New or changed documents entered the registry as candidates." },
+  empty: { text: "nothing new", tone: "ds-badge--warning", hint: "The crawl worked but every page was unchanged or outside the scope patterns." },
+  partial: { text: "partial", tone: "ds-badge--warning", hint: "Stopped on its time or fetch budget. Re-run to continue — collected documents are not duplicated." },
+  blocked: { text: "blocked", tone: "ds-badge--danger", hint: "The site refused the request — usually a missing Cloudflare credential." },
+  error: { text: "failed", tone: "ds-badge--danger", hint: "The crawl could not complete. See the details." },
+};
+
+const STATUS_FILTERS = ["all", "candidate", "validated", "ingested", "rejected", "stale", "failed"];
+
+export default function RegistryPanel({
+  instance,
+  onChanged,
+  view,
+  onGoToTab,
+}: {
+  instance: KBInstance;
+  onChanged: () => Promise<void>;
+  view: "registry" | "candidates" | "sites";
+  /** Switch workspace section, so a finished discovery can hand the curator to
+   *  the registry rather than leaving them on the sites page. */
+  onGoToTab?: (tab: string) => void;
+}) {
+  const [sites, setSites] = useState<Site[]>([]);
+  const [documents, setDocuments] = useState<Document[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [statusFilter, setStatusFilter] = useState(view === "candidates" ? "candidate" : "all");
+  const [selected, setSelected] = useState<string[]>([]);
+  const [reason, setReason] = useState("");
+  const [openDoc, setOpenDoc] = useState<string | null>(null);
+  const [openContent, setOpenContent] = useState<Record<string, Document & { content_text?: string }>>({});
+  const [siteForm, setSiteForm] = useState({
+    name: "", url: "", discovery_mode: "one_shot", schedule: "", patterns: "", scope_depth: 2,
+    document_hosts: "",
+    cf_access_client_id: "", cf_access_client_secret: "", cf_token_url: "",
+  });
+  const [editingSite, setEditingSite] = useState<string | null>(null);
+  const [siteDraft, setSiteDraft] = useState({
+    name: "", url: "", discovery_mode: "one_shot", schedule: "", patterns: "", scope_depth: 2,
+    document_hosts: "",
+    cf_access_client_id: "", cf_access_client_secret: "", cf_token_url: "",
+  });
+  const [editingContent, setEditingContent] = useState<{ docId: string; text: string; title: string } | null>(null);
+  const [runs, setRuns] = useState<DiscoveryRun[]>([]);
+  const [openRunLog, setOpenRunLog] = useState<string | null>(null);
+  const [lastCandidates, setLastCandidates] = useState<number | null>(null);
+  const [activeRun, setActiveRun] = useState<string | null>(null);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const [siteData, docData, runData] = await Promise.all([
+        kbGet<{ sites: Site[] }>(`/instances/${instance.id}/sites`),
+        kbGet<{ documents: Document[] }>(`/instances/${instance.id}/documents`),
+        kbGet<{ runs: DiscoveryRun[] }>(`/instances/${instance.id}/discovery-runs?limit=50`),
+      ]);
+      setSites(siteData.sites);
+      setDocuments(docData.documents);
+      setRuns(runData.runs);
+      setError(null);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+  }, [instance.id]);
+
+  useEffect(() => {
+    setStatusFilter(view === "candidates" ? "candidate" : "all");
+  }, [view]);
+
+  const filtered = useMemo(
+    () => documents.filter((doc) => statusFilter === "all" || doc.status === statusFilter),
+    [documents, statusFilter]
+  );
+
+  const run = async (fn: () => Promise<any>, success?: string) => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await fn();
+      if (success) setNotice(typeof result === "string" ? result : success);
+      await load();
+      await onChanged();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const addSite = async (event: React.FormEvent) => {
+    event.preventDefault();
+    await run(
+      () =>
+        kbPost(`/instances/${instance.id}/sites`, {
+          name: siteForm.name || siteForm.url,
+          url: siteForm.url,
+          discovery_mode: siteForm.discovery_mode,
+          schedule: siteForm.discovery_mode === "recurring" ? siteForm.schedule || "weekly" : null,
+          scope: {
+            url_patterns: siteForm.patterns
+              .split(",")
+              .map((p) => p.trim())
+              .filter(Boolean),
+            max_depth: siteForm.scope_depth,
+            document_hosts: siteForm.document_hosts
+              .split(",")
+              .map((h) => h.trim())
+              .filter(Boolean),
+          },
+          cf_access_client_id: siteForm.cf_access_client_id || null,
+          cf_access_client_secret: siteForm.cf_access_client_secret || null,
+          cf_token_url: siteForm.cf_token_url || null,
+        }),
+      "Reference site added."
+    );
+    setSiteForm({
+      name: "", url: "", discovery_mode: "one_shot", schedule: "", patterns: "", scope_depth: 2,
+      document_hosts: "",
+      cf_access_client_id: "", cf_access_client_secret: "", cf_token_url: "",
+    });
+  };
+
+  /**
+   * Start discovery and watch the job.
+   *
+   * The request returns immediately now: a polite crawl of a real site takes
+   * minutes, so the run is a background job and this polls its progress. Crawling
+   * continues if the curator navigates away, which is the point of making it a job.
+   */
+  const startDiscovery = async (site: Site) => {
+    setError(null);
+    setNotice(null);
+    setLastCandidates(null);
+    try {
+      const started = await kbPost<{ run_id: string; status: string }>(
+        `/instances/${instance.id}/sites/${site.id}/discover`,
+        {}
+      );
+      const runId = started.run_id;
+      setActiveRun(runId);
+
+      for (let attempt = 0; attempt < 600; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        const poll = await kbGet<{ run: any }>(
+          `/instances/${instance.id}/discovery-runs/${runId}`
+        );
+        const job = poll.run;
+        if (job.status === "running" || job.status === "queued") {
+          setNotice(
+            `Crawling “${site.name}”: ${job.chunks || 0} chunk(s), ${job.created || 0} new, ` +
+              `${job.remaining || 0} URL(s) queued…`
+          );
+          continue;
+        }
+
+        await load();
+        await onChanged();
+        setActiveRun(null);
+        setLastCandidates(job.created || 0);
+        const detail = (job.report?.errors || [])[0];
+        setNotice(
+          `Discovery ${job.outcome}` +
+            (job.created ? `: ${job.created} new candidate(s)` : "") +
+            (job.updated ? `, ${job.updated} updated` : "") +
+            (job.duplicates ? `, ${job.duplicates} unchanged` : "") +
+            (job.status === "interrupted" ? " — the process restarted during the run" : "") +
+            (detail ? `. ${detail}` : ".")
+        );
+        return;
+      }
+      setActiveRun(null);
+      setError("Discovery is still running; check the run log in a moment.");
+    } catch (err: any) {
+      setActiveRun(null);
+      setError(err.message);
+    }
+  };
+
+  const saveSite = async (siteId: string) => {
+    const patterns = siteDraft.patterns
+      .split(",")
+      .map((pattern) => pattern.trim())
+      .filter(Boolean);
+    await run(
+      () =>
+        kbPatch(`/instances/${instance.id}/sites/${siteId}`, {
+          name: siteDraft.name,
+          url: siteDraft.url,
+          discovery_mode: siteDraft.discovery_mode,
+          schedule: siteDraft.discovery_mode === "recurring" ? siteDraft.schedule || null : null,
+          scope: {
+            ...(patterns.length ? { url_patterns: patterns } : {}),
+            max_depth: siteDraft.scope_depth,
+            document_hosts: siteDraft.document_hosts
+              .split(",")
+              .map((h) => h.trim())
+              .filter(Boolean),
+          },
+          cf_access_client_id: siteDraft.cf_access_client_id || null,
+          cf_token_url: siteDraft.cf_token_url || null,
+          // Omitted when blank: the stored secret is kept, never echoed back.
+          ...(siteDraft.cf_access_client_secret
+            ? { cf_access_client_secret: siteDraft.cf_access_client_secret }
+            : {}),
+        }),
+      "Reference site updated."
+    );
+    setEditingSite(null);
+  };
+
+  const saveContent = async () => {
+    if (!editingContent) return;
+    const { docId, text, title } = editingContent;
+    await run(
+      () =>
+        kbPatch(`/instances/${instance.id}/documents/${docId}/content`, {
+          content_text: text,
+          title: title || undefined,
+        }),
+      "Source text saved as a new version. It must be re-ingested for the change to reach the graph."
+    );
+    setEditingContent(null);
+    setOpenContent((prev) => {
+      const next = { ...prev };
+      delete next[docId];
+      return next;
+    });
+  };
+
+  const decide = async (doc: Document, decision: "validated" | "rejected" | "candidate") => {
+    const why = decision === "rejected" ? window.prompt("Reason for rejection (kept in the registry history):", reason) : null;
+    if (decision === "rejected" && why === null) return;
+    await run(
+      () => kbPatch(`/instances/${instance.id}/documents/${doc.id}`, { decision, reason: why || undefined }),
+      `Document marked ${decision}.`
+    );
+  };
+
+  const bulk = async (decision: "validated" | "rejected") => {
+    if (selected.length === 0) {
+      setError("Select at least one candidate first.");
+      return;
+    }
+    const why = decision === "rejected" ? window.prompt("Reason for rejecting the selected documents:", reason) : null;
+    if (decision === "rejected" && why === null) return;
+    await run(
+      () =>
+        kbPost(`/instances/${instance.id}/documents/bulk`, {
+          document_ids: selected,
+          decision,
+          reason: why || undefined,
+        }),
+      `${selected.length} document(s) marked ${decision}.`
+    );
+    setSelected([]);
+  };
+
+  const toggleDoc = async (doc: Document) => {
+    if (openDoc === doc.id) {
+      setOpenDoc(null);
+      return;
+    }
+    setOpenDoc(doc.id);
+    if (!openContent[doc.id]) {
+      try {
+        const data = await kbGet<{ document: Document & { content_text?: string } }>(
+          `/instances/${instance.id}/documents/${doc.id}`
+        );
+        setOpenContent((prev) => ({ ...prev, [doc.id]: data.document }));
+      } catch (err: any) {
+        setError(err.message);
+      }
+    }
+  };
+
+  if (loading) return <div className="ds-skeleton" style={{ height: "10rem" }} />;
+
+  return (
+    <div>
+      {error && (
+        <div className="ds-alert ds-alert--danger">
+          <i className="fa-solid fa-triangle-exclamation" aria-hidden="true" />
+          <p className="ds-alert__body">{error}</p>
+        </div>
+      )}
+      {notice && (
+        <div className="ds-alert ds-alert--success">
+          <i className="fa-solid fa-circle-check" aria-hidden="true" />
+          <p className="ds-alert__body">{notice}</p>
+        </div>
+      )}
+
+      {lastCandidates !== null && lastCandidates > 0 && (
+        <div className="ds-alert ds-alert--info" role="status">
+          <i className="fa-solid fa-inbox" aria-hidden="true" />
+          <div style={{ flex: 1 }}>
+            <p className="ds-alert__title">
+              {lastCandidates} new document{lastCandidates === 1 ? "" : "s"} surfaced
+            </p>
+            <p className="ds-alert__body">
+              They are in the registry as <strong>candidates</strong>. Nothing is ingested until you
+              review and validate them.
+            </p>
+          </div>
+          {onGoToTab && (
+            <button type="button" className="ds-btn ds-btn--brand ds-btn--sm" onClick={() => onGoToTab("registry")}>
+              Review in registry
+            </button>
+          )}
+        </div>
+      )}
+
+      {view === "sites" && (
+        <>
+          <form className="ds-card" onSubmit={addSite}>
+            <div className="ds-card__header">
+              <h2 className="ds-card__title">Reference sites</h2>
+              <p className="ds-card__description">
+                Step one of the registry wizard: declare a trusted source. Discovery can run once or on a
+                recurring schedule; duplicates are detected by content hash, never by URL.
+              </p>
+              <p className="ds-field__hint" style={{ marginBottom: 0 }}>
+                Discovery only <em>proposes</em> documents. Everything it surfaces enters the registry as a{" "}
+                <strong>candidate</strong> and is never ingested automatically — validation is your decision,
+                on the Candidates tab.
+              </p>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(14rem, 1fr))", gap: "var(--space-2)" }}>
+              <div className="ds-field">
+                <label>Name</label>
+                <input value={siteForm.name} onChange={(e) => setSiteForm({ ...siteForm, name: e.target.value })} placeholder="UNHCR Operations" />
+              </div>
+              <div className="ds-field">
+                <label>URL</label>
+                <input value={siteForm.url} onChange={(e) => setSiteForm({ ...siteForm, url: e.target.value })} placeholder="https://…" required />
+              </div>
+              <div className="ds-field">
+                <label>Discovery mode</label>
+                <select value={siteForm.discovery_mode} onChange={(e) => setSiteForm({ ...siteForm, discovery_mode: e.target.value })}>
+                  <option value="one_shot">One-shot</option>
+                  <option value="recurring">Recurring</option>
+                </select>
+              </div>
+              <div className="ds-field">
+                <label>Schedule {siteForm.discovery_mode !== "recurring" && <span className="ds-field__hint">recurring only</span>}</label>
+                <select value={siteForm.schedule} onChange={(e) => setSiteForm({ ...siteForm, schedule: e.target.value })} disabled={siteForm.discovery_mode !== "recurring"}>
+                  <option value="">—</option>
+                  <option value="daily">Daily</option>
+                  <option value="weekly">Weekly</option>
+                  <option value="monthly">Monthly</option>
+                </select>
+              </div>
+              <div className="ds-field">
+                <label>URL patterns <span className="ds-field__hint">comma separated, optional</span></label>
+                <input value={siteForm.patterns} onChange={(e) => setSiteForm({ ...siteForm, patterns: e.target.value })} placeholder="*kenya*, /reports/*" />
+              </div>
+              <div className="ds-field">
+                <label>Crawl depth</label>
+                <select
+                  value={String(siteForm.scope_depth)}
+                  onChange={(e) => setSiteForm({ ...siteForm, scope_depth: Number(e.target.value) })}
+                >
+                  <option value="0">Seed page only</option>
+                  <option value="1">Seed + its links</option>
+                  <option value="2">Two levels deep (default)</option>
+                </select>
+                <span className="ds-field__hint">Sitemaps are always read, whatever the depth.</span>
+              </div>
+              <div className="ds-field">
+                <label>
+                  Document hosts <span className="ds-field__hint">optional, comma separated</span>
+                </label>
+                <input
+                  value={siteForm.document_hosts}
+                  onChange={(e) => setSiteForm({ ...siteForm, document_hosts: e.target.value })}
+                  placeholder="data.example.org, cdn.example.org"
+                />
+                <span className="ds-field__hint">
+                  Documents are collected from this site and its own subdomains automatically. Add any
+                  other host a PDF is served from — a CDN or data portal.
+                </span>
+              </div>
+            </div>
+
+            <details style={{ marginBottom: "var(--space-3)" }}>
+              <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+                Cloudflare Access <span className="ds-field__hint" style={{ display: "inline" }}>only if the site is protected</span>
+              </summary>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(14rem, 1fr))", gap: "var(--space-2)", marginTop: "var(--space-2)" }}>
+                <div className="ds-field">
+                  <label>Client ID</label>
+                  <input
+                    value={siteForm.cf_access_client_id}
+                    onChange={(e) => setSiteForm({ ...siteForm, cf_access_client_id: e.target.value })}
+                    placeholder="….access"
+                    autoComplete="off"
+                  />
+                </div>
+                <div className="ds-field">
+                  <label>Client secret</label>
+                  <input
+                    type="password"
+                    value={siteForm.cf_access_client_secret}
+                    onChange={(e) => setSiteForm({ ...siteForm, cf_access_client_secret: e.target.value })}
+                    placeholder="service token secret"
+                    autoComplete="new-password"
+                  />
+                </div>
+                <div className="ds-field">
+                  <label>Token URL <span className="ds-field__hint">optional, OAuth2</span></label>
+                  <input
+                    value={siteForm.cf_token_url}
+                    onChange={(e) => setSiteForm({ ...siteForm, cf_token_url: e.target.value })}
+                    placeholder="https://<team>.cloudflareaccess.com/cdn-cgi/access/cfaccess"
+                  />
+                </div>
+              </div>
+              <p className="ds-field__hint" style={{ marginTop: 0 }}>
+                Sent as a Cloudflare service token (<code>CF-Access-Client-Id</code> / <code>-Secret</code>). If a
+                token URL is set, an OAuth2 bearer token is also requested and sent. The secret is stored but never
+                returned.
+              </p>
+            </details>
+
+            <button type="submit" className="ds-btn ds-btn--primary" disabled={busy}>
+              <i className="fa-solid fa-plus" aria-hidden="true" /> Add site
+            </button>
+          </form>
+
+          <section className="ds-card">
+            <div className="ds-card__header">
+              <h2 className="ds-card__title">Declared sources</h2>
+              <p className="ds-card__description">Run discovery per site, refresh it, or remove the declaration. Removing a site keeps its documents.</p>
+            </div>
+            {sites.length === 0 ? (
+              <p className="ds-field__hint">No reference sites declared yet.</p>
+            ) : (
+              <div className="ds-table-wrap">
+                <table className="ds-table ds-table--stack">
+                  <thead>
+                    <tr><th scope="col">Site</th><th scope="col">Mode</th><th scope="col">Last discovery</th><th scope="col">Actions</th></tr>
+                  </thead>
+                  <tbody>
+                    {sites.map((site) => (
+                      <React.Fragment key={site.id}>
+                        <tr>
+                          <td data-label="Site">
+                            <strong>{site.name}</strong>
+                            <div className="ds-field__hint">{site.url}</div>
+                            {Array.isArray(site.scope?.url_patterns) && site.scope.url_patterns.length > 0 && (
+                              <div className="ds-field__hint">patterns: {site.scope.url_patterns.join(", ")}</div>
+                            )}
+                            {site.has_cloudflare_credentials && (
+                              <div className="ds-field__hint">
+                                <i className="fa-solid fa-lock" aria-hidden="true" /> Cloudflare Access configured
+                              </div>
+                            )}
+                          </td>
+                          <td data-label="Mode">
+                            <span className="ds-badge">{site.discovery_mode}</span>
+                            {site.schedule && <span className="ds-field__hint">{site.schedule}</span>}
+                          </td>
+                          <td data-label="Last discovery">
+                            {(() => {
+                              const siteRuns = runs.filter((item) => item.site_id === site.id);
+                              const latest = siteRuns[0];
+                              if (!latest) {
+                                return <span className="ds-field__hint">never</span>;
+                              }
+                              const meta = OUTCOME_LABEL[latest.outcome] || OUTCOME_LABEL.ok;
+                              return (
+                                <>
+                                  <div>{formatDate(latest.started_at)}</div>
+                                  <span className={`ds-badge ${meta.tone}`} title={meta.hint}>
+                                    {meta.text}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="ds-btn ds-btn--ghost ds-btn--sm"
+                                    aria-expanded={openRunLog === site.id}
+                                    onClick={() => setOpenRunLog(openRunLog === site.id ? null : site.id)}
+                                  >
+                                    Log ({siteRuns.length})
+                                  </button>
+                                </>
+                              );
+                            })()}
+                          </td>
+                          <td data-label="Actions">
+                            <div style={{ display: "flex", gap: "var(--space-1)", flexWrap: "wrap" }}>
+                              <button
+                                type="button"
+                                className="ds-btn ds-btn--secondary ds-btn--sm"
+                                onClick={() => startDiscovery(site)}
+                                disabled={busy || activeRun !== null}
+                              >
+                                {activeRun ? "Crawling…" : "Refresh discovery"}
+                              </button>
+                              <button
+                                type="button"
+                                className="ds-btn ds-btn--ghost ds-btn--sm"
+                                aria-expanded={editingSite === site.id}
+                                onClick={() => {
+                                  if (editingSite === site.id) {
+                                    setEditingSite(null);
+                                    return;
+                                  }
+                                  setEditingSite(site.id);
+                                  setSiteDraft({
+                                    name: site.name,
+                                    url: site.url,
+                                    discovery_mode: site.discovery_mode,
+                                    schedule: site.schedule ?? "",
+                                    patterns: (site.scope?.url_patterns || []).join(", "),
+                                    scope_depth: Number(site.scope?.max_depth ?? 2),
+                                    document_hosts: (site.scope?.document_hosts || []).join(", "),
+                                    cf_access_client_id: site.cf_access_client_id || "",
+                                    cf_access_client_secret: "",
+                                    cf_token_url: site.cf_token_url || "",
+                                  });
+                                }}
+                              >
+                                {editingSite === site.id ? "Close" : "Edit"}
+                              </button>
+                              <button
+                                type="button"
+                                className="ds-btn ds-btn--danger ds-btn--sm"
+                                onClick={() => run(() => kbDelete(`/instances/${instance.id}/sites/${site.id}`), "Site removed.")}
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                        {openRunLog === site.id && (() => {
+                          const siteRuns = runs.filter((item) => item.site_id === site.id);
+                          return (
+                            <tr>
+                              <td colSpan={4}>
+                                <div style={{ padding: "var(--space-2) 0" }}>
+                                  <p className="ds-field__hint" style={{ marginTop: 0 }}>
+                                    Every discovery attempt is recorded, including the ones that surfaced
+                                    nothing — that is how a silent failure is told apart from a quiet week.
+                                  </p>
+                                  {siteRuns.length === 0 ? (
+                                    <p className="ds-field__hint">No runs recorded yet.</p>
+                                  ) : (
+                                    <div className="ds-table-wrap">
+                                      <table className="ds-table ds-table--stack">
+                                        <thead>
+                                          <tr>
+                                            <th scope="col">When</th>
+                                            <th scope="col">Trigger</th>
+                                            <th scope="col">Outcome</th>
+                                            <th scope="col">Found</th>
+                                            <th scope="col">Details</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody>
+                                          {siteRuns.slice(0, 8).map((item) => {
+                                            const meta = OUTCOME_LABEL[item.outcome] || OUTCOME_LABEL.ok;
+                                            const report = item.report || {};
+                                            const detail = [
+                                              `${item.fetched} fetched`,
+                                              item.chunks ? `${item.chunks} chunk(s)` : null,
+                                              item.status === "running" && item.remaining
+                                                ? `${item.remaining} URL(s) queued`
+                                                : null,
+                                              report.seed_status ? `seed HTTP ${report.seed_status}` : null,
+                                              report.links_found != null ? `${report.links_found} links` : null,
+                                              report.sitemap_urls ? `${report.sitemap_urls} sitemap URL(s)` : null,
+                                              report.document_candidates != null
+                                                ? `${report.document_candidates} document(s)`
+                                                : null,
+                                              report.documents_queued != null
+                                                ? `${report.documents_queued} queued`
+                                                : null,
+                                              item.blocked ? `${item.blocked} blocked` : null,
+                                              item.robots_denied ? `${item.robots_denied} robots-denied` : null,
+                                              report.offsite_redirects
+                                                ? `${report.offsite_redirects} off-site redirect(s) skipped`
+                                                : null,
+                                              report.offsite_documents_skipped
+                                                ? `${report.offsite_documents_skipped} document(s) on other hosts`
+                                                : null,
+                                              item.duration_ms ? `${item.duration_ms} ms` : null,
+                                            ]
+                                              .filter(Boolean)
+                                              .join(" · ");
+                                            const redirect = report.redirect_off_site;
+                                            const firstError = (report.errors || [])[0];
+                                            return (
+                                              <tr key={item.id}>
+                                                <td data-label="When">{formatDate(item.started_at)}</td>
+                                                <td data-label="Trigger">{item.trigger}</td>
+                                                <td data-label="Outcome">
+                                                  <span className={`ds-badge ${meta.tone}`}>{meta.text}</span>
+                                                  {item.status === "running" && (
+                                                    <span className="ds-badge ds-badge--info" style={{ marginLeft: "var(--space-1)" }}>
+                                                      running
+                                                    </span>
+                                                  )}
+                                                  {item.status === "interrupted" && (
+                                                    <span className="ds-badge ds-badge--danger" style={{ marginLeft: "var(--space-1)" }}>
+                                                      interrupted
+                                                    </span>
+                                                  )}
+                                                  <div className="ds-field__hint">{meta.hint}</div>
+                                                </td>
+                                                <td data-label="Found">
+                                                  {item.created} new · {item.updated} updated · {item.duplicates} unchanged
+                                                </td>
+                                                <td data-label="Details">
+                                                  <span className="ds-field__hint">{detail || "—"}</span>
+                                                  {redirect && (
+                                                    <div className="ds-field__hint">
+                                                      declared <code>{redirect.from}</code> → resolved to{" "}
+                                                      <code>{redirect.to}</code>
+                                                    </div>
+                                                  )}
+                                                  {firstError && (
+                                                    <div className="ds-field__hint" style={{ color: "var(--color-danger)" }}>
+                                                      {firstError}
+                                                    </div>
+                                                  )}
+                                                </td>
+                                              </tr>
+                                            );
+                                          })}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })()}
+
+                        {editingSite === site.id && (
+                          <tr>
+                            <td colSpan={4}>
+                              <form
+                                onSubmit={async (event) => {
+                                  event.preventDefault();
+                                  await saveSite(site.id);
+                                }}
+                                style={{ padding: "var(--space-2) 0" }}
+                                aria-label={`Edit ${site.name}`}
+                              >
+                                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(14rem, 1fr))", gap: "var(--space-2)" }}>
+                                  <div className="ds-field">
+                                    <label>Name</label>
+                                    <input value={siteDraft.name} onChange={(e) => setSiteDraft({ ...siteDraft, name: e.target.value })} />
+                                  </div>
+                                  <div className="ds-field">
+                                    <label>URL</label>
+                                    <input value={siteDraft.url} onChange={(e) => setSiteDraft({ ...siteDraft, url: e.target.value })} required />
+                                  </div>
+                                  <div className="ds-field">
+                                    <label>Discovery mode</label>
+                                    <select value={siteDraft.discovery_mode} onChange={(e) => setSiteDraft({ ...siteDraft, discovery_mode: e.target.value })}>
+                                      <option value="one_shot">One-shot</option>
+                                      <option value="recurring">Recurring</option>
+                                    </select>
+                                  </div>
+                                  <div className="ds-field">
+                                    <label>Schedule</label>
+                                    <select
+                                      value={siteDraft.schedule}
+                                      onChange={(e) => setSiteDraft({ ...siteDraft, schedule: e.target.value })}
+                                      disabled={siteDraft.discovery_mode !== "recurring"}
+                                    >
+                                      <option value="">—</option>
+                                      <option value="daily">Daily</option>
+                                      <option value="weekly">Weekly</option>
+                                      <option value="monthly">Monthly</option>
+                                    </select>
+                                  </div>
+                                  <div className="ds-field">
+                                    <label>URL patterns</label>
+                                    <input value={siteDraft.patterns} onChange={(e) => setSiteDraft({ ...siteDraft, patterns: e.target.value })} placeholder="*kenya*, /reports/*" />
+                                  </div>
+                                  <div className="ds-field">
+                                    <label>Document hosts</label>
+                                    <input
+                                      value={siteDraft.document_hosts}
+                                      onChange={(e) => setSiteDraft({ ...siteDraft, document_hosts: e.target.value })}
+                                      placeholder="optional, comma separated"
+                                    />
+                                  </div>
+                                  <div className="ds-field">
+                                    <label>Crawl depth</label>
+                                    <select
+                                      value={String(siteDraft.scope_depth)}
+                                      onChange={(e) => setSiteDraft({ ...siteDraft, scope_depth: Number(e.target.value) })}
+                                    >
+                                      <option value="0">Seed page only</option>
+                                      <option value="1">Seed + its links</option>
+                                      <option value="2">Two levels deep</option>
+                                    </select>
+                                  </div>
+                                  <div className="ds-field">
+                                    <label>
+                                      Cloudflare client ID{" "}
+                                      {site.has_cloudflare_credentials && <span className="ds-badge ds-badge--success">configured</span>}
+                                    </label>
+                                    <input
+                                      value={siteDraft.cf_access_client_id}
+                                      onChange={(e) => setSiteDraft({ ...siteDraft, cf_access_client_id: e.target.value })}
+                                      placeholder="optional"
+                                      autoComplete="off"
+                                    />
+                                  </div>
+                                  <div className="ds-field">
+                                    <label>Cloudflare client secret</label>
+                                    <input
+                                      type="password"
+                                      value={siteDraft.cf_access_client_secret}
+                                      onChange={(e) => setSiteDraft({ ...siteDraft, cf_access_client_secret: e.target.value })}
+                                      placeholder={site.has_cloudflare_credentials ? "•••••• set — leave blank to keep" : "optional"}
+                                      autoComplete="new-password"
+                                    />
+                                  </div>
+                                  <div className="ds-field">
+                                    <label>Cloudflare token URL</label>
+                                    <input
+                                      value={siteDraft.cf_token_url}
+                                      onChange={(e) => setSiteDraft({ ...siteDraft, cf_token_url: e.target.value })}
+                                      placeholder="optional"
+                                    />
+                                  </div>
+                                </div>
+                                <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap" }}>
+                                  <button type="submit" className="ds-btn ds-btn--primary ds-btn--sm" disabled={busy}>
+                                    {busy ? "Saving…" : "Save site"}
+                                  </button>
+                                  <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => setEditingSite(null)}>
+                                    Cancel
+                                  </button>
+                                </div>
+                                <p className="ds-field__hint" style={{ marginBottom: 0 }}>
+                                  Editing keeps the link to every document already discovered here; removing and
+                                  re-adding the site would not.
+                                </p>
+                              </form>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </>
+      )}
+
+      {view !== "sites" && (
+      <section className="ds-card">
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)", justifyContent: "space-between", alignItems: "flex-start" }}>
+          <div>
+            <h2 className="ds-card__title">{view === "candidates" ? "Candidate validation" : "Document registry"}</h2>
+            <p className="ds-card__description">
+              {view === "candidates"
+                ? "Review discovered documents and decide what enters the registry. Rejected documents stay in history and are excluded from ingestion."
+                : "Every discovered document with its lifecycle status, content hash, provenance and version."}
+            </p>
+          </div>
+          <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap" }}>
+            {view === "candidates" && (
+              <>
+                <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => bulk("validated")} disabled={busy}>
+                  Validate selected
+                </button>
+                <button type="button" className="ds-btn ds-btn--danger ds-btn--sm" onClick={() => bulk("rejected")} disabled={busy}>
+                  Reject selected
+                </button>
+                <button
+                  type="button"
+                  className="ds-btn ds-btn--secondary ds-btn--sm"
+                  disabled={busy || sites.length === 0}
+                  onClick={() =>
+                    run(async () => {
+                      let created = 0;
+                      let updated = 0;
+                      let duplicates = 0;
+                      for (const site of sites) {
+                        const result = await kbPost<any>(
+                          `/instances/${instance.id}/sites/${site.id}/discover`,
+                          {}
+                        );
+                        created += result.created || 0;
+                        updated += result.updated || 0;
+                        duplicates += result.duplicates || 0;
+                      }
+                      return `Discovery across ${sites.length} site(s): ${created} new, ${updated} updated, ${duplicates} unchanged.`;
+                    })
+                  }
+                >
+                  {busy ? "Fetching…" : "Refresh all sites"}
+                </button>
+                <button
+                  type="button"
+                  className="ds-btn ds-btn--brand ds-btn--sm"
+                  onClick={() =>
+                    run(async () => {
+                      const result = await kbPost<any>(`/instances/${instance.id}/pipeline`, {});
+                      return `Pipeline finished: ${result.ingestion?.ingested ?? 0} ingested, ${result.indexing?.indexed ?? 0} indexed, ${result.suggestions_created?.length ?? 0} suggestion(s) created.`;
+                    })
+                  }
+                  disabled={busy}
+                >
+                  Run ingestion + indexing
+                </button>
+              </>
+            )}
+            <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Filter by status">
+              {STATUS_FILTERS.map((status) => <option key={status} value={status}>{status === "all" ? "All statuses" : status}</option>)}
+            </select>
+          </div>
+        </div>
+
+        <div className="ds-tabs" style={{ marginTop: "var(--space-3)" }}>
+          {STATUS_FILTERS.map((status) => {
+            const count = status === "all" ? documents.length : documents.filter((d) => d.status === status).length;
+            return (
+              <button key={status} type="button" className="ds-tab" aria-selected={statusFilter === status} onClick={() => setStatusFilter(status)}>
+                {status} <span className="ds-badge">{count}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {filtered.length === 0 ? (
+          <p className="ds-field__hint" style={{ marginTop: "var(--space-3)" }}>No documents with this status.</p>
+        ) : (
+          <div className="ds-table-wrap" style={{ marginTop: "var(--space-3)" }}>
+            <table className="ds-table ds-table--stack">
+              <thead>
+                <tr>
+                  {view === "candidates" && <th scope="col" aria-label="Select" />}
+                  <th scope="col">Document</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Hash</th>
+                  <th scope="col">Published</th>
+                  <th scope="col">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filtered.map((doc) => (
+                  <React.Fragment key={doc.id}>
+                    <tr>
+                      {view === "candidates" && (
+                        <td>
+                          {doc.status === "candidate" ? (
+                            <input
+                              type="checkbox"
+                              checked={selected.includes(doc.id)}
+                              onChange={(e) =>
+                                setSelected((prev) => (e.target.checked ? [...prev, doc.id] : prev.filter((id) => id !== doc.id)))
+                              }
+                              aria-label={`Select ${doc.title}`}
+                            />
+                          ) : null}
+                        </td>
+                      )}
+                      <td data-label="Document">
+                        <strong>{doc.title}</strong>
+                        {doc.snippet && (
+                          <div style={{ color: "var(--color-text-secondary)", marginTop: "2px" }}>
+                            {doc.snippet.length > 220 ? `${doc.snippet.slice(0, 220)}…` : doc.snippet}
+                          </div>
+                        )}
+                        <div className="ds-field__hint">
+                          {doc.content_type} · v{doc.version} · {doc.canonical_url}
+                        </div>
+                        <div className="ds-field__hint">
+                          {(doc.crawl_metadata?.kind === "binary"
+                            ? `${Math.round((doc.crawl_metadata?.bytes || 0) / 1024)} KB`
+                            : doc.crawl_metadata?.bytes
+                            ? `${Math.round(doc.crawl_metadata.bytes / 1024)} KB page`
+                            : "—")}
+                          {doc.crawl_metadata?.language ? ` · ${doc.crawl_metadata.language}` : ""}
+                          {doc.crawl_metadata?.extraction_note ? ` · ${doc.crawl_metadata.extraction_note}` : ""}
+                          {doc.crawl_metadata?.fetched_at ? ` · fetched ${formatDate(doc.crawl_metadata.fetched_at)}` : ""}
+                        </div>
+                      </td>
+                      <td data-label="Status">
+                        <span className={`ds-badge ${statusTone(doc.status)}`}>{doc.status}</span>
+                      </td>
+                      <td data-label="Hash"><code>{shortHash(doc.content_hash)}</code></td>
+                      <td data-label="Published">{formatDate(doc.publication_date)}</td>
+                      <td data-label="Actions">
+                        <div style={{ display: "flex", gap: "var(--space-1)", flexWrap: "wrap" }}>
+                          <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => toggleDoc(doc)}>
+                            {openDoc === doc.id ? "Hide" : "Preview"}
+                          </button>
+                          {doc.status !== "validated" && doc.status !== "ingested" && (
+                            <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => decide(doc, "validated")} disabled={busy}>
+                              Validate
+                            </button>
+                          )}
+                          {doc.status !== "rejected" && (
+                            <button type="button" className="ds-btn ds-btn--danger ds-btn--sm" onClick={() => decide(doc, "rejected")} disabled={busy}>
+                              Reject
+                            </button>
+                          )}
+                          {doc.status !== "candidate" && doc.status !== "ingested" && (
+                            <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => decide(doc, "candidate")} disabled={busy}>
+                              Re-open
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                    {openDoc === doc.id && (
+                      <tr>
+                        <td colSpan={view === "candidates" ? 6 : 5}>
+                          <div style={{ padding: "var(--space-2)" }}>
+                            <p style={{ marginTop: 0 }}>{doc.snippet || "No snippet."}</p>
+                            {doc.status === "rejected" && doc.rejection_reason && (
+                              <p className="ds-field__hint">Rejection reason: {doc.rejection_reason}</p>
+                            )}
+                            {doc.crawl_metadata?.indexed && <span className="ds-badge ds-badge--success">indexed</span>}{" "}
+                            {doc.crawl_metadata?.chunks != null && <span className="ds-badge">{doc.crawl_metadata.chunks} chunks</span>}{" "}
+                            {doc.crawl_metadata?.embedded != null && <span className="ds-badge">{doc.crawl_metadata.embedded} embedded</span>}
+                            {doc.crawl_metadata?.diff && (
+                              <details style={{ marginTop: "var(--space-2)" }}>
+                                <summary style={{ cursor: "pointer" }}>Diff against the previous version</summary>
+                                <pre style={{ whiteSpace: "pre-wrap", fontSize: "var(--text-caption)" }}>{doc.crawl_metadata.diff}</pre>
+                              </details>
+                            )}
+                            {openContent[doc.id]?.content_text && editingContent?.docId !== doc.id && (
+                              <details style={{ marginTop: "var(--space-2)" }}>
+                                <summary style={{ cursor: "pointer" }}>Extracted content</summary>
+                                <pre style={{ whiteSpace: "pre-wrap", maxHeight: "16rem", overflow: "auto", fontSize: "var(--text-caption)" }}>
+                                  {openContent[doc.id].content_text}
+                                </pre>
+                              </details>
+                            )}
+
+                            <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap", marginTop: "var(--space-2)" }}>
+                              {editingContent?.docId === doc.id ? (
+                                <>
+                                  <button type="button" className="ds-btn ds-btn--primary ds-btn--sm" onClick={saveContent} disabled={busy}>
+                                    {busy ? "Saving…" : "Save as new version"}
+                                  </button>
+                                  <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => setEditingContent(null)}>
+                                    Cancel
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="ds-btn ds-btn--secondary ds-btn--sm"
+                                    onClick={() =>
+                                      setEditingContent({
+                                        docId: doc.id,
+                                        title: doc.title,
+                                        text: openContent[doc.id]?.content_text || doc.snippet || "",
+                                      })
+                                    }
+                                  >
+                                    <i className="fa-solid fa-pen" aria-hidden="true" /> Edit source text
+                                  </button>
+                                  {(doc.status === "validated" || doc.status === "ingested" || doc.status === "stale") && (
+                                    <button
+                                      type="button"
+                                      className="ds-btn ds-btn--brand ds-btn--sm"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        run(
+                                          () => kbPost(`/instances/${instance.id}/documents/${doc.id}/ingest`, {}),
+                                          "Document re-ingested and re-indexed."
+                                        )
+                                      }
+                                    >
+                                      Re-ingest &amp; re-index
+                                    </button>
+                                  )}
+                                </>
+                              )}
+                            </div>
+
+                            {editingContent?.docId === doc.id && (
+                              <div style={{ marginTop: "var(--space-2)" }}>
+                                <p className="ds-field__hint" style={{ marginTop: 0 }}>
+                                  Editing the text is editing the source of every fact derived from this document.
+                                  Saving creates version {doc.version + 1} and replaces the stored chunks.{" "}
+                                  {doc.status === "rejected" || doc.status === "failed" ? (
+                                    <>
+                                      Because this document was <strong>{doc.status}</strong>, saving re-opens it as{" "}
+                                      <strong>candidate</strong>: it returns to the review queue instead of going
+                                      straight to ingestion.
+                                    </>
+                                  ) : (
+                                    <>
+                                      It stays <strong>validated</strong>, so the next ingest re-reads it.
+                                    </>
+                                  )}
+                                </p>
+                                {doc.status === "rejected" && doc.rejection_reason && (
+                                  <p className="ds-field__hint" style={{ marginTop: 0 }}>
+                                    Previous rejection reason (kept as history): {doc.rejection_reason}
+                                  </p>
+                                )}
+                                <div className="ds-field">
+                                  <label htmlFor={`doc-title-${doc.id}`}>Title</label>
+                                  <input
+                                    id={`doc-title-${doc.id}`}
+                                    value={editingContent.title}
+                                    onChange={(e) => setEditingContent({ ...editingContent, title: e.target.value })}
+                                  />
+                                </div>
+                                <div className="ds-field">
+                                  <label htmlFor={`doc-body-${doc.id}`}>Source text</label>
+                                  <textarea
+                                    id={`doc-body-${doc.id}`}
+                                    rows={16}
+                                    value={editingContent.text}
+                                    onChange={(e) => setEditingContent({ ...editingContent, text: e.target.value })}
+                                    style={{ width: "100%", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" }}
+                                  />
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </React.Fragment>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+      )}
+    </div>
+  );
+}

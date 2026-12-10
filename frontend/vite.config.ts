@@ -6,10 +6,17 @@ export default defineConfig({
   plugins: [react()],
   root: '.',
   base: '/',
+  resolve: {
+    alias: {
+      '@': resolve(__dirname, 'src'),
+    },
+  },
   build: {
     outDir: 'dist',
     emptyOutDir: true,
-    sourcemap: true,
+    // No source maps in the shipped bundle: they leak source to anyone who
+    // opens devtools, and the deployment is internet-facing.
+    sourcemap: false,
     rollupOptions: {
       input: {
         main: resolve(__dirname, 'index.html'),

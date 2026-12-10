@@ -1,0 +1,629 @@
+/* ==========================================================================
+   Parcimonie Design System — components
+   Class contract used by src/components/ui/* and by pages. Square corners,
+   hairline borders, one overlay shadow. States: default/hover/focus/active/
+   disabled/loading all defined.
+   ========================================================================== */
+
+/* ---- Button ------------------------------------------------------------- */
+.ds-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-height: var(--control-height);   /* 44px touch target */
+  padding: 0 var(--space-4);
+  font-family: inherit;
+  font-size: var(--text-body);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.2;
+  border-radius: var(--radius);
+  border: var(--border-width) solid transparent;
+  cursor: pointer;
+  text-decoration: none;
+  transition: background-color var(--dur-hover) var(--ease-out),
+              border-color var(--dur-hover) var(--ease-out),
+              color var(--dur-hover) var(--ease-out);
+}
+
+.ds-btn--lg { min-height: var(--control-height-lg); padding: 0 var(--space-5); font-size: var(--text-lead); }
+.ds-btn--sm { min-height: 2rem; padding: 0 var(--space-3); }
+.ds-btn--block { width: 100%; }
+
+.ds-btn--primary {
+  background: var(--color-primary);
+  color: var(--color-primary-contrast);
+  border-color: var(--color-primary);
+}
+.ds-btn--primary:hover { background: var(--color-primary-hover); border-color: var(--color-primary-hover); }
+
+.ds-btn--secondary {
+  background: var(--color-bg);
+  color: var(--color-text-primary);
+  border-color: var(--color-border-strong);
+}
+.ds-btn--secondary:hover { background: var(--color-surface); }
+
+.ds-btn--brand {
+  background: var(--color-brand);
+  color: var(--color-brand-contrast);
+  border-color: var(--color-brand);
+}
+.ds-btn--brand:hover { background: var(--color-brand-hover); border-color: var(--color-brand-hover); }
+
+.ds-btn--ghost {
+  background: transparent;
+  color: var(--color-text-primary);
+  border-color: transparent;
+}
+.ds-btn--ghost:hover { background: var(--color-surface); }
+
+.ds-btn--danger {
+  background: var(--color-bg);
+  color: var(--color-danger);
+  border-color: var(--color-danger);
+}
+.ds-btn--danger:hover { background: var(--color-danger); color: #fff; }
+
+.ds-btn:active { transform: translateY(1px); }
+.ds-btn:disabled,
+.ds-btn[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+}
+
+/* ---- Card --------------------------------------------------------------- */
+.ds-card {
+  background: var(--color-surface-raised);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius);
+  padding: var(--space-4);
+  margin-bottom: var(--space-4);
+}
+.ds-card__header { margin-bottom: var(--space-3); }
+.ds-card__title { margin: 0; font-size: var(--text-h4); font-weight: var(--font-weight-semibold); }
+.ds-card__description { margin: var(--space-1) 0 0; color: var(--color-text-secondary); }
+
+/* ---- Badge (always text; colour is never the only signal) ---------------- */
+.ds-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 0.15rem var(--space-2);
+  font-size: var(--text-caption);
+  font-weight: var(--font-weight-semibold);
+  border: var(--border-width) solid var(--color-border-strong);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+  color: var(--color-text-primary);
+}
+.ds-badge--success { color: var(--color-success); background: var(--color-success-bg); border-color: var(--color-success); }
+.ds-badge--warning { color: var(--color-warning); background: var(--color-warning-bg); border-color: var(--color-warning); }
+.ds-badge--danger  { color: var(--color-danger);  background: var(--color-danger-bg);  border-color: var(--color-danger); }
+.ds-badge--info    { color: var(--color-info);    background: var(--color-info-bg);    border-color: var(--color-info); }
+
+/* ---- Alert (icon + text required in markup) ----------------------------- */
+.ds-alert {
+  display: flex;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: var(--border-width) solid var(--color-border-strong);
+  border-left-width: 4px;
+  border-radius: var(--radius);
+  background: var(--color-surface);
+  margin-bottom: var(--space-3);
+}
+.ds-alert__title { font-weight: var(--font-weight-semibold); margin: 0 0 var(--space-1); }
+.ds-alert__body { margin: 0; color: var(--color-text-secondary); }
+.ds-alert--success { border-left-color: var(--color-success); background: var(--color-success-bg); }
+.ds-alert--warning { border-left-color: var(--color-warning); background: var(--color-warning-bg); }
+.ds-alert--danger  { border-left-color: var(--color-danger);  background: var(--color-danger-bg); }
+.ds-alert--info    { border-left-color: var(--color-info);    background: var(--color-info-bg); }
+
+/* ---- Tabs --------------------------------------------------------------- */
+.ds-tabs { border-bottom: var(--border-width) solid var(--color-border); display: flex; gap: var(--space-1); overflow-x: auto; }
+.ds-tab {
+  appearance: none;
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: var(--space-2) var(--space-3);
+  min-height: var(--control-height);
+  font: inherit;
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ds-tab[aria-selected="true"] { color: var(--color-text-primary); border-bottom-color: var(--color-brand); }
+.ds-tab:hover { color: var(--color-text-primary); }
+
+/* ---- Empty state -------------------------------------------------------- */
+.ds-empty {
+  text-align: center;
+  padding: var(--space-6) var(--space-3);
+  border: 1px dashed var(--color-border-strong);
+  border-radius: var(--radius);
+  color: var(--color-text-secondary);
+}
+.ds-empty .fa-solid, .ds-empty .fa-regular { font-size: 1.5rem; margin-bottom: var(--space-2); color: var(--color-text-muted); }
+
+/* ---- Table: card-stack on small screens --------------------------------- */
+.ds-table-wrap { overflow-x: auto; }
+.ds-table { width: 100%; }
+
+@media (max-width: 639px) {
+  .ds-table--stack thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .ds-table--stack tr {
+    display: block;
+    border: var(--border-width) solid var(--color-border);
+    margin-bottom: var(--space-2);
+    padding: var(--space-2);
+  }
+  .ds-table--stack td {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--space-3);
+    border: none;
+    padding: var(--space-1) 0;
+  }
+  .ds-table--stack td::before {
+    content: attr(data-label);
+    font-weight: var(--font-weight-semibold);
+    color: var(--color-text-secondary);
+  }
+}
+
+/* ---- Dialog / modal (bottom sheet on mobile) ---------------------------- */
+.ds-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  z-index: 50;
+  animation: ds-fade var(--dur-small) var(--ease-out);
+}
+@media (min-width: 640px) { .ds-overlay { align-items: center; } }
+
+.ds-modal {
+  background: var(--color-surface-raised);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-overlay);
+  width: 100%;
+  max-width: 32rem;
+  max-height: 90vh;
+  overflow-y: auto;
+  padding: var(--space-4);
+  animation: ds-slide var(--dur-page) var(--ease-out);
+}
+@media (max-width: 639px) {
+  .ds-modal { max-height: 85vh; border-bottom: none; }
+}
+
+@keyframes ds-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes ds-slide { from { transform: translateY(1rem); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+
+/* ---- Skeleton loader ---------------------------------------------------- */
+.ds-skeleton {
+  background: var(--color-surface);
+  border-radius: var(--radius);
+  animation: ds-pulse 1.4s ease-in-out infinite;
+}
+@keyframes ds-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.6; } }
+
+/* ---- Form field --------------------------------------------------------- */
+.ds-field { margin-bottom: var(--space-3); }
+.ds-field__hint { display: block; color: var(--color-text-muted); font-size: var(--text-caption); margin-top: var(--space-1); }
+.ds-field__error { display: block; color: var(--color-danger); font-size: var(--text-caption); margin-top: var(--space-1); }
+
+/* ---- Status dot: never colour alone; callers pair with text -------------- */
+.ds-status { display: inline-flex; align-items: center; gap: var(--space-1); }
+.ds-status::before {
+  content: "";
+  width: 0.6rem; height: 0.6rem;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+}
+
+/* ---- Navbar ------------------------------------------------------------- */
+.ds-nav {
+  background: var(--color-surface-raised);
+  border-bottom: var(--border-width) solid var(--color-border);
+  position: sticky;
+  top: 0;
+  z-index: 40;
+}
+.ds-nav__bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  max-width: var(--container-max);
+  margin: 0 auto;
+  padding: var(--space-2) var(--space-3);
+  min-height: 3.5rem;
+}
+.ds-nav__brand { display: inline-flex; align-items: center; text-decoration: none; }
+.ds-nav__logo { height: 1.75rem; width: auto; }
+
+.ds-nav__links { display: none; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
+.ds-nav__link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
+  padding: 0 var(--space-2);
+  color: var(--color-text-secondary);
+  text-decoration: none;
+  font-weight: var(--font-weight-semibold);
+  border-bottom: 2px solid transparent;
+}
+.ds-nav__link:hover { color: var(--color-text-primary); }
+.ds-nav__link[aria-current="page"] {
+  color: var(--color-text-primary);
+  border-bottom-color: var(--color-brand);
+}
+
+.ds-nav__actions { margin-left: auto; display: flex; align-items: center; gap: var(--space-2); }
+.ds-nav__settings { display: flex; align-items: center; gap: var(--space-2); }
+
+.ds-nav__toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--control-height);
+  min-height: var(--control-height);
+  background: transparent;
+  border: var(--border-width) solid var(--color-border-strong);
+  border-radius: var(--radius);
+  color: var(--color-text-primary);
+  font-size: 1.125rem;
+  cursor: pointer;
+}
+
+.ds-nav__panel {
+  display: flex;
+  flex-direction: column;
+  border-top: var(--border-width) solid var(--color-border);
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-surface-raised);
+}
+.ds-nav__panel-link {
+  display: flex;
+  align-items: center;
+  min-height: var(--control-height);
+  padding: 0 var(--space-2);
+  color: var(--color-text-primary);
+  text-decoration: none;
+  font-weight: var(--font-weight-semibold);
+  border-bottom: var(--border-width) solid var(--color-border);
+}
+.ds-nav__panel-link[aria-current="page"] { color: var(--color-brand); }
+
+@media (min-width: 768px) {
+  .ds-nav__links { display: flex; }
+  .ds-nav__toggle { display: none; }
+  .ds-nav__panel { display: none; }
+}
+@media (max-width: 767px) {
+  .ds-nav__hide-sm { display: none; }
+  .ds-theme-toggle__label { display: none; }
+}
+
+/* ---- Language switcher -------------------------------------------------- */
+.ds-lang {
+  display: inline-flex;
+  border: var(--border-width) solid var(--color-border-strong);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.ds-lang__btn {
+  appearance: none;
+  background: transparent;
+  border: none;
+  min-height: 2rem;
+  min-width: 2.5rem;
+  padding: 0 var(--space-2);
+  font: inherit;
+  font-size: var(--text-caption);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+.ds-lang__btn[aria-pressed="true"] {
+  background: var(--color-primary);
+  color: var(--color-primary-contrast);
+}
+
+/* ---- Navbar: keep one row; collapse to hamburger until there is room ------ */
+.ds-nav__bar { flex-wrap: nowrap; }
+.ds-nav__actions .ds-btn,
+.ds-nav__actions a.ds-btn { white-space: nowrap; }
+@media (max-width: 1279px) {
+  .ds-nav__links { display: none; }
+  .ds-nav__toggle { display: inline-flex; }
+  .ds-nav__panel { display: flex; }
+}
+@media (min-width: 1280px) {
+  .ds-nav__links { display: flex; gap: 0; flex-wrap: nowrap; }
+  .ds-nav__link { padding: 0 0.6rem; white-space: nowrap; }
+  .ds-nav__toggle, .ds-nav__panel { display: none; }
+}
+
+/* ---- Touch targets: 44px minimum (spec §2) ------------------------------ */
+.ds-btn--sm { min-height: var(--control-height); }
+.ds-lang__btn { min-height: var(--control-height); min-width: var(--control-height); }
+
+/* ---- Knowledge Base Builder split pane (cards list + page) -------------- */
+/* ---- Knowledge-base split pane (cards list + page) --------------
+   Collapsible: with the list hidden the page gets the full column, which is
+   what makes a 12-section card readable. The list is a navigator, not content;
+   it should not permanently cost a third of the width. */
+.kb-split {
+  display: grid;
+  grid-template-columns: minmax(14rem, 16rem) minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: start;
+}
+.kb-split--list-hidden { grid-template-columns: minmax(0, 1fr); }
+/* The card column is its own container so section headers wrap sensibly. */
+.kb-split > div { container-type: inline-size; container-name: kbcard; }
+.kb-split__aside { position: sticky; top: var(--space-3); }
+@media (max-width: 900px) {
+  .kb-split, .kb-split--list-hidden { grid-template-columns: 1fr; }
+  .kb-split__aside { position: static; }
+}
+
+/* ---- Container-aware stacking ------------------------------------------
+   ``ds-table--stack`` collapses to cards below a *viewport* width. Inside a
+   workspace pane the viewport is wide while the column is not, so a five-column
+   table stayed a five-column table in ~440px and became unreadable. These rules
+   key off the column itself. */
+.kb-workspace__content { container-type: inline-size; container-name: kbcontent; }
+
+@container kbcontent (max-width: 46rem) {
+  .ds-table--stack thead {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0);
+  }
+  .ds-table--stack tr {
+    display: block;
+    border: var(--border-width) solid var(--color-border);
+    margin-bottom: var(--space-2);
+    padding: var(--space-2);
+  }
+  .ds-table--stack td {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--space-3);
+    border: none;
+    padding: var(--space-1) 0;
+  }
+  .ds-table--stack td::before {
+    content: attr(data-label);
+    font-weight: var(--font-weight-semibold);
+    color: var(--color-text-secondary);
+  }
+}
+
+/* Two-up field grids inside a narrow pane become one column. */
+@container kbcontent (max-width: 34rem) {
+  .kb-workspace__content .kb-two-up { grid-template-columns: 1fr !important; }
+}
+
+/* ---- Pane toggles and the reading measure ------------------------------- */
+.kb-pane-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  min-height: 2rem;
+  padding: 0 var(--space-2);
+  background: var(--color-surface-raised);
+  border: var(--border-width) solid var(--color-border-strong);
+  border-radius: var(--radius);
+  font: inherit;
+  font-size: var(--text-caption);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+.kb-pane-toggle:hover { color: var(--color-text-primary); background: var(--color-surface); }
+.kb-pane-toggle [aria-hidden="true"] { font-size: 0.9em; }
+
+/* Collapsed rail: one icon per section, label available as a tooltip. */
+.kb-workspace--nav-collapsed .kb-workspace__group-title,
+.kb-workspace--nav-collapsed .kb-workspace__link span:not(.ds-badge) { display: none; }
+.kb-workspace--nav-collapsed .kb-workspace__group + .kb-workspace__group {
+  border-top: var(--border-width) solid var(--color-border);
+}
+.kb-workspace--nav-collapsed .kb-workspace__link {
+  justify-content: center;
+  padding: 0;
+}
+.kb-workspace--nav-collapsed .kb-workspace__link .ds-badge { display: none; }
+
+/* Prose inside a card section: the design system's measure, enforced here so a
+   wide screen does not produce 150-character lines. 16px floor, 1.7 leading. */
+.kb-prose {
+  max-width: var(--measure-prose);
+  font-size: 1rem;
+  line-height: 1.7;
+  white-space: pre-wrap;
+}
+.kb-prose--mono {
+  max-width: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--text-caption);
+  line-height: 1.6;
+}
+
+/* Revision strip: replaces the nested two-column split that left the diff
+   168px wide inside an already-narrow column. */
+.kb-rev-strip {
+  display: flex;
+  gap: var(--space-1);
+  overflow-x: auto;
+  padding-bottom: var(--space-1);
+  border-bottom: var(--border-width) solid var(--color-border);
+  margin-bottom: var(--space-3);
+}
+.kb-rev-chip {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 7.5rem;
+  padding: var(--space-1) var(--space-2);
+  border: var(--border-width) solid var(--color-border);
+  background: var(--color-surface-raised);
+  font: inherit;
+  font-size: var(--text-caption);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  text-align: left;
+}
+.kb-rev-chip:hover { border-color: var(--color-border-strong); color: var(--color-text-primary); }
+.kb-rev-chip[aria-pressed="true"] {
+  border-color: var(--color-brand);
+  box-shadow: inset 0 -2px 0 var(--color-brand);
+  color: var(--color-text-primary);
+  font-weight: var(--font-weight-semibold);
+}
+
+/* ---- Instance switcher (session-scoped knowledge base) ------------------ */
+.ds-instance-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-caption);
+  color: var(--color-text-secondary);
+}
+.ds-instance-switcher select {
+  min-height: 2rem;
+  max-width: 14rem;
+  padding: 0 var(--space-2);
+  font: inherit;
+  font-size: var(--text-caption);
+  background: var(--color-surface-raised);
+  color: var(--color-text-primary);
+  border: var(--border-width) solid var(--color-border-strong);
+  border-radius: var(--radius);
+}
+@media (max-width: 1100px) {
+  .ds-instance-switcher > span { display: none; }
+  .ds-instance-switcher select { max-width: 10rem; }
+}
+
+/* ---- Knowledge-base workspace: layered secondary navigation ------------- */
+.kb-workspace {
+  display: grid;
+  /* 12.5rem, not 15rem: measured, a 15rem menu plus a 20rem card list left the
+     card column at 56 characters — under the 65-character floor in the design
+     spec. These widths put the three-pane layout back at ~75. */
+  grid-template-columns: minmax(11rem, 12.5rem) minmax(0, 1fr);
+  gap: var(--space-4);
+  align-items: start;
+}
+/* Icon rail: the sections stay reachable without costing 240px of reading width. */
+.kb-workspace--nav-collapsed {
+  grid-template-columns: 3.25rem minmax(0, 1fr);
+}
+/* Focus: no rails at all, for reading or editing one card. */
+.kb-workspace--focus {
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (max-width: 900px) {
+  .kb-workspace, .kb-workspace--nav-collapsed, .kb-workspace--focus {
+    grid-template-columns: 1fr;
+  }
+}
+
+.kb-workspace__nav {
+  position: sticky;
+  top: var(--space-3);
+  border: var(--border-width) solid var(--color-border);
+  background: var(--color-surface-raised);
+  padding: var(--space-2) 0;
+}
+@media (max-width: 900px) {
+  .kb-workspace__nav { position: static; display: flex; gap: var(--space-3); overflow-x: auto; padding: var(--space-2); }
+  .kb-workspace__group { min-width: 12rem; }
+}
+
+.kb-workspace__group { padding: var(--space-2) 0; }
+.kb-workspace__group + .kb-workspace__group { border-top: var(--border-width) solid var(--color-border); }
+@media (max-width: 900px) {
+  .kb-workspace__group + .kb-workspace__group { border-top: none; }
+}
+
+.kb-workspace__group-title {
+  margin: 0;
+  padding: 0 var(--space-3) var(--space-1);
+  font-size: var(--text-caption);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-text-muted);
+}
+.kb-workspace__group-title .ds-field__hint { display: block; text-transform: none; letter-spacing: 0; font-weight: 400; margin-top: 2px; }
+
+.kb-workspace__nav ul { list-style: none; margin: 0; padding: 0; }
+.kb-workspace__link {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-height);
+  padding: 0 var(--space-3);
+  background: none;
+  border: none;
+  border-left: 3px solid transparent;
+  font: inherit;
+  font-weight: var(--font-weight-regular);
+  color: var(--color-text-secondary);
+  text-align: left;
+  cursor: pointer;
+}
+.kb-workspace__link:hover { background: var(--color-surface); color: var(--color-text-primary); }
+.kb-workspace__link[aria-current="page"] {
+  border-left-color: var(--color-brand);
+  background: var(--color-surface);
+  color: var(--color-text-primary);
+  font-weight: var(--font-weight-semibold);
+}
+.kb-workspace__link .ds-badge { margin-left: auto; }
+.kb-workspace__content { min-width: 0; }
+
+/* ---- Card history diff ------------------------------------------------ */
+.kb-diff {
+  border: var(--border-width) solid var(--color-border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--text-caption);
+  line-height: 1.5;
+}
+.kb-diff__row { display: flex; gap: var(--space-2); padding: 2px var(--space-2); border-left: 3px solid transparent; }
+.kb-diff__row--added { background: var(--color-success-bg); border-left-color: var(--color-success); }
+.kb-diff__row--removed { background: var(--color-danger-bg); border-left-color: var(--color-danger); }
+.kb-diff__marker { width: 1ch; color: var(--color-text-muted); }
+
+/* ---- Section header: never let badges squeeze the title ----------------- */
+.kb-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: flex-start;
+  justify-content: space-between;
+}
+.kb-section-head__main { min-width: 0; flex: 1 1 18rem; }
+.kb-section-head__actions { display: flex; gap: var(--space-1); flex-wrap: wrap; flex: 0 0 auto; }
+@container kbcard (max-width: 30rem) {
+  .kb-section-head__actions { width: 100%; }
+}
+
+/* Long URLs and hashes must not force a horizontal scrollbar in a narrow pane. */
+.kb-workspace__content code,
+.kb-workspace__content .ds-field__hint { overflow-wrap: anywhere; }

@@ -10,7 +10,7 @@ import { Badge } from '@/components/ui/badge';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Plus, Trash2, Edit2, Users, Shield, Mail, Loader2, Eye, EyeOff, UserPlus } from 'lucide-react';
+import { Plus, Trash2, Edit2, Users, Shield, Mail, Loader2, Eye, EyeOff, UserPlus } from '@/components/icons';
 import { toast } from 'sonner';
 
 // Types
@@ -75,7 +75,7 @@ interface CrawlerSettings {
   updated_at: string;
 }
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+const API_BASE_URL = import.meta.env.VITE_API_URL ?? '';
 
 const roleColors: Record<string, string> = {
   admin: 'bg-red-100 text-red-800',

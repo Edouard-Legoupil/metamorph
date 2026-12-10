@@ -1,72 +1,37 @@
-// utils/api.ts
+// Shared authenticated fetch.
+//
+// Two credentials are accepted by the backend: the service key (kept for the
+// SPA's existing login) and a signed session cookie. Sending the key when one is
+// stored costs nothing; sending `credentials: "include"` lets a cookie-signed-in
+// user work without one.
+//
+// The API origin comes from runtime config (`/config.js`), so a deployment can
+// point at a different backend without rebuilding the bundle.
+
+import { apiBaseUrl } from "./runtimeEnv";
+
 export async function apiFetch(path: string, options: any = {}) {
-  const apiKey = typeof window !== 'undefined' ? localStorage.getItem("API_KEY") : null;
+  const apiKey =
+    typeof window !== "undefined" ? window.localStorage.getItem("API_KEY") : null;
+  const resolved = path.startsWith("http") ? path : `${apiBaseUrl()}${path}`;
+  options.credentials = options.credentials ?? "include";
   options.headers = {
     ...(options.headers || {}),
-    "X-API-Key": apiKey || "",
+    ...(apiKey ? { "X-API-Key": apiKey } : {}),
     "Content-Type": options.headers?.["Content-Type"] || "application/json"
   };
-  const resp = await fetch(path, options);
-  // Handle unauthorized
+  const resp = await fetch(resolved, options);
+  // Handle unauthorized. An edge-proxy 401 carries WWW-Authenticate and is not
+  // about the API key, so it must not clear the key or bounce to /login.
   if (resp.status === 401 && typeof window !== 'undefined') {
-    localStorage.removeItem('API_KEY');
+    if (resp.headers.get('www-authenticate') !== null) {
+      throw new Error('Site password required: reload the page and re-enter it.');
+    }
+    window.localStorage.removeItem('API_KEY');
     window.location.href = '/login';
-    return;
+    // The caller must not continue with a response it will never receive; an
+    // exception is the honest signal and keeps the return type a Response.
+    throw new Error('Signed out: authentication required.');
   }
   return resp;
-}
-
-// File Selection API Methods
-export async function getDiscoveredFiles(websiteId: number, page: number = 1, pageSize: number = 20) {
-  const response = await apiFetch(`/api/v1/websites/${websiteId}/files?page=${page}&page_size=${pageSize}`);
-  return response.json();
-}
-
-export async function searchFiles(websiteId: number, query: string) {
-  const response = await apiFetch(`/api/v1/websites/${websiteId}/files/search?q=${encodeURIComponent(query)}`);
-  return response.json();
-}
-
-export async function selectFiles(websiteId: number, fileIds: number[]) {
-  const response = await apiFetch(`/api/v1/websites/${websiteId}/files/select`, {
-    method: 'POST',
-    body: JSON.stringify({ file_ids: fileIds })
-  });
-  return response.json();
-}
-
-export async function deselectFiles(websiteId: number, fileIds: number[]) {
-  const response = await apiFetch(`/api/v1/websites/${websiteId}/files/deselect`, {
-    method: 'POST',
-    body: JSON.stringify({ file_ids: fileIds })
-  });
-  return response.json();
-}
-
-export async function getFilePreview(fileId: number) {
-  const response = await apiFetch(`/api/v1/websites/files/${fileId}/preview`);
-  return response.json();
-}
-
-export async function triggerIngestion(websiteId: number, fileIds?: number[]) {
-  const response = await apiFetch(`/api/v1/websites/${websiteId}/ingestion/trigger`, {
-    method: 'POST',
-    body: JSON.stringify(fileIds ? { file_ids: fileIds } : {})
-  });
-  return response.json();
-}
-
-export async function getIngestionJobStatus(jobId: number) {
-  const response = await apiFetch(`/api/v1/ingestion/jobs/${jobId}/status`);
-  return response.json();
-}
-
-export async function getWebsites() {
-  const response = await apiFetch('/api/v1/websites');
-  return response.json();
-}
-
-export async function getWebsiteDetail(websiteId: number) {
-  const response = await apiFetch(`/api/v1/websites/${websiteId}`);
-  return response.json();
 }

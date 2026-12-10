@@ -1,0 +1,136 @@
+/* ==========================================================================
+   Parcimonie Design System — tokens
+   Single source of truth. Components consume these semantic variables and
+   never hardcode hex values. Light is the default theme; dark is a distinct
+   palette (not an inversion), applied with [data-theme="dark"] on <html>.
+   Spec: parcimonie/docs/parcimonie-design-system-agent-spec-v1.md
+   ========================================================================== */
+
+:root {
+  /* ---- Brand / structural ------------------------------------------------ */
+  --color-brand: #2e7d5b;            /* Lux structure + Parcimonie green */
+  --color-brand-hover: #256449;
+  --color-brand-contrast: #ffffff;
+
+  --color-primary: #1a1a1a;          /* near-black: buttons, navbar, headings */
+  --color-primary-hover: #000000;
+  --color-primary-contrast: #ffffff;
+
+  /* ---- Surfaces & text --------------------------------------------------- */
+  --color-bg: #ffffff;
+  --color-surface: #f0f1f2;          /* Lux gray-200 tint */
+  --color-surface-raised: #ffffff;
+  --color-surface-sunken: #f7f7f8;
+
+  --color-text-primary: #1a1a1a;     /* gray-900 for AA, not Lux gray-700 */
+  --color-text-secondary: #4a4a4a;
+  --color-text-muted: #5a5a5a;
+  --color-text-on-dark: #ffffff;
+
+  /* ---- Borders & focus --------------------------------------------------- */
+  --color-border: #e0e1e2;           /* hairline */
+  --color-border-strong: #b9bbbd;
+  --color-focus-ring: #2e7d5b;       /* green ring; Lux gray ring fails 3:1 */
+  --focus-ring-width: 2px;
+  --focus-ring-offset: 2px;
+
+  /* ---- State (overrides Lux: too low contrast / red-green confusable) ---- */
+  --color-success: #1b7a6b;          /* teal-leaning green */
+  --color-success-bg: #e8f4f1;
+  --color-success-contrast: #ffffff;
+  --color-warning: #b36a00;          /* amber, dark enough for white text */
+  --color-warning-bg: #fdf3e3;
+  --color-warning-contrast: #ffffff;
+  --color-danger: #c7431f;           /* vermilion, deuteranopia-safe vs info */
+  --color-danger-bg: #fbeae5;
+  --color-info: #20558c;             /* deep blue */
+  --color-info-bg: #e8eef6;
+
+  /* ---- Typography -------------------------------------------------------- */
+  --font-family-base: "Nunito Sans", system-ui, -apple-system, "Segoe UI", Arial, sans-serif;
+  --font-weight-light: 300;          /* large display only */
+  --font-weight-regular: 400;
+  --font-weight-semibold: 600;
+  --line-height-body: 1.6;
+  --line-height-heading: 1.25;
+
+  --text-body: 1rem;                 /* 16px floor */
+  --text-lead: 1.125rem;             /* 18 */
+  --text-h4: 1.25rem;                /* 20 */
+  --text-h3: 1.5rem;                 /* 24 */
+  --text-h2: 1.75rem;                /* 28 */
+  --text-h1: 2.25rem;                /* 36 */
+  --text-display: 3.5rem;            /* 56 */
+  --text-caption: 0.875rem;          /* 14px minimum, sparing use */
+  --measure-prose: 70ch;             /* 65–75 characters */
+  --measure-shell: 75rem;            /* 1200px */
+
+  /* ---- Spacing (8px base; 4px micro) ------------------------------------ */
+  --space-1: 0.25rem;   /* 4 */
+  --space-2: 0.5rem;    /* 8 */
+  --space-3: 1rem;      /* 16 */
+  --space-4: 1.5rem;    /* 24 */
+  --space-5: 2rem;      /* 32 */
+  --space-6: 3rem;      /* 48 */
+  --space-7: 4rem;      /* 64 */
+  --space-8: 6rem;      /* 96 */
+  --gap-interactive: 0.75rem; /* 12px minimum between interactive elements */
+
+  /* ---- Shape & depth (Lux: zero radii, hairline borders, no card shadow) - */
+  --radius: 0px;
+  --radius-pill: 999px;
+  --border-width: 1px;
+  --shadow-overlay: 0 0.5rem 1rem rgba(0, 0, 0, 0.15); /* menus/modals only */
+
+  /* ---- Motion ------------------------------------------------------------ */
+  --dur-hover: 120ms;
+  --dur-small: 200ms;
+  --dur-page: 300ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in: cubic-bezier(0.64, 0, 0.78, 0);
+
+  /* ---- Layout ------------------------------------------------------------ */
+  --container-max: 75rem;
+  --control-height: 2.75rem;   /* 44px minimum touch target */
+  --control-height-lg: 3.25rem;/* 52px */
+  --input-height: 3rem;        /* 48px, prevents mobile zoom at 16px */
+}
+
+/* ---- Dark theme: distinct palette, green brightens ---------------------- */
+[data-theme="dark"] {
+  --color-brand: #4caf87;
+  --color-brand-hover: #6ec4a2;
+  --color-brand-contrast: #06231a;
+
+  --color-primary: #f2f2f2;
+  --color-primary-hover: #ffffff;
+  --color-primary-contrast: #141414;
+
+  --color-bg: #141414;
+  --color-surface: #1e1e1e;
+  --color-surface-raised: #242424;
+  --color-surface-sunken: #101010;
+
+  --color-text-primary: #f2f2f2;
+  --color-text-secondary: #c9c9c9;
+  --color-text-muted: #a8a8a8;
+  --color-text-on-dark: #f2f2f2;
+
+  --color-border: #333333;
+  --color-border-strong: #4d4d4d;
+  --color-focus-ring: #4caf87;
+
+  --color-success: #46b39e;
+  --color-success-bg: #122a26;
+  --color-success-contrast: #06231a;
+  --color-warning: #e0913a;
+  --color-warning-bg: #2c2113;
+  --color-warning-contrast: #2b1c05;
+  --color-danger: #e56a48;
+  --color-danger-contrast: #2b0f08;
+  --color-danger-bg: #2e1a14;
+  --color-info: #5b9bd5;
+  --color-info-bg: #14202e;
+
+  --shadow-overlay: 0 0.5rem 1rem rgba(0, 0, 0, 0.6);
+}

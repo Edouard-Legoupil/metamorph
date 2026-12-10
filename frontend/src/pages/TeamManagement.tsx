@@ -10,7 +10,7 @@ import { Badge } from '@/components/ui/badge';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Plus, Trash2, Edit2, Users, UserPlus, Settings, Loader2, Crown } from 'lucide-react';
+import { Plus, Trash2, Edit2, Users, UserPlus, Settings, Loader2, Crown } from '@/components/icons';
 import { toast } from 'sonner';
 
 // Types
@@ -66,7 +66,7 @@ interface CrawlerSettings {
   custom_user_agent: string | null;
 }
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+const API_BASE_URL = import.meta.env.VITE_API_URL ?? '';
 
 const roleColors: Record<string, string> = {
   admin: 'bg-red-100 text-red-800',
@@ -384,7 +384,7 @@ const TeamManagement: React.FC = () => {
     return crawlerSettings.find(s => s.team_id === teamId);
   };
 
-  const getFullName = (user: User | null) => {
+  const getFullName = (user: User | null | undefined) => {
     if (!user) return 'None';
     if (user.first_name && user.last_name) {
       return `${user.first_name} ${user.last_name}`;
@@ -656,7 +656,7 @@ const TeamManagement: React.FC = () => {
                                     </TableRow>
                                   </TableHeader>
                                   <TableBody>
-                                    {members.map(({ ...member, user }) => (
+                                    {members.map(({ user, ...member }) => (
                                       <TableRow key={member.id}>
                                         <TableCell>
                                           {user && (

@@ -1,21 +1,22 @@
-# syntax=docker/dockerfile:1
+# syntax=podman/podman-docker:3.4
+# Compatible with both docker and podman build
 
 # Stage 1: Build the frontend
 FROM node:18 as builder
 WORKDIR /app
 
 # Copy package files first for better caching
-COPY package*.json ./
+COPY ./frontend/package*.json ./
 RUN npm install
 
 # Copy source files
-COPY . .
+COPY ./frontend .
 
 # Build the application
 RUN npm run build
 
 # Stage 2: Serve the application
-FROM nginx:1.25-alpine
+FROM docker.io/library/nginx:1.25-alpine
 WORKDIR /usr/share/nginx/html
 
 # Copy built files from builder

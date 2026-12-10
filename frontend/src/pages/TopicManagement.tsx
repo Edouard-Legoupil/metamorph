@@ -10,7 +10,7 @@ import { Badge } from '@/components/ui/badge';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Plus, Trash2, Edit2, Tag, Layers, Loader2, Palette, Type, Hash } from 'lucide-react';
+import { Plus, Trash2, Edit2, Tag, Layers, Loader2, Palette, Type, Hash } from '@/components/icons';
 import { toast } from 'sonner';
 
 // Types
@@ -48,7 +48,7 @@ interface Website {
   status: string;
 }
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+const API_BASE_URL = import.meta.env.VITE_API_URL ?? '';
 
 const categoryColors: Record<string, string> = {
   general: 'bg-gray-100 text-gray-800',
@@ -66,18 +66,18 @@ const categoryColors: Record<string, string> = {
 };
 
 const categoryIcons: Record<string, string> = {
-  general: '📋',
-  business: '💼',
-  technology: '💻',
-  health: '⚕️',
-  science: '🔬',
-  education: '🎓',
-  finance: '💰',
-  legal: '⚖️',
-  policy: '📜',
-  environment: '🌍',
-  social: '👥',
-  custom: '✨',
+  general: 'fa-clipboard',
+  business: 'fa-briefcase',
+  technology: 'fa-laptop',
+  health: 'fa-staff-snake',
+  science: 'fa-microscope',
+  education: 'fa-graduation-cap',
+  finance: 'fa-sack-dollar',
+  legal: 'fa-scale-balanced',
+  policy: 'fa-scroll',
+  environment: 'fa-earth-europe',
+  social: 'fa-users',
+  custom: 'fa-wand-magic-sparkles',
 };
 
 const categoryLabels: Record<string, string> = {
@@ -97,10 +97,10 @@ const categoryLabels: Record<string, string> = {
 
 // Predefined color palette
 const colorPalette = [
-  '#ef4444', '#f97316', '#f59e0b', '#eab308', '#84cc16',
+  'var(--color-danger)', '#f97316', '#f59e0b', '#eab308', '#84cc16',
   '#22c55e', '#10b981', '#14b8a6', '#06b6d4', '#0ea5e9',
-  '#3b82f6', '#6366f1', '#8b5cf6', '#a855f7', '#d946ef',
-  '#ec4899', '#f43f5e', '#ef4444',
+  'var(--color-brand)', '#6366f1', '#8b5cf6', '#a855f7', '#d946ef',
+  '#ec4899', '#f43f5e', 'var(--color-danger)',
 ];
 
 const TopicManagement: React.FC = () => {
@@ -118,7 +118,7 @@ const TopicManagement: React.FC = () => {
     description: '',
     category: 'general' as Topic['category'],
     parent_id: null as number | null,
-    color: '#3b82f6',
+    color: 'var(--color-brand)',
     icon: '',
     order_index: 0,
     is_active: true,
@@ -337,7 +337,7 @@ const TopicManagement: React.FC = () => {
       description: '',
       category: 'general',
       parent_id: null,
-      color: '#3b82f6',
+      color: 'var(--color-brand)',
       icon: '',
       order_index: 0,
       is_active: true,
@@ -355,7 +355,7 @@ const TopicManagement: React.FC = () => {
       description: topic.description || '',
       category: topic.category,
       parent_id: topic.parent_id,
-      color: topic.color || '#3b82f6',
+      color: topic.color || 'var(--color-brand)',
       icon: topic.icon || '',
       order_index: topic.order_index,
       is_active: topic.is_active,
@@ -411,8 +411,16 @@ const TopicManagement: React.FC = () => {
     return websites.filter(w => !associatedWebsiteIds.includes(w.id));
   };
 
-  // Build topic hierarchy
-  const buildTopicTree = (topics: Topic[], parentId: number | null = null, level = 0) => {
+  // Build topic hierarchy.
+  //
+  // The return type is explicit: the function is recursive, and without it
+  // TypeScript infers the type from the recursive call and reports it as `any`.
+  type TopicNode = { topic: Topic; level: number; children: TopicNode[] };
+  const buildTopicTree = (
+    topics: Topic[],
+    parentId: number | null = null,
+    level = 0
+  ): TopicNode[] => {
     const children = topics.filter(t => t.parent_id === parentId);
     return children.map(topic => ({
       topic,
@@ -443,7 +451,7 @@ const TopicManagement: React.FC = () => {
         <TableRow>
           <TableCell style={{ paddingLeft: `${level * 2}rem` }}>
             <div className="flex items-center gap-2">
-              {categoryIcons[topic.category] || '📌'}
+              <i className={`fa-solid ${categoryIcons[topic.category] || 'fa-thumbtack'}`} aria-hidden="true" />
               <div>
                 <div className="font-medium">{topic.name}</div>
                 {topic.slug && (
@@ -468,9 +476,9 @@ const TopicManagement: React.FC = () => {
             <div className="flex items-center gap-2">
               <div
                 className="w-4 h-4 rounded-full"
-                style={{ backgroundColor: topic.color || '#3b82f6' }}
+                style={{ backgroundColor: topic.color || 'var(--color-brand)' }}
               />
-              <span className="text-sm font-mono">{topic.color || '#3b82f6'}</span>
+              <span className="text-sm font-mono">{topic.color || 'var(--color-brand)'}</span>
             </div>
           </TableCell>
           <TableCell>
@@ -676,7 +684,7 @@ const TopicManagement: React.FC = () => {
                               value={formData.color}
                               onChange={(e) => handleFormChange('color', e.target.value)}
                               className="flex-1"
-                              placeholder="#3b82f6"
+                              placeholder="var(--color-brand)"
                             />
                           </div>
                         </div>
@@ -688,7 +696,7 @@ const TopicManagement: React.FC = () => {
                               id="icon"
                               value={formData.icon}
                               onChange={(e) => handleFormChange('icon', e.target.value)}
-                              placeholder="🤖"
+                              placeholder="Search"
                             />
                           </div>
                           <div className="space-y-2">
@@ -856,7 +864,7 @@ const TopicManagement: React.FC = () => {
                               <TableCell>
                                 {topic ? (
                                   <div className="flex items-center gap-2">
-                                    <span>{categoryIcons[topic.category] || '📌'}</span>
+                                    <i className={`fa-solid ${categoryIcons[topic.category] || 'fa-thumbtack'}`} aria-hidden="true" />
                                     <span className="font-medium">{topic.name}</span>
                                   </div>
                                 ) : (
@@ -908,9 +916,9 @@ const TopicManagement: React.FC = () => {
                       <div className="flex items-center gap-3">
                         <div
                           className="w-10 h-10 rounded-lg flex items-center justify-center"
-                          style={{ backgroundColor: selectedTopic.color || '#3b82f6' }}
+                          style={{ backgroundColor: selectedTopic.color || 'var(--color-brand)' }}
                         >
-                          <span className="text-xl">{categoryIcons[selectedTopic.category] || '📌'}</span>
+                          <i className={`fa-solid ${categoryIcons[selectedTopic.category] || 'fa-thumbtack'} text-xl`} aria-hidden="true" />
                         </div>
                         <div>
                           <div className="font-medium">{selectedTopic.name}</div>

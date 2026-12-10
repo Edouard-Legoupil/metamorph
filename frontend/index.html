@@ -1,13 +1,31 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" href="/favicon.ico" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#ffffff" />
     <title>Metamorph</title>
+    <!-- Apply persisted theme/language before first paint to avoid a flash of
+         the wrong theme. Light is the default. -->
+    <script>
+      (function () {
+        try {
+          if (localStorage.getItem('metamorph_theme') === 'dark') {
+            document.documentElement.setAttribute('data-theme', 'dark');
+          }
+          var l = localStorage.getItem('metamorph_lang');
+          if (l === 'fr' || l === 'en') document.documentElement.setAttribute('lang', l);
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
+    <!-- Deploy-time configuration. Loaded before the bundle so the app can read
+         window.__METAMORPH_CONFIG__. A failure here is non-fatal: the bundle
+         falls back to its build-time values. -->
+    <script src="/config.js"></script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
