@@ -19,13 +19,17 @@ from pydantic import BaseModel, Field
 from app.core import authz as authz_module
 from app.core.security import get_api_key, get_principal, require_permission
 from app.services.kb import (
+    corrections,
     discovery_jobs,
     eval_seed,
     evaluation,
     export as export_lib,
+    frameworks,
     governance,
+    mapper,
     provisioning,
     providers as providers_lib,
+    run_diff,
     search as search_lib,
     service,
     usage as usage_lib,
@@ -1748,3 +1752,407 @@ def approve_page(
     with instance_session(instance_id) as (local, db):
         row = _call(service.approve_page, db, local, page_id, actor=api_key)
         return {"page": row}
+
+
+# ----------------------------------------------------------------------
+# Strategic frameworks and document mapping
+#
+# A framework is a versioned vocabulary a document is scored against. It is not
+# an ontology: a component is a dimension to classify documents along ("GCM
+# objective 7"), while an entity is something the corpus talks about. Kept in its
+# own tables for that reason — see services/kb/frameworks.py.
+# ----------------------------------------------------------------------
+class FrameworkCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    slug: Optional[str] = Field(default=None, max_length=120)
+    description: Optional[str] = None
+    source_url: Optional[str] = None
+
+
+class ComponentIn(BaseModel):
+    code: str = Field(min_length=1, max_length=60)
+    title: str = Field(min_length=1, max_length=500)
+    description: Optional[str] = None
+    level: int = Field(default=1, ge=1, le=10)
+    parent_code: Optional[str] = Field(default=None, max_length=60)
+    sort_order: int = 0
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class ComponentsIn(BaseModel):
+    components: List[ComponentIn] = Field(default_factory=list)
+    # (from_code, to_code, link_type) — the crosswalk coarse-to-fine runs follow.
+    links: List[tuple[str, str, str]] = Field(default_factory=list)
+
+
+class FrameworkImport(BaseModel):
+    directory: str = Field(min_length=1, description="Server-side vocabulary directory")
+    name: str = Field(min_length=1, max_length=200)
+    slug: Optional[str] = Field(default=None, max_length=120)
+
+
+class MappingRunCreate(BaseModel):
+    framework_id: str
+    document_ids: List[str] = Field(default_factory=list)
+    config: Dict[str, Any] = Field(default_factory=dict)
+    scope: Dict[str, Any] = Field(default_factory=dict)
+
+
+class MappingRunExecute(BaseModel):
+    level: Optional[int] = Field(default=None, ge=1, le=10)
+    component_ids: Optional[List[str]] = None
+    budget_tokens: Optional[int] = Field(default=None, ge=200)
+    narrow: Optional[Dict[str, Any]] = None
+    model: Optional[str] = None
+
+
+class SectionCorrection(BaseModel):
+    section_type: str = Field(min_length=1, max_length=40)
+
+
+def _framework_components_markdown(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "id": row["id"],
+            "code": row["code"],
+            "title": row["title"],
+            "description": row.get("description"),
+            "parent_id": row.get("parent_id"),
+            "level": row.get("level", 1),
+        }
+        for row in rows
+    ]
+
+
+@router.get("/instances/{instance_id}/frameworks")
+def list_frameworks(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {"frameworks": frameworks.list_frameworks(db, local.id)}
+
+
+@router.post("/instances/{instance_id}/frameworks", status_code=201)
+def create_framework(
+    instance_id: str,
+    payload: FrameworkCreate,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        created = _call(
+            frameworks.create_framework,
+            db,
+            local,
+            name=payload.name,
+            slug=payload.slug,
+            description=payload.description,
+            source_url=payload.source_url,
+            actor=api_key,
+        )
+        return {"framework": created}
+
+
+@router.post("/instances/{instance_id}/frameworks/import", status_code=201)
+def import_framework(
+    instance_id: str,
+    payload: FrameworkImport,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Import and publish a framework from a vocabulary directory on the server.
+
+    An operator action, not a runtime dependency: the directory is read once and
+    the result is a published framework version that later runs refer to by id.
+    """
+    with instance_session(instance_id) as (local, db):
+        imported = _call(
+            frameworks.import_iomeval_framework,
+            db,
+            local,
+            payload.directory,
+            name=payload.name,
+            slug=payload.slug,
+            actor=api_key,
+        )
+        return {"framework": imported}
+
+
+@router.get("/instances/{instance_id}/frameworks/{framework_id}")
+def get_framework(
+    instance_id: str,
+    framework_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {"framework": _call(frameworks.get_framework, db, local.id, framework_id)}
+
+
+@router.post("/instances/{instance_id}/frameworks/{framework_id}/components", status_code=201)
+def add_framework_components(
+    instance_id: str,
+    framework_id: str,
+    payload: ComponentsIn,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        specs = [
+            frameworks.ComponentSpec(
+                code=item.code,
+                title=item.title,
+                description=item.description,
+                level=item.level,
+                parent_code=item.parent_code,
+                sort_order=item.sort_order,
+                metadata=item.metadata,
+            )
+            for item in payload.components
+        ]
+        counts = _call(
+            frameworks.add_components,
+            db,
+            local,
+            framework_id,
+            specs,
+            links=payload.links,
+        )
+        return {"added": counts}
+
+
+@router.post("/instances/{instance_id}/frameworks/{framework_id}/publish")
+def publish_framework(
+    instance_id: str,
+    framework_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {"framework": _call(frameworks.publish, db, local, framework_id)}
+
+
+# ----------------------------------------------------------------------
+# Mapping runs
+# ----------------------------------------------------------------------
+@router.post("/instances/{instance_id}/mapping-runs", status_code=201)
+def create_mapping_run(
+    instance_id: str,
+    payload: MappingRunCreate,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        run = _call(
+            mapper.create_run,
+            db,
+            local,
+            framework_id=payload.framework_id,
+            document_ids=payload.document_ids,
+            config=payload.config,
+            scope=payload.scope,
+        )
+        return {"run": run}
+
+
+@router.get("/instances/{instance_id}/mapping-runs")
+def list_mapping_runs(
+    instance_id: str,
+    framework_id: Optional[str] = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        query = db.query(mapper.KBMappingRun).filter(
+            mapper.KBMappingRun.instance_id == local.id
+        )
+        if framework_id:
+            query = query.filter(mapper.KBMappingRun.framework_id == framework_id)
+        rows = (
+            query.order_by(mapper.KBMappingRun.started_at.desc()).limit(limit).all()
+        )
+        return {"runs": [row.as_dict() for row in rows]}
+
+
+@router.get("/instances/{instance_id}/mapping-runs/diff")
+def diff_mapping_runs(
+    instance_id: str,
+    from_run: str = Query(alias="from"),
+    to_run: str = Query(alias="to"),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """What changed between two runs, transitions first.
+
+    Declared before ``/mapping-runs/{run_id}`` so "diff" is not read as an id.
+    """
+    with instance_session(instance_id) as (local, db):
+        runs = []
+        for run_id in (from_run, to_run):
+            run = _call(db.get, mapper.KBMappingRun, run_id)
+            if run is None or run.instance_id != local.id:
+                raise HTTPException(status_code=404, detail=f"run {run_id} not found")
+            runs.append(run)
+        if runs[0].framework_id != runs[1].framework_id:
+            raise HTTPException(
+                status_code=400,
+                detail="runs score different frameworks; a diff would compare unrelated scores",
+            )
+
+        def rows_for(run_id: str) -> List[Dict[str, Any]]:
+            rows = (
+                db.query(mapper.KBDocumentMapping)
+                .filter(
+                    mapper.KBDocumentMapping.instance_id == local.id,
+                    mapper.KBDocumentMapping.run_id == run_id,
+                )
+                .all()
+            )
+            return [
+                {
+                    "document_id": row.document_id,
+                    "component_id": row.component_id,
+                    "score": row.score,
+                    "band": row.band,
+                }
+                for row in rows
+            ]
+
+        codes = {
+            row.id: row.code
+            for row in db.query(mapper.KBFrameworkComponent)
+            .filter(mapper.KBFrameworkComponent.framework_id == runs[0].framework_id)
+            .all()
+        }
+        report = run_diff.compare(rows_for(from_run), rows_for(to_run), component_codes=codes)
+        return {
+            "from": from_run,
+            "to": to_run,
+            "framework_id": runs[0].framework_id,
+            "report": report,
+        }
+
+
+@router.get("/instances/{instance_id}/mapping-runs/{run_id}")
+def get_mapping_run(
+    instance_id: str,
+    run_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        run = db.get(mapper.KBMappingRun, run_id)
+        if run is None or run.instance_id != local.id:
+            raise HTTPException(status_code=404, detail="Run not found")
+        return {"run": run.as_dict()}
+
+
+@router.post("/instances/{instance_id}/mapping-runs/{run_id}/execute")
+def execute_mapping_run(
+    instance_id: str,
+    run_id: str,
+    payload: MappingRunExecute,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Execute a run synchronously.
+
+    A mapping run makes one model call per document (plus the coarse pass when
+    narrowing), so it is a request that can take minutes on a large corpus. The
+    caller sees the finished run or the failure; the run row records which.
+    """
+    with instance_session(instance_id) as (local, db):
+        result = _call(
+            mapper.run_mapping,
+            db,
+            local,
+            run_id,
+            level=payload.level,
+            component_ids=payload.component_ids,
+            budget_tokens=payload.budget_tokens,
+            narrow=payload.narrow,
+            model=payload.model,
+            actor=api_key,
+        )
+        return {"run": result}
+
+
+# ----------------------------------------------------------------------
+# Reading scores
+# ----------------------------------------------------------------------
+@router.get("/instances/{instance_id}/documents/{document_id}/mappings")
+def document_mappings(
+    instance_id: str,
+    document_id: str,
+    run_id: Optional[str] = None,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {
+            "mappings": mapper.document_mappings(
+                db, local.id, document_id, run_id=run_id
+            )
+        }
+
+
+@router.get("/instances/{instance_id}/framework-components/{component_id}/documents")
+def component_documents(
+    instance_id: str,
+    component_id: str,
+    min_band: Optional[str] = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Which documents are evidence for this component — the whole point."""
+    with instance_session(instance_id) as (local, db):
+        return {
+            "documents": mapper.component_documents(
+                db, local.id, component_id, min_band=min_band, limit=limit
+            )
+        }
+
+
+# ----------------------------------------------------------------------
+# Section correction (F4.4)
+# ----------------------------------------------------------------------
+@router.get("/instances/{instance_id}/documents/{document_id}/chunks")
+def list_chunks(
+    instance_id: str,
+    document_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        rows = (
+            db.query(service.KBChunk)
+            .filter(
+                service.KBChunk.instance_id == local.id,
+                service.KBChunk.document_id == document_id,
+            )
+            .order_by(service.KBChunk.chunk_index)
+            .all()
+        )
+        return {
+            "chunks": [
+                {
+                    "id": row.id,
+                    "chunk_index": row.chunk_index,
+                    "section_type": row.section_type,
+                    "section_type_source": row.section_type_source,
+                    "content": row.content,
+                }
+                for row in rows
+            ]
+        }
+
+
+@router.patch("/instances/{instance_id}/documents/{document_id}/chunks/{chunk_id}/section")
+def correct_chunk_section(
+    instance_id: str,
+    document_id: str,
+    chunk_id: str,
+    payload: SectionCorrection,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """A human label that survives re-ingestion, with the previous one audited."""
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            corrections.set_section_type,
+            db,
+            local.id,
+            document_id,
+            chunk_id,
+            payload.section_type,
+            actor=api_key,
+        )
