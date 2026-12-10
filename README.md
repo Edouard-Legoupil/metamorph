@@ -15,11 +15,12 @@ that into knowledge cards with per-claim citations.
 
 ## What it does
 
-**Ingest.** Declare a reference site or upload a document. Metamorph crawls it
-(respecting `robots.txt`, reading sitemaps, pacing requests), extracts the text
-from HTML, PDF and Office files — OCR included for scans — and records each
-candidate with its real metadata and a content hash, so a changed page becomes a
-new version while an unchanged one is a duplicate.
+**Ingest.** Declare a reference site and Metamorph crawls it (respecting
+`robots.txt`, reading sitemaps, pacing requests) — or upload the files you
+already hold, singly or as a zip. Either way the text is extracted from HTML, PDF
+and Office files (OCR included for scans), and each candidate is recorded with
+its real metadata and a content hash, so a changed page becomes a new version
+while an unchanged one is a duplicate.
 
 **Extract.** Each ingested document is chunked, embedded, and decomposed into
 ontology-bound facts. Extraction uses a closed vocabulary: a label the ontology
@@ -116,7 +117,10 @@ another's connection.
   from 360px to 1920px, 14px minimum font.
 
 - **Manage** — Registry, Candidate review, and the Suggestion queue
-  (`/kb/:id?tab=…`). Curating changes knowledge and is audited. A document's
+  (`/kb/:id?tab=…`). Curating changes knowledge and is audited. The candidate
+  table sorts by title, type, status, publication or discovery date, shows a
+  short document-type label, and filters by **source** as well as by status, so
+  "what did this source give us?" is one selection. A document's
   source text can be corrected: the edit becomes a new version with a diff.
   Validated documents return to `validated` for re-ingestion; rejected or failed
   ones re-open as `candidate`, back in the review queue.
@@ -153,6 +157,24 @@ PostgreSQL advisory lock so concurrent workers cannot duplicate a crawl.
 Every run is logged with an outcome — `ok`, `empty`, `blocked` or `error` — and its
 full report. Discovery never ingests: what it surfaces enters the registry as
 **candidates** and waits for review.
+
+### Or upload the files instead
+
+Registering a source assumes the documents live somewhere a crawler can reach.
+When a curator already holds them — a download bundle, a partner's zip of
+evaluations, one report someone emailed — **upload** is the alternative, not a
+workaround.
+
+An upload creates an *upload source* (URL `upload:<name>`), so its documents carry
+a real `site_id`: they appear beside crawled ones in the same candidate table,
+filter by the same source selector, and are reviewed by the same rules. A zip is
+expanded on the server; macOS junk and unsupported files are skipped and
+**reported by name**, because a curator who uploaded forty files and got
+thirty-six has no way to know which four are missing. Archives are bounded in
+member count and expanded size, and nothing is extracted to disk.
+
+`POST …/documents/upload` takes `files` (multipart), plus optional `source_name`
+or `source_id` to add to an existing batch.
 
 ### Reaching protected sources
 

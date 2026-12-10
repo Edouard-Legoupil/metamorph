@@ -16,6 +16,8 @@ known to be weak. The detailed plans with evidence per item live in
 | Ontology authoring, presets, versioning, unmapped-signal capture | Done. Schema changes are validated before save |
 | Card templates under compliance control | Done. Unknown fields and duplicate keys refused; risky edits must be acknowledged |
 | Reference sites, background discovery, chunked and resumable | Done. Paced, `robots.txt` aware, sitemap reading |
+| Upload files or a zip as an alternative to a source | Done. Bounded archive expansion; unreadable and skipped files reported by name |
+| Candidate table: sortable columns, document type, filter by source, select-all | Done |
 | Document registry, candidate review, versioning, content correction | Done. Content hash is identity |
 | Ingestion: parse, chunk, embed, extract | Done. Rules mode needs no model |
 | Hybrid retrieval with per-instance weights | Done. Reports which retriever found each hit |

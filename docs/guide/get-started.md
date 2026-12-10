@@ -143,6 +143,17 @@ Inside the workspace (`/kb/<instance>`):
 Discovery never ingests on its own — that separation is deliberate, so a crawl
 cannot silently fill the corpus.
 
+### If you already have the files
+
+Declaring a source assumes the documents are on a website. When they are already
+on your machine — a partner's zip, a download bundle, one report — use
+**Configure → Or upload documents** instead: pick files (a zip is expanded) and
+optionally name the batch. They arrive as candidates in an *upload source*, which
+appears in the same list and the same per-source filter as a crawled site.
+
+The response tells you what was imported, what was a duplicate, and which files
+were skipped and why — never a silent partial import.
+
 ### Reaching a protected site
 
 If a site sits behind Cloudflare Access, give it a **service token** on the site

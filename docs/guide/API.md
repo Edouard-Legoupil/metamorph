@@ -55,7 +55,8 @@ another knowledge base is a 404, not a cross-instance read.
 | POST | `/instances/{id}/sites/{site_id}/discover` | Start a background discovery run |
 | GET | `/instances/{id}/discovery-runs` | Run history with outcomes |
 | GET | `/instances/{id}/discovery-runs/{run_id}` | One run's full report |
-| GET | `/instances/{id}/documents` | The registry |
+| GET | `/instances/{id}/documents` | The registry. `?site_id=` restricts to one source (`site_id=none` for documents with no source) |
+| POST | `/instances/{id}/documents/upload` | Upload files or a zip as candidates (multipart: `files`, optional `source_name` / `source_id`) |
 | GET/PATCH/DELETE | `/instances/{id}/documents/{document_id}` | Read / decide / remove |
 | PATCH | `…/documents/{document_id}/content` | Correct the source text (new version) |
 | GET | `…/documents/{document_id}/versions` | Version history |
@@ -63,6 +64,28 @@ another knowledge base is a 404, not a cross-instance read.
 | PATCH | `…/documents/{document_id}/chunks/{chunk_id}/section` | Human section correction |
 | POST | `…/documents/{document_id}/ingest` | Ingest (chunk, embed, extract) |
 | POST | `…/documents/{document_id}/recrawl` | Re-fetch from source |
+
+### Uploading instead of crawling
+
+`POST …/documents/upload` is the alternative to declaring a source, for files a
+curator already holds:
+
+```bash
+curl -X POST -H "X-API-Key: $KEY" \
+  -F "files=@bundle.zip" \
+  -F "source_name=Partner evaluations" \
+  "$BASE/documents/upload"
+```
+
+Every file becomes a **candidate** against one upload source (URL
+`upload:<slug>`), so the per-source filter and the review queue treat uploads and
+crawls identically. A `.zip` is expanded server-side; the response reports what
+was imported, what duplicated, what was unreadable and what was skipped, each by
+name. Archives are bounded (member count, per-file and total expanded size) and
+nothing is written to disk.
+
+An upload source cannot be crawled — `POST …/sites/{id}/discover` returns **400**
+with that reason rather than queuing a job that must fail.
 
 ### Frameworks and mapping
 
