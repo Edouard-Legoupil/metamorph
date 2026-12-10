@@ -61,6 +61,16 @@ MIGRATION_LOCK_KEY = 728411
 # migration in this repository.
 MIGRATION_LOCK_TIMEOUT_SECONDS = 30
 
+# Advisory locks in PostgreSQL are CLUSTER-wide, not per-database: a lock taken
+# in `metamorph` blocks the same key in `metamorph_test`. That is the wrong
+# granularity here — the serialisation this needs is "two workers migrating the
+# SAME database", and a stuck lock in one knowledge base must not stall the
+# others or the control database. So the second key component is the database
+# name, which keeps the guarantee per database and removes the coupling.
+LOCK_KEY_SQL = "hashtext(current_database())"
+TRY_LOCK_SQL = f"SELECT pg_try_advisory_xact_lock(:k, {LOCK_KEY_SQL})"
+LOCK_SQL = f"SELECT pg_advisory_xact_lock(:k, {LOCK_KEY_SQL})"
+
 
 @dataclass(frozen=True)
 class Migration:
@@ -480,7 +490,7 @@ def _run(engine: Engine, scope: str, applied_now: List[Migration]) -> List[Migra
                      {"ms": MIGRATION_LOCK_TIMEOUT_SECONDS * 1000})
         try:
             conn.execute(
-                text("SELECT pg_advisory_xact_lock(:k)"), {"k": MIGRATION_LOCK_KEY}
+                text(LOCK_SQL), {"k": MIGRATION_LOCK_KEY}
             )
         except SQLAlchemyError as exc:
             raise MigrationError(

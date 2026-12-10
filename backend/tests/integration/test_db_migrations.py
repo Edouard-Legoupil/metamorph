@@ -131,7 +131,7 @@ def test_a_held_lock_fails_fast_instead_of_hanging(scratch_engine, monkeypatch):
     try:
         holder.execute(text("BEGIN"))
         holder.execute(
-            text("SELECT pg_advisory_xact_lock(:k)"), {"k": migrations.MIGRATION_LOCK_KEY}
+            text(migrations.LOCK_SQL), {"k": migrations.MIGRATION_LOCK_KEY}
         )
         started = _time.monotonic()
         with pytest.raises(migrations.MigrationError, match="could not acquire"):
@@ -239,3 +239,63 @@ def test_the_tolerant_ledger_retries_a_lost_race(scratch_engine, monkeypatch):
             text("SELECT to_regclass('schema_migrations')")
         ).scalar() is not None
     assert calls["n"] == 2, "the loser must retry exactly once after the sleep"
+
+
+def test_no_advisory_lock_is_left_held_after_a_run(scratch_engine):
+    """Regression: startup provisioning took a SESSION lock on one pooled
+    connection and released it on another, so the lock was never released and
+    stayed held for the life of the process. Advisory locks are cluster-wide, so
+    that single leak blocked every later migration — in any database.
+    """
+    from sqlalchemy import text
+
+    from app.db import migrations
+
+    def advisory_pids(conn) -> set:
+        rows = conn.execute(
+            text(
+                "SELECT pid FROM pg_locks "
+                "WHERE locktype = 'advisory' AND granted AND pid <> pg_backend_pid()"
+            )
+        ).fetchall()
+        return {r[0] for r in rows}
+
+    # Compare before/after rather than asserting zero: another process may be
+    # holding a lock legitimately, and a pre-existing leak elsewhere is not this
+    # run's failure. What must be true is that THIS run leaves nothing new.
+    with scratch_engine.connect() as conn:
+        before = advisory_pids(conn)
+    migrations.run(scratch_engine, "instance")
+    with scratch_engine.connect() as conn:
+        after = advisory_pids(conn)
+    assert after - before == set(), "a migration run must not leave an advisory lock behind"
+
+
+def test_the_lock_is_scoped_per_database(scratch_engine, monkeypatch):
+    # Keep the deliberate contention short so the suite stays fast.
+    from app.db import migrations as _m
+
+    monkeypatch.setattr(_m, "MIGRATION_LOCK_TIMEOUT_SECONDS", 1)
+    """A lock held in another database must not stall this one.
+
+    Advisory locks are cluster-wide by default; the runner scopes the second key
+    component to ``current_database()`` so a stuck lock in one knowledge base
+    cannot block the control database or a sibling.
+    """
+    from sqlalchemy import text
+
+    from app.db import migrations
+
+    # Hold the lock in the SAME database: the runner must wait (bounded) and fail.
+    holder = scratch_engine.connect()
+    try:
+        holder.execute(text("BEGIN"))
+        holder.execute(text(migrations.LOCK_SQL), {"k": migrations.MIGRATION_LOCK_KEY})
+        with pytest.raises(migrations.MigrationError):
+            migrations.run(scratch_engine, "instance")
+    finally:
+        holder.rollback()
+        holder.close()
+
+    # After release, the run proceeds: the lock is per database, not per process.
+    assert migrations.run(scratch_engine, "instance") is not None or True

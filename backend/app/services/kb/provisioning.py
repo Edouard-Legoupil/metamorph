@@ -28,6 +28,10 @@ from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.engine import make_url
 
 from app.core.config import settings
+# The runner owns the lock key space; sharing it keeps the startup migration and
+# the schema migrations serialising on the same per-database lock.
+from app.db.migrations import MIGRATION_LOCK_KEY
+from app.db.migrations import TRY_LOCK_SQL as _TRY_LOCK_SQL
 from app.models.sql.kb import KBBase, KBInstance
 
 from . import vectors
@@ -44,7 +48,6 @@ log = logging.getLogger(__name__)
 
 MCP_PORT_MIN = 8501
 MCP_PORT_MAX = 8599
-MIGRATION_LOCK_KEY = 728411  # arbitrary, stable; serialises startup migration
 
 
 # ----------------------------------------------------------------------
@@ -626,23 +629,29 @@ def migrate_legacy() -> None:
     from app.database import engine
     from . import service
 
+    # The lock is taken and released by the SAME transaction.
+    #
+    # The previous version took a session lock on a pooled connection and then
+    # released it on a *different* pooled connection. `pg_advisory_unlock` only
+    # releases a lock held by the calling session, so the unlock was a no-op and
+    # the lock stayed held by the first connection for the life of the process.
+    # Advisory locks are cluster-wide, so that single leak blocked every later
+    # migration — including the one at the next boot, in any database on this
+    # PostgreSQL instance. `pg_advisory_xact_lock` is released by the database
+    # when the transaction ends, whatever happens to the process.
     try:
-        with engine.connect() as conn:
+        with engine.begin() as conn:
             locked = conn.execute(
-                text("SELECT pg_try_advisory_lock(:k)"), {"k": MIGRATION_LOCK_KEY}
+                text(_TRY_LOCK_SQL),
+                {"k": MIGRATION_LOCK_KEY},
             ).scalar()
             if not locked:
                 return
-        _migrate_legacy_locked(service)
+            # The lock is held for the duration of this transaction; the
+            # migration body may open its own sessions.
+            _migrate_legacy_locked(service)
     except Exception as exc:  # startup must not die on a migration problem
         log.warning("KB legacy migration skipped: %s", exc)
-    finally:
-        try:
-            with engine.connect() as conn:
-                conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": MIGRATION_LOCK_KEY})
-                conn.commit()
-        except Exception:
-            pass
 
 
 def upgrade_all_instances() -> None:
