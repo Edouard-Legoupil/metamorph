@@ -1,0 +1,8 @@
+# The minimum a read-only query server needs. Deliberately not the backend's
+# requirements.txt: this image has no FastAPI, no docling, no torch.
+mcp>=1.2.0,<2.0.0
+starlette>=0.38.0
+uvicorn[standard]>=0.30.0
+httpx>=0.27.0
+pyyaml>=6.0.2
+psycopg2-binary>=2.9

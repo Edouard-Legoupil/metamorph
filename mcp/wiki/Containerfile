@@ -1,0 +1,17 @@
+FROM docker.io/library/python:3.11-slim
+
+WORKDIR /app
+
+# psycopg2-binary ships wheels; no libpq build deps needed.
+COPY requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . ./wiki/
+
+ENV PYTHONUNBUFFERED=1 \
+    MCP_WIKI_HOST=127.0.0.1 \
+    MCP_WIKI_PORT=8480 \
+    MCP_WIKI_TRANSPORT=streamable-http
+
+# Import path: the package is wiki/, so `wiki.server` is the entry point.
+CMD ["python", "-m", "wiki.server"]

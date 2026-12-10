@@ -1,0 +1,14 @@
+FROM docker.io/library/python:3.11-slim
+
+WORKDIR /app
+
+COPY requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . ./kb/
+
+ENV PYTHONUNBUFFERED=1 \
+    MCP_KB_HOST=127.0.0.1 \
+    MCP_KB_TRANSPORT=streamable-http
+
+CMD ["python", "-m", "kb.server"]

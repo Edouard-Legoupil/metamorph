@@ -1,0 +1,545 @@
+"""Read-only queries for one knowledge base database.
+
+The server is started with ``KB_DATABASE_NAME`` pointing at exactly one
+instance. Isolation therefore comes from the connection, not from a filter that
+a future query might forget: this process cannot see another knowledge base.
+
+Every statement is a SELECT and connections are opened ``readonly=True``. An
+agent must not be able to mutate the knowledge base, and the simplest way to
+guarantee that is to have no code that could.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from contextlib import contextmanager
+from typing import Any, Dict, List, Optional
+
+import psycopg2
+import psycopg2.extras
+
+
+def dsn() -> str:
+    explicit = os.getenv("KB_DSN")
+    if explicit:
+        return explicit
+    user = os.getenv("POSTGRES_USER", "metamorph")
+    password = os.getenv("POSTGRES_PASSWORD", "")
+    database = os.getenv("KB_DATABASE_NAME") or os.getenv("POSTGRES_DB", "metamorph")
+    host = os.getenv("POSTGRES_HOST", "127.0.0.1")
+    port = os.getenv("POSTGRES_PORT", "5432")
+    return f"postgresql://{user}:{password}@{host}:{port}/{database}"
+
+
+@contextmanager
+def connection():
+    conn = psycopg2.connect(dsn())
+    try:
+        conn.set_session(readonly=True, autocommit=False)
+        yield conn
+    finally:
+        conn.close()
+
+
+def _rows(cursor) -> List[Dict[str, Any]]:
+    return [dict(row) for row in cursor.fetchall()]
+
+
+def instance_info() -> Dict[str, Any]:
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT id, name, slug, description, status, ontology_version,
+                   auto_accept_threshold, database_name, mcp_port
+            FROM kb_instances
+            LIMIT 1
+            """
+        )
+        row = cur.fetchone()
+        return dict(row) if row else {}
+
+
+def list_cards(limit: int = 100) -> List[Dict[str, Any]]:
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT id, card_code, entity_type, title, status, version,
+                   ontology_version, confidence, updated_at
+            FROM kb_wiki_pages
+            ORDER BY entity_type, title
+            LIMIT %s
+            """,
+            (limit,),
+        )
+        return _rows(cur)
+
+
+def get_card(page_id: Optional[str] = None, title: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        if page_id:
+            cur.execute("SELECT * FROM kb_wiki_pages WHERE id = %s", (page_id,))
+        elif title:
+            cur.execute(
+                "SELECT * FROM kb_wiki_pages WHERE title ILIKE %s ORDER BY updated_at DESC LIMIT 1",
+                (f"%{title}%",),
+            )
+        else:
+            return None
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+
+def find_entities(term: str, limit: int = 20) -> List[Dict[str, Any]]:
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT id, name, entity_type, properties, provenance, confidence, status
+            FROM kb_entities
+            WHERE name ILIKE %s
+            ORDER BY entity_type, name
+            LIMIT %s
+            """,
+            (f"%{term}%", limit),
+        )
+        return _rows(cur)
+
+
+def related_entities(entity_id: str, depth: int = 2) -> Dict[str, Any]:
+    """Breadth-first traversal, bounded in depth and breadth."""
+    depth = max(1, min(int(depth), 3))
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT * FROM kb_entities WHERE id = %s", (entity_id,))
+        root = cur.fetchone()
+        if not root:
+            return {"entity": None, "neighbours": [], "edges": []}
+
+        visited = {entity_id}
+        frontier = [entity_id]
+        nodes: List[Dict[str, Any]] = []
+        edges: List[Dict[str, Any]] = []
+        for _ in range(depth):
+            if not frontier:
+                break
+            cur.execute(
+                """
+                SELECT r.id, r.subject_id, r.predicate, r.object_id, r.provenance,
+                       s.name AS subject_name, s.entity_type AS subject_type,
+                       o.name AS object_name, o.entity_type AS object_type
+                FROM kb_relationships r
+                JOIN kb_entities s ON s.id = r.subject_id
+                JOIN kb_entities o ON o.id = r.object_id
+                WHERE r.subject_id = ANY(%s) OR r.object_id = ANY(%s)
+                LIMIT 200
+                """,
+                (frontier, frontier),
+            )
+            rows = _rows(cur)
+            next_frontier: List[str] = []
+            for row in rows:
+                edges.append(row)
+                for side in ("subject", "object"):
+                    node_id = row[f"{side}_id"]
+                    if node_id in visited:
+                        continue
+                    visited.add(node_id)
+                    next_frontier.append(node_id)
+                    nodes.append(
+                        {
+                            "id": node_id,
+                            "name": row[f"{side}_name"],
+                            "entity_type": row[f"{side}_type"],
+                        }
+                    )
+            frontier = next_frontier
+        return {"entity": dict(root), "neighbours": nodes, "edges": edges}
+
+
+def registry_status() -> Dict[str, Any]:
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            "SELECT status, count(*) AS n FROM kb_registry_documents GROUP BY status ORDER BY status"
+        )
+        by_status = {row["status"]: row["n"] for row in _rows(cur)}
+        cur.execute(
+            """
+            SELECT id, title, canonical_url, content_hash, status, version, publication_date
+            FROM kb_registry_documents
+            ORDER BY discovered_at DESC
+            LIMIT 50
+            """
+        )
+        documents = _rows(cur)
+    return {"by_status": by_status, "documents": documents}
+
+
+def pending_suggestions(limit: int = 50) -> List[Dict[str, Any]]:
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT id, suggestion_type, entity_type, title, summary, confidence, status,
+                   payload, evidence, created_at
+            FROM kb_suggestions
+            WHERE status = 'pending'
+            ORDER BY confidence DESC, created_at DESC
+            LIMIT %s
+            """,
+            (limit,),
+        )
+        return _rows(cur)
+
+
+def ontology_summary() -> Dict[str, Any]:
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            "SELECT version, change_summary, created_at FROM kb_ontology_versions ORDER BY version DESC LIMIT 1"
+        )
+        version = cur.fetchone()
+        cur.execute("SELECT entity_type, count(*) AS n FROM kb_entities GROUP BY entity_type")
+        population = {row["entity_type"]: row["n"] for row in _rows(cur)}
+        cur.execute("SELECT predicate, count(*) AS n FROM kb_relationships GROUP BY predicate")
+        relationships = {row["predicate"]: row["n"] for row in _rows(cur)}
+        cur.execute(
+            "SELECT kind, label, occurrences FROM kb_unmapped_signals WHERE resolved = false ORDER BY occurrences DESC LIMIT 50"
+        )
+        unmapped = _rows(cur)
+    document = {}
+    if version:
+        with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT document FROM kb_ontology_versions WHERE version = %s", (version["version"],)
+            )
+            row = cur.fetchone()
+            document = row["document"] if row else {}
+    return {
+        "version": dict(version) if version else None,
+        "entity_types": [t.get("name") for t in (document or {}).get("entity_types", [])],
+        "population": population,
+        "relationship_population": relationships,
+        "unmapped_signals": unmapped,
+    }
+
+
+def lexical_search(term: str, limit: int = 10) -> Dict[str, List[Dict[str, Any]]]:
+    pattern = f"%{term}%"
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT id, card_code, entity_type, title, status
+            FROM kb_wiki_pages
+            WHERE title ILIKE %s OR sections::text ILIKE %s
+            LIMIT %s
+            """,
+            (pattern, pattern, limit),
+        )
+        cards = _rows(cur)
+        cur.execute(
+            """
+            SELECT id, name, entity_type
+            FROM kb_entities
+            WHERE name ILIKE %s
+            LIMIT %s
+            """,
+            (pattern, limit),
+        )
+        entities = _rows(cur)
+        cur.execute(
+            """
+            SELECT id, title, canonical_url, status
+            FROM kb_registry_documents
+            WHERE title ILIKE %s OR snippet ILIKE %s
+            LIMIT %s
+            """,
+            (pattern, pattern, limit),
+        )
+        documents = _rows(cur)
+    return {"cards": cards, "entities": entities, "documents": documents}
+
+
+def semantic_search(embedding: List[float], limit: int = 10) -> List[Dict[str, Any]]:
+    literal = "[" + ",".join(repr(float(v)) for v in embedding) + "]"
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT document_id, metadata,
+                   1 - (embedding <=> CAST(%s AS vector)) AS similarity
+            FROM document_embeddings
+            ORDER BY similarity DESC
+            LIMIT %s
+            """,
+            (literal, limit),
+        )
+        return _rows(cur)
+
+
+def embedding(text: str, base_url: Optional[str] = None, model: Optional[str] = None) -> List[float]:
+    """Ask the shared embedding server for a query vector.
+
+    Returns an empty list when the server is unavailable; the caller degrades to
+    lexical search and says so.
+    """
+    import httpx
+
+    url = (base_url or os.getenv("EMBED_BASE_URL") or "http://127.0.0.1:8002/v1").rstrip("/")
+    payload = {"model": model or os.getenv("EMBEDDING_MODEL", "bge-m3"), "input": (text or "")[:4000]}
+    headers = {"Content-Type": "application/json"}
+    key = os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.post(f"{url}/embeddings", json=payload, headers=headers)
+            if resp.status_code != 200:
+                return []
+            data = resp.json().get("data") or []
+            return list(data[0].get("embedding") or []) if data else []
+    except Exception:
+        return []
+
+
+# ----------------------------------------------------------------------
+# Tools added for agent navigation (all SELECT-only)
+# ----------------------------------------------------------------------
+def list_entities(
+    term: Optional[str] = None,
+    entity_type: Optional[str] = None,
+    limit: int = 50,
+) -> List[Dict[str, Any]]:
+    """Graph entities, newest first, optionally filtered by type or name term."""
+    clauses = []
+    params: List[Any] = []
+    if term:
+        clauses.append("name ILIKE %s")
+        params.append(f"%{term}%")
+    if entity_type:
+        clauses.append("entity_type = %s")
+        params.append(entity_type)
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(limit)
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            f"""
+            SELECT id, entity_type, name, status, confidence, version, updated_at
+            FROM kb_entities
+            {where}
+            ORDER BY updated_at DESC NULLS LAST
+            LIMIT %s
+            """,
+            params,
+        )
+        return _rows(cur)
+
+
+def get_entity(entity_id: str) -> Optional[Dict[str, Any]]:
+    """One entity with its property facts and immediate edges."""
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT id, entity_type, name, properties, provenance, status,
+                   confidence, low_confidence_merge, version, created_at, updated_at
+            FROM kb_entities WHERE id = %s
+            """,
+            (entity_id,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        entity = dict(row)
+        cur.execute(
+            """
+            SELECT predicate, object_id AS other_id, 'outgoing' AS direction
+            FROM kb_relationships WHERE subject_id = %s
+            UNION ALL
+            SELECT predicate, subject_id AS other_id, 'incoming' AS direction
+            FROM kb_relationships WHERE object_id = %s
+            LIMIT 200
+            """,
+            (entity_id, entity_id),
+        )
+        entity["edges"] = _rows(cur)
+        return entity
+
+
+def list_documents(
+    status: Optional[str] = None,
+    term: Optional[str] = None,
+    limit: int = 50,
+) -> List[Dict[str, Any]]:
+    """Registry documents with their extraction state."""
+    clauses = []
+    params: List[Any] = []
+    if status:
+        clauses.append("status = %s")
+        params.append(status)
+    if term:
+        clauses.append("(title ILIKE %s OR content_text ILIKE %s)")
+        params.extend([f"%{term}%", f"%{term}%"])
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(limit)
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            f"""
+            SELECT id, title, canonical_url, status, content_type, version,
+                   extraction_state, extraction_version, extraction_error,
+                   discovered_at, ingested_at
+            FROM kb_registry_documents
+            {where}
+            ORDER BY discovered_at DESC NULLS LAST
+            LIMIT %s
+            """,
+            params,
+        )
+        return _rows(cur)
+
+
+def coverage() -> Dict[str, Any]:
+    """What this knowledge base holds, and what it has not yet absorbed.
+
+    The distinction matters to an agent: "no results" is a different answer when
+    the registry is empty than when it holds 400 validated-but-unindexed
+    documents. Returning both numbers lets the agent say which it is.
+    """
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT status, count(*) AS n FROM kb_registry_documents GROUP BY status
+            """
+        )
+        documents = {row["status"]: row["n"] for row in _rows(cur)}
+        cur.execute(
+            """
+            SELECT extraction_state, count(*) AS n FROM kb_registry_documents
+            GROUP BY extraction_state
+            """
+        )
+        extraction = {(row["extraction_state"] or "pending"): row["n"] for row in _rows(cur)}
+        cur.execute("SELECT count(*) AS n FROM kb_entities")
+        entities = cur.fetchone()["n"]
+        cur.execute("SELECT count(*) AS n FROM kb_relationships")
+        relationships = cur.fetchone()["n"]
+        cur.execute("SELECT count(*) AS n FROM kb_wiki_pages")
+        cards = cur.fetchone()["n"]
+        cur.execute(
+            "SELECT count(*) AS n FROM kb_wiki_pages WHERE status = 'draft'"
+        )
+        drafts = cur.fetchone()["n"]
+        cur.execute("SELECT count(*) AS n FROM kb_chunks")
+        chunks = cur.fetchone()["n"]
+        cur.execute(
+            "SELECT count(*) AS n FROM kb_chunks WHERE embedding_status = 'embedded'"
+        )
+        embedded = cur.fetchone()["n"]
+    return {
+        "documents_by_status": documents,
+        "extraction_by_state": extraction,
+        "entities": entities,
+        "relationships": relationships,
+        "cards": cards,
+        "draft_cards": drafts,
+        "chunks": chunks,
+        "embedded_chunks": embedded,
+        "empty_registry": not documents,
+        "unindexed_documents": documents.get("validated", 0) + documents.get("ingested", 0)
+        if not entities
+        else 0,
+    }
+
+
+def citation_health(limit: int = 200) -> Dict[str, Any]:
+    """Count cards and sections whose citations are dangling or unverified.
+
+    An agent reading a card needs to know whether its citations resolve. This
+    turns the per-section ``citation_map`` / ``citation_check`` blocks into one
+    summary, so "how much of this KB is well-sourced" is a single call rather than
+    a scan of every card.
+    """
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            "SELECT id, title, status, sections FROM kb_wiki_pages LIMIT %s",
+            (limit,),
+        )
+        rows = _rows(cur)
+
+    total_sections = 0
+    with_markers = 0
+    dangling = 0
+    unverified = 0
+    partial = 0
+    flagged_cards = []
+    for row in rows:
+        card_flagged = False
+        for key, section in (row.get("sections") or {}).items():
+            total_sections += 1
+            mapping = (section or {}).get("citation_map") or {}
+            check = (section or {}).get("citation_check") or {}
+            if mapping.get("markers"):
+                with_markers += 1
+            if mapping.get("dangling"):
+                dangling += len(mapping["dangling"])
+                card_flagged = True
+            status = check.get("status")
+            if status == "unverified":
+                unverified += 1
+                card_flagged = True
+            elif status == "partial":
+                partial += 1
+                card_flagged = True
+        if card_flagged:
+            flagged_cards.append({"id": row["id"], "title": row["title"], "status": row["status"]})
+
+    return {
+        "cards_scanned": len(rows),
+        "sections": total_sections,
+        "sections_with_citations": with_markers,
+        "dangling_markers": dangling,
+        "unverified_sections": unverified,
+        "partially_verified_sections": partial,
+        "cards_needing_review": flagged_cards[:25],
+    }
+
+
+def list_statuses() -> Dict[str, List[str]]:
+    """The status vocabulary a caller can filter on, read from the data."""
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            "SELECT DISTINCT status FROM kb_registry_documents WHERE status IS NOT NULL"
+        )
+        documents = sorted(row["status"] for row in _rows(cur))
+        cur.execute("SELECT DISTINCT status FROM kb_wiki_pages WHERE status IS NOT NULL")
+        cards = sorted(row["status"] for row in _rows(cur))
+        cur.execute("SELECT DISTINCT entity_type FROM kb_entities WHERE entity_type IS NOT NULL")
+        entity_types = sorted(row["entity_type"] for row in _rows(cur))
+    return {"documents": documents, "cards": cards, "entity_types": entity_types}
+
+
+def relations(
+    page_id: Optional[str] = None, relation_type: Optional[str] = None, limit: int = 100
+) -> List[Dict[str, Any]]:
+    """Governance edges asserted about curated resources."""
+    clauses = []
+    params: List[Any] = []
+    if page_id:
+        clauses.append("(from_id = %s OR to_id = %s)")
+        params.extend([page_id, page_id])
+    if relation_type:
+        clauses.append("relation_type = %s")
+        params.append(relation_type)
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(limit)
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        try:
+            cur.execute(
+                f"""
+                SELECT id, from_type, from_id, relation_type, to_type, to_id,
+                       origin, status, note, created_at
+                FROM kb_resource_relations
+                {where}
+                ORDER BY created_at DESC
+                LIMIT %s
+                """,
+                params,
+            )
+            return _rows(cur)
+        except psycopg2.errors.UndefinedTable:
+            conn.rollback()
+            return []
