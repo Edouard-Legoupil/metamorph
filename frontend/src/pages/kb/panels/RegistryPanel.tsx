@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { kbDelete, kbGet, kbPatch, kbPost, statusTone, shortHash, formatDate } from "../kbApi";
+import { kbDelete, kbGet, kbPatch, kbPost, kbUpload, statusTone, shortHash, formatDate } from "../kbApi";
 import { initialDirection, sortRows, typeLabel, type SortKey } from "../candidates";
 import type { KBInstance } from "../WorkspacePage";
 
@@ -91,6 +91,13 @@ export default function RegistryPanel({
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [statusFilter, setStatusFilter] = useState(view === "candidates" ? "candidate" : "all");
+  // Which source the table is restricted to. "" is every source; "none" is the
+  // documents with no source at all, which is a different question.
+  const [siteFilter, setSiteFilter] = useState<string>("");
+  const [uploadForm, setUploadForm] = useState<{ files: FileList | null; source: string }>({
+    files: null,
+    source: "",
+  });
   const [selected, setSelected] = useState<string[]>([]);
   // Which column the candidate table is ordered by. Default is newest-first,
   // which is what a curator opening a fresh crawl wants to look at.
@@ -150,11 +157,19 @@ export default function RegistryPanel({
   const filtered = useMemo(
     () =>
       sortRows(
-        documents.filter((doc) => statusFilter === "all" || doc.status === statusFilter),
+        documents
+          .filter((doc) => statusFilter === "all" || doc.status === statusFilter)
+          .filter((doc) =>
+            siteFilter === ""
+              ? true
+              : siteFilter === "none"
+              ? !doc.site_id
+              : doc.site_id === siteFilter
+          ),
         sort.key,
         sort.dir
       ),
-    [documents, statusFilter, sort]
+    [documents, statusFilter, siteFilter, sort]
   );
 
   // Select-all operates on what is on screen, not on the whole registry: a
@@ -228,6 +243,36 @@ export default function RegistryPanel({
       name: "", url: "", discovery_mode: "one_shot", schedule: "", patterns: "", scope_depth: 2,
       document_hosts: "", crawl_profile: "polite",
       cf_access_client_id: "", cf_access_client_secret: "", cf_token_url: "",
+    });
+  };
+
+  /**
+   * Upload files (or a zip of them) as an alternative to crawling a source.
+   *
+   * The files become candidates in one upload source, so they appear in the same
+   * review queue and the same per-source filter as crawled documents. A zip is
+   * expanded on the server; anything unreadable comes back by name rather than
+   * vanishing, because a curator who uploaded forty files and got thirty-six has
+   * no way to know which four are missing.
+   */
+  const uploadDocuments = async () => {
+    if (!uploadForm.files || uploadForm.files.length === 0) {
+      setError("Choose at least one file to upload.");
+      return;
+    }
+    const form = new FormData();
+    Array.from(uploadForm.files).forEach((file) => form.append("files", file));
+    if (uploadForm.source.trim()) form.append("source_name", uploadForm.source.trim());
+    await run(async () => {
+      const result = await kbUpload<any>(`/instances/${instance.id}/documents/upload`, form);
+      setUploadForm({ files: null, source: uploadForm.source });
+      const parts = [
+        `${result.imported} candidate(s) added from ${result.site?.name || "upload"}`,
+        result.duplicates ? `${result.duplicates} duplicate(s) skipped` : "",
+        result.unreadable?.length ? `${result.unreadable.length} unreadable` : "",
+        result.problems?.length ? `${result.problems.length} problem(s)` : "",
+      ].filter(Boolean);
+      return parts.join(", ") + ".";
     });
   };
 
@@ -560,6 +605,56 @@ export default function RegistryPanel({
 
           <section className="ds-card">
             <div className="ds-card__header">
+              <h2 className="ds-card__title">Or upload documents</h2>
+              <p className="ds-card__description">
+                The alternative when you already hold the files: a single report, a batch, or a zip of
+                many. Uploaded files enter the registry as <strong>candidates</strong> against one
+                source, so they are reviewed and filtered exactly like crawled ones.
+              </p>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(16rem, 1fr))", gap: "var(--space-2)" }}>
+              <div className="ds-field">
+                <label>Files or a zip</label>
+                <input
+                  type="file"
+                  multiple
+                  onChange={(e) => setUploadForm({ ...uploadForm, files: e.target.files })}
+                  accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.txt,.md,.json,.xml,.html,.htm,.rtf,.epub,.ods,.zip"
+                />
+                <span className="ds-field__hint">
+                  A zip is expanded and each document becomes its own candidate. macOS junk and
+                  unsupported files are skipped and reported.
+                </span>
+              </div>
+              <div className="ds-field">
+                <label>
+                  Source name <span className="ds-field__hint">optional</span>
+                </label>
+                <input
+                  value={uploadForm.source}
+                  onChange={(e) => setUploadForm({ ...uploadForm, source: e.target.value })}
+                  placeholder="Partner evaluations 2024"
+                />
+                <span className="ds-field__hint">
+                  Groups this batch under one source. Reuse a name to add to it; leave blank to use
+                  “Uploaded documents”.
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="ds-btn ds-btn--secondary"
+              style={{ marginTop: "var(--space-2)" }}
+              onClick={uploadDocuments}
+              disabled={busy || !uploadForm.files || uploadForm.files.length === 0}
+            >
+              <i className="fa-solid fa-arrow-up-from-bracket" aria-hidden="true" /> Upload{" "}
+              {uploadForm.files?.length ? `${uploadForm.files.length} file(s)` : "files"}
+            </button>
+          </section>
+
+          <section className="ds-card">
+            <div className="ds-card__header">
               <h2 className="ds-card__title">Declared sources</h2>
               <p className="ds-card__description">Run discovery per site, refresh it, or remove the declaration. Removing a site keeps its documents.</p>
             </div>
@@ -620,14 +715,20 @@ export default function RegistryPanel({
                           </td>
                           <td data-label="Actions">
                             <div style={{ display: "flex", gap: "var(--space-1)", flexWrap: "wrap" }}>
-                              <button
-                                type="button"
-                                className="ds-btn ds-btn--secondary ds-btn--sm"
-                                onClick={() => startDiscovery(site)}
-                                disabled={busy || activeRun !== null}
-                              >
-                                {activeRun ? "Crawling…" : "Refresh discovery"}
-                              </button>
+                              {(site.url || "").startsWith("upload:") ? (
+                                // An upload source has no URL to crawl; offering
+                                // the button would promise an action that must fail.
+                                <span className="ds-field__hint">uploaded files</span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="ds-btn ds-btn--secondary ds-btn--sm"
+                                  onClick={() => startDiscovery(site)}
+                                  disabled={busy || activeRun !== null}
+                                >
+                                  {activeRun ? "Crawling…" : "Refresh discovery"}
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className="ds-btn ds-btn--ghost ds-btn--sm"
@@ -928,13 +1029,22 @@ export default function RegistryPanel({
                 <button
                   type="button"
                   className="ds-btn ds-btn--secondary ds-btn--sm"
-                  disabled={busy || sites.length === 0}
+                  disabled={
+                    busy ||
+                    sites.filter((site) => !(site.url || "").startsWith("upload:")).length === 0
+                  }
                   onClick={() =>
                     run(async () => {
                       let created = 0;
                       let updated = 0;
                       let duplicates = 0;
-                      for (const site of sites) {
+                      // An upload source holds files, not a website: there is
+                      // nothing to crawl, and asking would fail the whole batch
+                      // on the first one.
+                      const crawlable = sites.filter(
+                        (site) => !(site.url || "").startsWith("upload:")
+                      );
+                      for (const site of crawlable) {
                         const result = await kbPost<any>(
                           `/instances/${instance.id}/sites/${site.id}/discover`,
                           {}
@@ -943,7 +1053,7 @@ export default function RegistryPanel({
                         updated += result.updated || 0;
                         duplicates += result.duplicates || 0;
                       }
-                      return `Discovery across ${sites.length} site(s): ${created} new, ${updated} updated, ${duplicates} unchanged.`;
+                      return `Discovery across ${crawlable.length} site(s): ${created} new, ${updated} updated, ${duplicates} unchanged.`;
                     })
                   }
                 >
@@ -967,6 +1077,25 @@ export default function RegistryPanel({
             <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Filter by status">
               {STATUS_FILTERS.map((status) => <option key={status} value={status}>{status === "all" ? "All statuses" : status}</option>)}
             </select>
+            <select
+              value={siteFilter}
+              onChange={(e) => setSiteFilter(e.target.value)}
+              aria-label="Filter by source"
+            >
+              <option value="">All sources</option>
+              {sites.map((site) => {
+                const count = documents.filter((doc) => doc.site_id === site.id).length;
+                const isUpload = (site.url || "").startsWith("upload:");
+                return (
+                  <option key={site.id} value={site.id}>
+                    {isUpload ? "⬆ " : ""}{site.name} ({count})
+                  </option>
+                );
+              })}
+              <option value="none">
+                No source ({documents.filter((doc) => !doc.site_id).length})
+              </option>
+            </select>
           </div>
         </div>
 
@@ -981,8 +1110,27 @@ export default function RegistryPanel({
           })}
         </div>
 
+        {siteFilter !== "" && (
+          <p className="ds-field__hint" style={{ marginTop: "var(--space-2)" }}>
+            Showing{" "}
+            <strong>
+              {siteFilter === "none"
+                ? "documents with no source"
+                : sites.find((s) => s.id === siteFilter)?.name || "one source"}
+            </strong>{" "}
+            — {filtered.length} of {documents.length}.{" "}
+            <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => setSiteFilter("")}>
+              Clear
+            </button>
+          </p>
+        )}
+
         {filtered.length === 0 ? (
-          <p className="ds-field__hint" style={{ marginTop: "var(--space-3)" }}>No documents with this status.</p>
+          <p className="ds-field__hint" style={{ marginTop: "var(--space-3)" }}>
+            {statusFilter === "all" && siteFilter === ""
+              ? "No documents yet."
+              : "No documents match this status and source."}
+          </p>
         ) : (
           <div className="ds-table-wrap" style={{ marginTop: "var(--space-3)" }}>
             <table className="ds-table ds-table--stack">

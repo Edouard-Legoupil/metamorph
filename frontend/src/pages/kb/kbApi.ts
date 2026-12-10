@@ -46,6 +46,17 @@ export async function kbDelete<T = any>(path: string): Promise<T> {
   return parse<T>(await apiFetch(`${KB_BASE}${path}`, { method: "DELETE" }));
 }
 
+/**
+ * Upload files as `multipart/form-data`.
+ *
+ * Deliberately does not set Content-Type: the browser must add the multipart
+ * boundary, and setting the header by hand omits it — which fails the request
+ * with an unhelpful "missing boundary" error rather than anything about files.
+ */
+export async function kbUpload<T = any>(path: string, form: FormData): Promise<T> {
+  return parse<T>(await apiFetch(`${KB_BASE}${path}`, { method: "POST", body: form }));
+}
+
 export function statusTone(status: string): string {
   switch (status) {
     case "complete":

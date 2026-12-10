@@ -40,10 +40,16 @@ export async function apiFetch(path: string, options: any = {}) {
     typeof window !== "undefined" ? window.localStorage.getItem("API_KEY") : null;
   const resolved = resolveApiUrl(path);
   options.credentials = options.credentials ?? "include";
+  // A FormData body must keep the browser's own Content-Type: it carries the
+  // multipart boundary, and setting the header by hand omits it, which fails the
+  // request with "missing boundary" instead of anything about the files.
+  const isForm = typeof FormData !== "undefined" && options.body instanceof FormData;
   options.headers = {
     ...(options.headers || {}),
     ...(apiKey ? { "X-API-Key": apiKey } : {}),
-    "Content-Type": options.headers?.["Content-Type"] || "application/json"
+    ...(isForm
+      ? {}
+      : { "Content-Type": options.headers?.["Content-Type"] || "application/json" }),
   };
   const resp = await fetch(resolved, options);
   // Handle unauthorized. An edge-proxy 401 carries WWW-Authenticate and is not
