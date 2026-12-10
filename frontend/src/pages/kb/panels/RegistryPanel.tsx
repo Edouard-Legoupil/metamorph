@@ -38,6 +38,10 @@ interface Document {
   discovered_at: string;
   rejection_reason: string | null;
   crawl_metadata: Record<string, any>;
+  // Every source that included this document. A document is unique by content,
+  // so the same PDF on two sites is one row with two entries here.
+  source_count?: number;
+  sources?: { site_id: string | null; site_name: string | null; url: string | null }[];
 }
 
 interface DiscoveryRun {
@@ -1230,6 +1234,12 @@ export default function RegistryPanel({
                         <div className="ds-field__hint">
                           {doc.content_type} · v{doc.version} · {doc.canonical_url}
                         </div>
+                        {(doc.source_count ?? 0) > 1 && (
+                          <div className="ds-field__hint">
+                            <i className="fa-solid fa-diagram-project" aria-hidden="true" /> found in{" "}
+                            {doc.source_count} sources
+                          </div>
+                        )}
                         <div className="ds-field__hint">
                           {(doc.crawl_metadata?.kind === "binary"
                             ? `${Math.round((doc.crawl_metadata?.bytes || 0) / 1024)} KB`
@@ -1285,6 +1295,18 @@ export default function RegistryPanel({
                             {doc.crawl_metadata?.indexed && <span className="ds-badge ds-badge--success">indexed</span>}{" "}
                             {doc.crawl_metadata?.chunks != null && <span className="ds-badge">{doc.crawl_metadata.chunks} chunks</span>}{" "}
                             {doc.crawl_metadata?.embedded != null && <span className="ds-badge">{doc.crawl_metadata.embedded} embedded</span>}
+                            {(doc.sources?.length ?? 0) > 0 && (
+                              <div className="ds-field__hint" style={{ marginTop: "var(--space-2)" }}>
+                                <strong>Sources:</strong>{" "}
+                                {doc.sources!.map((src, index) => (
+                                  <span key={`${src.site_id ?? "none"}-${index}`}>
+                                    {index > 0 && " · "}
+                                    {src.site_name || "no source"}
+                                    {src.url && src.url !== doc.canonical_url ? ` (${src.url})` : ""}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                             {doc.crawl_metadata?.diff && (
                               <details style={{ marginTop: "var(--space-2)" }}>
                                 <summary style={{ cursor: "pointer" }}>Diff against the previous version</summary>
