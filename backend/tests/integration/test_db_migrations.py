@@ -211,3 +211,31 @@ def test_concurrent_first_boot_does_not_race_the_ledger(scratch_engine):
         ).fetchall()
     # One row per migration, no duplicates.
     assert len(rows) == len({(r[0], r[1]) for r in rows})
+
+
+def test_the_tolerant_ledger_retries_a_lost_race(scratch_engine, monkeypatch):
+    """Regression: the retry branch referenced `time` without importing it, so
+    the exact path that handles a concurrent creator would have raised
+    NameError instead of retrying. The normal suite never took that branch.
+    """
+    from sqlalchemy import text
+
+    from app.db import migrations
+
+    calls = {"n": 0}
+    real_ensure = migrations._ensure_ledger
+
+    def flaky(conn):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # First attempt loses the race: a concurrent creator won.
+            raise migrations.SQLAlchemyError("duplicate key ... pg_type_typname_nsp_index")
+        return real_ensure(conn)
+
+    monkeypatch.setattr(migrations, "_ensure_ledger", flaky)
+    with scratch_engine.connect() as conn:
+        migrations._ensure_ledger_tolerant(conn)
+        assert conn.execute(
+            text("SELECT to_regclass('schema_migrations')")
+        ).scalar() is not None
+    assert calls["n"] == 2, "the loser must retry exactly once after the sleep"
