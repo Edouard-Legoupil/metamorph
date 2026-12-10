@@ -543,3 +543,101 @@ def relations(
         except psycopg2.errors.UndefinedTable:
             conn.rollback()
             return []
+
+
+# ----------------------------------------------------------------------
+# Strategic frameworks and document mapping
+#
+# A framework is a versioned vocabulary a document is scored against. These
+# queries answer the question the capability exists for: which documents are
+# evidence for this component, and how strongly. Read-only, like every other
+# statement in this module.
+# ----------------------------------------------------------------------
+BANDS = ("NOT_RELEVANT", "PERIPHERAL", "RELEVANT", "FUNDAMENTAL")
+
+
+def list_frameworks() -> List[Dict[str, Any]]:
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT f.id, f.name, f.slug, f.version, f.status, f.description,
+                   f.published_at,
+                   (SELECT count(*) FROM kb_framework_components c
+                     WHERE c.framework_id = f.id) AS component_count
+            FROM kb_frameworks f
+            ORDER BY f.slug, f.version DESC
+            """
+        )
+        return _rows(cur)
+
+
+def framework_components(framework: str) -> Dict[str, Any]:
+    """One framework version (by id or slug, latest if ambiguous) and its components."""
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT id, name, slug, version, status, description, published_at
+            FROM kb_frameworks
+            WHERE id = %s OR slug = %s
+            ORDER BY version DESC
+            LIMIT 1
+            """,
+            (framework, framework),
+        )
+        head = cur.fetchone()
+        if not head:
+            return {"framework": None, "components": []}
+        cur.execute(
+            """
+            SELECT id, code, title, description, parent_id, level, sort_order
+            FROM kb_framework_components
+            WHERE framework_id = %s
+            ORDER BY level, sort_order, code
+            """,
+            (head["id"],),
+        )
+        return {"framework": dict(head), "components": _rows(cur)}
+
+
+def document_mappings(document_id: str) -> List[Dict[str, Any]]:
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT m.document_id, m.score, m.band, m.reasoning, m.evidence,
+                   m.run_id, c.code AS component_code, c.title AS component_title,
+                   f.slug AS framework_slug, f.version AS framework_version
+            FROM kb_document_mappings m
+            JOIN kb_framework_components c ON c.id = m.component_id
+            JOIN kb_frameworks f ON f.id = m.framework_id
+            WHERE m.document_id = %s
+            ORDER BY m.score DESC
+            """,
+            (document_id,),
+        )
+        return _rows(cur)
+
+
+def component_documents(
+    component_code: str, min_band: Optional[str] = None, limit: int = 20
+) -> List[Dict[str, Any]]:
+    allowed = list(BANDS)
+    if min_band:
+        if min_band not in BANDS:
+            raise ValueError(f"min_band must be one of {', '.join(BANDS)}")
+        allowed = list(BANDS[BANDS.index(min_band):])
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT m.document_id, d.title, d.canonical_url, m.score, m.band,
+                   f.slug AS framework_slug, f.version AS framework_version
+            FROM kb_document_mappings m
+            JOIN kb_framework_components c ON c.id = m.component_id
+            JOIN kb_frameworks f ON f.id = m.framework_id
+            LEFT JOIN kb_registry_documents d ON d.id = m.document_id
+            WHERE upper(c.code) = upper(%s) AND m.band = ANY(%s)
+            ORDER BY m.score DESC
+            LIMIT %s
+            """,
+            (component_code, allowed, limit),
+        )
+        return _rows(cur)

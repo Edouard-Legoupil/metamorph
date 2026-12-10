@@ -31,6 +31,10 @@ EXPECTED_TOOLS = {
     "kb_pending_suggestions",
     "kb_ontology",
     "kb_relations",
+    "kb_list_frameworks",
+    "kb_framework_components",
+    "kb_document_mappings",
+    "kb_component_documents",
 }
 
 
@@ -81,6 +85,18 @@ def test_related_entities_bounds_the_depth():
 def test_registry_rejects_a_non_integer_limit():
     payload = json.loads(server.kb_registry(limit="lots"))
     assert "error" in payload
+
+
+def test_framework_tools_refuse_a_missing_identifier():
+    assert "error" in json.loads(server.kb_framework_components(""))
+    assert "error" in json.loads(server.kb_document_mappings(""))
+    assert "error" in json.loads(server.kb_component_documents(""))
+
+
+def test_component_documents_names_the_valid_bands():
+    payload = json.loads(server.kb_component_documents("GCM7", min_band="NONSENSE"))
+    assert "error" in payload
+    assert "FUNDAMENTAL" in payload["error"]
 
 
 def test_queries_module_is_select_only():

@@ -338,6 +338,65 @@ def kb_relations(page_id: Optional[str] = None, relation_type: Optional[str] = N
     return _json(queries.relations(page_id=page_id, relation_type=relation_type))
 
 
+# ----------------------------------------------------------------------
+# Strategic frameworks and mapping
+# ----------------------------------------------------------------------
+@mcp.tool()
+def kb_list_frameworks() -> str:
+    """The strategic frameworks this knowledge base scores documents against.
+
+    A framework is a versioned vocabulary (for example the GCM objectives). A
+    newer version is a separate entry because its wording changed.
+    """
+    return _json(queries.list_frameworks())
+
+
+@mcp.tool()
+def kb_framework_components(framework: str) -> str:
+    """The components of one framework, by id or slug. Use the codes with the
+    other mapping tools; nested components carry a parent and a level."""
+    if not (framework or "").strip():
+        return _fail("framework id or slug is required")
+    return _json(queries.framework_components(framework.strip()))
+
+
+@mcp.tool()
+def kb_document_mappings(document_id: str) -> str:
+    """How strongly a document addresses each framework component.
+
+    Scores are banded: FUNDAMENTAL and RELEVANT are the ones worth an expert's
+    attention; PERIPHERAL is thin; NOT_RELEVANT is absent. ``evidence.verified``
+    says whether the quoted passage was found in the text the model read - prefer
+    verified scores and treat an unverified one as a lead, not a fact.
+    """
+    if not (document_id or "").strip():
+        return _fail("document_id is required")
+    return _json(queries.document_mappings(document_id.strip()))
+
+
+@mcp.tool()
+def kb_component_documents(
+    component_code: str, min_band: str = "RELEVANT", limit: int = 20
+) -> str:
+    """Documents that are evidence for one framework component, strongest first.
+
+    ``min_band`` is one of NOT_RELEVANT, PERIPHERAL, RELEVANT, FUNDAMENTAL; it
+    defaults to RELEVANT so the answer is the shortlist an analyst wants. An
+    empty list means nothing scored at or above the band - widen it or ingest
+    more, rather than reading the empty answer as certainty.
+    """
+    if not (component_code or "").strip():
+        return _fail("component_code is required")
+    try:
+        limit = _limit(limit)
+        rows = queries.component_documents(
+            component_code.strip(), min_band=min_band, limit=limit
+        )
+    except ValueError as exc:
+        return _fail(str(exc))
+    return _json(rows)
+
+
 class BearerGate:
     """Optional bearer-token gate in front of the MCP app.
 
