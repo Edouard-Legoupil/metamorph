@@ -17,6 +17,9 @@ class MockResponse:
         self.headers = headers or {}
         self.content = content
 
+    def json(self):
+        return json.loads(self.text or "{}")
+
 
 def _create_mock_session(responses):
     """Create a mock session with pre-defined responses"""
@@ -393,23 +396,20 @@ def test_cloudflare_config():
     assert config.cf_access_client_secret == "test-client-secret"
 
 
-def test_crawler_with_cloudflare_auth():
-    """Test crawler initialization with Cloudflare authentication"""
+def test_crawler_sends_the_service_token_without_an_exchange():
+    """A service token IS the credential: both headers, and no token call.
+
+    The previous version minted an OAuth2 bearer at a hardcoded global URL, which
+    no protected site accepted — so a working credential looked like a failed one.
+    """
     from app.services.website_crawler.crawler import WebsiteCrawler, CloudflareConfig
-    
+
     with patch('requests.Session') as mock_session_class:
         mock_session = MagicMock()
+        mock_session.headers = MagicMock()
         mock_session_class.return_value = mock_session
-        
+
         with patch('requests.post') as mock_post:
-            # Mock token response from Cloudflare
-            mock_token_response = MockResponse(
-                status_code=200,
-                text=json.dumps({"access_token": "test-token", "expires_in": 3600}),
-                headers={'Content-Type': 'application/json'}
-            )
-            mock_post.return_value = mock_token_response
-            
             crawler = WebsiteCrawler(
                 base_url="https://example.com",
                 cloudflare=CloudflareConfig(
@@ -418,51 +418,90 @@ def test_crawler_with_cloudflare_auth():
                     cf_access_client_secret="test-secret",
                 ),
             )
-            
-            # Verify token was requested
-            assert mock_post.called
-            # Verify session was created
+
+            assert not mock_post.called, "a service token needs no token exchange"
+            headers = crawler._cloudflare_request_headers()
+            assert headers["CF-Access-Client-Id"] == "test-id"
+            assert headers["CF-Access-Client-Secret"] == "test-secret"
+            assert "Authorization" not in headers
             assert crawler.session is not None
 
 
-def test_cloudflare_token_refresh():
-    """Test Cloudflare token refresh logic"""
+def test_an_explicit_token_url_still_mints_a_bearer_alongside_the_service_token():
+    """The OAuth2 mechanism survives, but only where the operator says it exists.
+
+    A token URL belongs to the deployment's own Access domain, so it cannot be
+    defaulted. When it is given, the bearer is added and the service token is
+    kept: a request that satisfies the policy is one the site answers, and which
+    mechanism satisfied it is the site's business.
+    """
     from app.services.website_crawler.crawler import WebsiteCrawler, CloudflareConfig
-    
+
     with patch('requests.Session') as mock_session_class:
         mock_session = MagicMock()
+        mock_session.headers = MagicMock()
         mock_session_class.return_value = mock_session
-        
+
         with patch('requests.post') as mock_post:
-            # Mock token response - initially returns no token (simulating expired/missing)
-            # Then returns valid token on refresh
-            mock_token_response_no_token = MockResponse(
-                status_code=200,
-                text=json.dumps({"access_token": "", "expires_in": 0}),
-                headers={'Content-Type': 'application/json'}
-            )
-            mock_token_response_valid = MockResponse(
+            mock_post.return_value = MockResponse(
                 status_code=200,
                 text=json.dumps({"access_token": "refreshed-token", "expires_in": 3600}),
-                headers={'Content-Type': 'application/json'}
+                headers={'Content-Type': 'application/json'},
             )
-            mock_post.side_effect = [mock_token_response_no_token, mock_token_response_valid]
-            
+
             crawler = WebsiteCrawler(
                 base_url="https://example.com",
                 cloudflare=CloudflareConfig(
                     enabled=True,
                     cf_access_client_id="test-id",
                     cf_access_client_secret="test-secret",
+                    token_url="https://team.cloudflareaccess.com/cdn-cgi/access/token",
                     auto_refresh=True,
                 ),
             )
-            
-            # After init, token might be empty string, so trigger refresh
-            _refreshed = crawler._refresh_cloudflare_token_if_needed()
-            
-            # Should have tried to refresh
-            assert mock_post.call_count >= 1
+
+            assert mock_post.called, "an explicit token URL must be used"
+            headers = crawler._cloudflare_request_headers()
+            assert headers["Authorization"] == "Bearer refreshed-token"
+            assert headers["CF-Access-Client-Id"] == "test-id"
+
+
+def test_no_credential_means_no_auth_headers():
+    from app.services.website_crawler.crawler import WebsiteCrawler, CloudflareConfig
+
+    crawler = WebsiteCrawler(base_url="https://example.com")
+    assert crawler._cloudflare_request_headers() == {}
+    assert crawler._get_auth_headers() == {}
+
+
+def test_a_pdf_viewer_url_resolves_to_the_document_it_displays():
+    """UNHCR serves reports through a PDF.js viewer; fetching the viewer returns
+    its toolbar, not the report."""
+    from app.services.website_crawler.crawler import WebsiteCrawler
+
+    crawler = WebsiteCrawler(base_url="https://www.unhcr.org")
+
+    pdfjs = (
+        "https://www.unhcr.org/media/12345/pdf.js/web/viewer.html"
+        "?file=/sites/default/files/2024-05/report.pdf&page=3"
+    )
+    assert crawler.normalize_url(pdfjs) == "https://www.unhcr.org/sites/default/files/2024-05/report.pdf"
+
+    stock = "https://example.org/web/viewer.html?file=docs/annual.pdf"
+    assert crawler.normalize_url(stock) == "https://example.org/web/docs/annual.pdf"
+
+    plain = "https://example.org/reports/2024.pdf"
+    assert crawler.normalize_url(plain) == "https://example.org/reports/2024.pdf"
+
+
+def test_a_file_parameter_on_a_non_viewer_link_is_left_alone():
+    """`/download?file=report.pdf` is a download endpoint, not a viewer: the
+    document is what that URL serves."""
+    from app.services.website_crawler.crawler import WebsiteCrawler
+
+    crawler = WebsiteCrawler(base_url="https://example.org")
+    url = "https://example.org/download?file=report.pdf"
+    assert crawler.normalize_url(url) == url
 
 
 def test_crawler_with_basic_auth():
@@ -521,12 +560,20 @@ def test_is_cloudflare_challenge():
     mock_response.headers = {"Server": "cloudflare", "CF-Ray": "12345"}
     
     assert crawler.is_cloudflare_challenge(mock_response) is True
-    
-    # Test with 429 status
+
+    # A 429 is throttling, not a challenge: the crawl still stops, but nothing is
+    # solved by a credential and the message says so.
     mock_response.status_code = 429
     mock_response.text = "Too many requests"
     mock_response.headers = {"CF-Ray": "12345"}
-    assert crawler.is_cloudflare_challenge(mock_response) is True
+    assert crawler.is_cloudflare_challenge(mock_response) is False
+    assert crawler.block_reason(mock_response)["kind"] == "throttled"
+
+    # A genuine bot challenge is recognised, and is distinct from Access.
+    mock_response.status_code = 403
+    mock_response.text = "<html>Enable JavaScript</html>"
+    mock_response.headers = {"server": "cloudflare", "cf-mitigated": "challenge"}
+    assert crawler.block_reason(mock_response)["kind"] == "challenge"
     
     # Test non-Cloudflare response
     mock_response.status_code = 404

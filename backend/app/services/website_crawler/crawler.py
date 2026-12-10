@@ -12,6 +12,8 @@ from urllib.parse import urljoin, urlparse, urlunparse
 from collections import deque
 from dataclasses import dataclass, field
 
+from app.services import document_access
+
 from .url_validator import validate_url, extract_domain, URLValidationError
 from .robots_parser import fetch_robots_txt, check_url_against_robots
 from .sitemap_parser import SCRAPABLE_FILE_TYPES, NON_SCRAPABLE_EXTENSIONS
@@ -32,11 +34,24 @@ DEFAULT_HEADERS = {
 
 @dataclass
 class CloudflareConfig:
-    """Configuration for Cloudflare authentication"""
+    """Configuration for Cloudflare Access.
+
+    A service token — the client id and secret — is presented on every request as
+    ``CF-Access-Client-Id`` / ``CF-Access-Client-Secret``. That pair *is* the
+    credential; no token exchange is involved.
+
+    ``token_url`` is for the separate OAuth2 client-credentials mechanism and is
+    empty by default on purpose: the endpoint belongs to the deployment's own
+    Access domain (``https://<team>.cloudflareaccess.com/...``), so a global
+    default cannot be correct. A previous version hardcoded
+    ``https://www.cloudflare.com/cdn-cgi/access/cfaccess`` and minted a bearer
+    that no protected site accepted, which made a working credential look like a
+    failed one.
+    """
     enabled: bool = False
     cf_access_client_id: str = ""
     cf_access_client_secret: str = ""
-    token_url: str = "https://www.cloudflare.com/cdn-cgi/access/cfaccess"  # Default Cloudflare auth URL
+    token_url: str = ""
     token: Optional[str] = None
     token_expiry: float = 0.0  # Unix timestamp when token expires
     auto_refresh: bool = True
@@ -171,68 +186,74 @@ class WebsiteCrawler:
         if self.config.cookies:
             self.session.cookies.update(self.config.cookies)
         
-        # Add Cloudflare token if available
-        if self.config.cloudflare.enabled and self.config.cloudflare.token:
-            self.session.headers["Authorization"] = f"Bearer {self.config.cloudflare.token}"
-        
+        # Add the site's Cloudflare Access credential: the service token headers,
+        # plus a bearer only if one was minted for a configured token URL.
+        if self.config.cloudflare.enabled:
+            self.session.headers.update(self._cloudflare_request_headers())
+
         return self.session
     
     def _init_cloudflare_session(self) -> None:
-        """
-        Initialize Cloudflare authentication.
-        Gets token from Cloudflare using client ID and secret.
-        
-        Cloudflare Access uses OAuth2 client credentials flow.
-        Token URL: https://<team-name>.cloudflareaccess.com/cdn-cgi/access/cfaccess
+        """Apply the site's Cloudflare Access credential.
+
+        The service token headers are computed here, once, and stored on the
+        config; ``_init_session`` copies them onto the session. An OAuth2 bearer
+        is minted only when the operator supplied a ``token_url`` for their own
+        Access domain — see ``CloudflareConfig`` for why there is no default.
         """
         if not self.config.cloudflare.cf_access_client_id or not self.config.cloudflare.cf_access_client_secret:
             raise ValueError("Cloudflare client ID and secret are required when enabled")
-        
-        # Get token from Cloudflare
-        token_data = self._get_cloudflare_token()
+
+        token_data = (
+            self._get_cloudflare_token()
+            if self.config.cloudflare.token_url
+            else None
+        )
         if token_data:
             self.config.cloudflare.token = token_data.get("access_token")
             expiry = token_data.get("expires_in", 3600)  # Default 1 hour
             self.config.cloudflare.token_expiry = time.time() + expiry - 60  # 1 minute buffer
     
     def _get_cloudflare_token(self) -> Optional[Dict[str, Any]]:
+        """Mint an OAuth2 bearer for the configured ``token_url``.
+
+        Optional and off by default: a service token needs no exchange. Kept for
+        deployments whose Access policy really does issue bearer tokens, and
+        routed through the same helper the knowledge-base discovery path uses so
+        the two cannot diverge.
         """
-        Get access token from Cloudflare using client credentials.
-        
-        Returns:
-            Dictionary with token data or None if failed
-        """
-        try:
-            # Prepare request data
-            data = {
-                "grant_type": "client_credentials",
-                "client_id": self.config.cloudflare.cf_access_client_id,
-                "client_secret": self.config.cloudflare.cf_access_client_secret,
-                "audience": self.base_url,
-            }
-            
-            headers = {
-                "Content-Type": "application/x-www-form-urlencoded",
-                "User-Agent": USER_AGENT,
-            }
-            
-            # Send token request
-            response = requests.post(
-                self.config.cloudflare.token_url,
+        headers, _note = document_access.access_headers(
+            self.config.cloudflare.cf_access_client_id,
+            self.config.cloudflare.cf_access_client_secret,
+            self.config.cloudflare.token_url,
+            post=lambda url, data=None, headers=None: requests.post(
+                url,
                 data=data,
-                headers=headers,
+                headers={**(headers or {}), "User-Agent": USER_AGENT},
                 timeout=self.config.timeout,
-            )
-            
-            if response.status_code == 200:
-                return response.json()
-            else:
-                # Log error but continue without Cloudflare auth
-                return None
-                
-        except Exception:  # noqa: BLE001 - Cloudflare auth is optional
-            # Log error but continue without Cloudflare auth
-            return None
+            ),
+            timeout=self.config.timeout,
+        )
+        token = headers.get("Authorization", "")
+        if token.lower().startswith("bearer "):
+            return {"access_token": token.split(" ", 1)[1], "expires_in": 3600}
+        return None
+
+    def _cloudflare_request_headers(self) -> Dict[str, str]:
+        """The headers every request to this site carries.
+
+        The service token is the deployment-visible credential, so it is sent even
+        when a bearer was also minted: a request that satisfies the Access policy
+        is one the site answers, and which mechanism satisfied it is the site's
+        business.
+        """
+        headers = document_access.service_token_headers(
+            self.config.cloudflare.cf_access_client_id,
+            self.config.cloudflare.cf_access_client_secret,
+        )
+        if self.config.cloudflare.token:
+            headers["Authorization"] = f"Bearer {self.config.cloudflare.token}"
+        return headers
     
     def _refresh_cloudflare_token_if_needed(self) -> bool:
         """
@@ -252,7 +273,7 @@ class WebsiteCrawler:
                 expiry = token_data.get("expires_in", 3600)
                 self.config.cloudflare.token_expiry = time.time() + expiry - 60
                 if self.session:
-                    self.session.headers["Authorization"] = f"Bearer {self.config.cloudflare.token}"
+                    self.session.headers.update(self._cloudflare_request_headers())
                 return True
             return False
         
@@ -264,47 +285,39 @@ class WebsiteCrawler:
                 expiry = token_data.get("expires_in", 3600)
                 self.config.cloudflare.token_expiry = time.time() + expiry - 60
                 if self.session:
-                    self.session.headers["Authorization"] = f"Bearer {self.config.cloudflare.token}"
+                    self.session.headers.update(self._cloudflare_request_headers())
                 return True
-        
+
         return False
     
+    def block_reason(self, response: requests.Response) -> Optional[Dict[str, str]]:
+        """Why the site answered instead of returning content, classified.
+
+        A bot challenge and an Access policy are both Cloudflare and both a 403,
+        and only one of them is solved by a service token. The classification is
+        shared with the knowledge-base discovery path.
+        """
+        return document_access.classify_block(
+            response.status_code, response.headers, getattr(response, "text", "") or ""
+        )
+
     def is_cloudflare_challenge(self, response: requests.Response) -> bool:
-        """
-        Check if a response indicates a Cloudflare challenge.
-        
-        Args:
-            response: HTTP response to check
-            
-        Returns:
-            True if response indicates Cloudflare challenge
-        """
-        if response.status_code in [403, 429, 503]:
-            # Check for Cloudflare-specific indicators
-            content = response.text.lower()
-            headers = response.headers
-            
-            # Cloudflare challenge indicators
-            if "cloudflare" in content or "cloudflare" in str(headers).lower():
-                return True
-            if "cf-ray" in str(headers).lower():
-                return True
-            if "access denied" in content:
-                return True
-        
-        return False
+        """Whether the response is a Cloudflare block (challenge or Access)."""
+        block = self.block_reason(response)
+        return bool(block) and block["kind"] in (
+            document_access.CHALLENGE,
+            document_access.ACCESS,
+        )
     
     def _get_auth_headers(self) -> Dict[str, str]:
+        """Authentication headers for requests to this site.
+
+        Includes the Cloudflare Access service token when configured — the
+        mechanism the knowledge-base discovery path and proposal-drafter both use.
         """
-        Get authentication headers for requests.
-        
-        Returns:
-            Dictionary of headers including Cloudflare token if available
-        """
-        headers = {}
-        if self.config.cloudflare.enabled and self.config.cloudflare.token:
-            headers["Authorization"] = f"Bearer {self.config.cloudflare.token}"
-        return headers
+        if not self.config.cloudflare.enabled:
+            return {}
+        return self._cloudflare_request_headers()
     
     def fetch_robots(self) -> Dict[str, Any]:
         """
@@ -442,7 +455,12 @@ class WebsiteCrawler:
             
             # Remove duplicate slashes
             url = re.sub(r'(https?://[^/]+)/+', r'\1/', url)
-            
+
+            # A PDF.js viewer page displays a document rather than being one.
+            # Resolving the `file` parameter here means the crawler records and
+            # fetches the report instead of an HTML shell with no text in it.
+            url = document_access.resolve_document_url(url)
+
             return url
             
         except (URLValidationError, Exception):
@@ -663,8 +681,8 @@ class WebsiteCrawler:
             else:
                 # Fallback to direct request
                 headers = DEFAULT_HEADERS.copy()
-                if self.config.cloudflare.enabled and self.config.cloudflare.token:
-                    headers["Authorization"] = f"Bearer {self.config.cloudflare.token}"
+                if self.config.cloudflare.enabled:
+                    headers.update(self._cloudflare_request_headers())
                 if self.config.headers:
                     headers.update(self.config.headers)
                 
@@ -680,16 +698,23 @@ class WebsiteCrawler:
             result["status_code"] = response.status_code
             result["content_type"] = response.headers.get('Content-Type', '')
             
-            # Check for Cloudflare challenge
-            if self.is_cloudflare_challenge(response):
-                result["is_cloudflare_blocked"] = True
-                result["error"] = f"Cloudflare challenge detected (status: {response.status_code})"
-                
-                # Try with Cloudflare auth if enabled and not already tried
-                if retry_on_cloudflare and self.config.cloudflare.enabled:
-                    # Force token refresh
+            # Check for an edge block: a challenge, an Access policy, or throttling
+            block = self.block_reason(response)
+            if block:
+                if block["kind"] in (document_access.CHALLENGE, document_access.ACCESS):
+                    result["is_cloudflare_blocked"] = True
+                result["error"] = f"{block['reason']}. {block['remedy']}"
+
+                # A credential is the remedy for an Access policy and is useless
+                # against a bot challenge: retrying the challenge spends a request
+                # and cannot succeed, so it is only attempted for Access.
+                if (
+                    retry_on_cloudflare
+                    and block["kind"] == document_access.ACCESS
+                    and self.config.cloudflare.enabled
+                    and (self.config.cloudflare.cf_access_client_id or self.config.cloudflare.token_url)
+                ):
                     self._init_cloudflare_session()
-                    # Retry with fresh token
                     return self.crawl_page(url, depth, retry_on_cloudflare=False)
                 return result
             
