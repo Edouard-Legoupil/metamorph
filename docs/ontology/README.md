@@ -1,3 +1,73 @@
+# Ontologies
+
+Two vocabularies ship with the application. A knowledge base is created with one
+of them and can switch later; the smaller one is the default.
+
+| File | Preset | Size | Use |
+|---|---|---|---|
+| `core-knowledge-ontology.ttl` | `core` **(default)** | 24 classes, 12 relations | Any knowledge base. General purpose. |
+| `unhcr-knowledge-ontology.ttl` | `unhcr` | 83 classes, 137 relations | A deployment that is UNHCR, and the demo instance. |
+
+## The core starter ontology
+
+A new knowledge base needs *some* declared types before extraction can produce a
+fact: with none, every sentence becomes an unmapped signal and every card comes
+out blank — which reads as a broken system rather than an unset one.
+
+The core ontology is the smallest set that still answers the questions a card
+asks:
+
+- **Who acts** — `Agent` → `Organisation` (→ `Donor`, `ImplementingPartner`), `Person`
+- **Where** — `Place` → `Country`, `Region`, `Settlement`
+- **What was done** — `Activity` → `Programme`, `Project`
+- **What is known** — `InformationResource` → `Document` (→ `Report`, `Evaluation`), `Dataset`
+- **What governs and measures** — `Policy`, `Indicator`, `Sector`
+- **In what context** — `Situation`, `Event` → `ConflictEvent`, `HazardEvent`
+
+It is deliberately *not* a domain taxonomy. Seeding 80 types a corpus will never
+mention gives a curator a vocabulary they did not choose, and most of it stays
+empty. Extend it in the ontology editor per deployment; the HKO is there for the
+organisation it was written for.
+
+### Design rules it follows
+
+1. **Abstract grouping classes**, so a relationship is declared once and applies
+   to everything below it — `locatedIn` is defined on `Place` and inherited by
+   `Country`, `Region` and `Settlement`.
+2. **Shallow hierarchy**, one parent per class. Deep or multiple inheritance is
+   a vocabulary an extractor cannot choose in and a curator cannot predict.
+3. **A description on every class and property** — it is what the extraction
+   prompt and the editor show.
+4. **Property names that match real column headers** (`population`, `iso3`,
+   `publicationDate`), because extraction resolves a table column to a property
+   by exact normalised match; the human-readable form is the `rdfs:label`.
+5. **Typed data ranges** (`xsd:date`, `xsd:integer`), so a date is stored as a
+   date.
+6. **No personal-data fields.** There is no email or phone property: a field that
+   exists is eventually populated, and a document corpus does not need contact
+   details.
+7. **SKOS controlled vocabularies** for closed value sets (sectors, settlement
+   types), so `WASH` and `Water, Sanitation and Hygiene` do not become two nodes.
+8. **No `related to`.** A relation that can mean anything filters nothing, and
+   the extraction prompt uses the range to decide whether a sentence is a fact.
+
+Informative alignment (stated, not imported): schema.org, SKOS, IATI and DCAT.
+Nothing is `owl:imported`, because an import makes loading depend on a network
+fetch.
+
+### Switching preset
+
+`POST /api/v1/kb/instances/{id}/ontology/preset` with `{"preset": "core"}` or
+`{"preset": "unhcr"}` publishes the preset as a new version. It **replaces** the
+vocabulary rather than merging: a preset defines a whole document, and merging
+two would produce one neither describes. Documents and entities already extracted
+are kept; a type the new vocabulary does not declare becomes an unmapped signal.
+
+Omitted, the preset is the one the instance was created with — "re-apply preset"
+on a core instance does not install the UNHCR taxonomy.
+
+---
+
 # UNHCR Knowledge Ontology (HKO)
 
 

@@ -102,9 +102,17 @@ python -m app.db.migrate upgrade
 
 Two ways:
 
-**From the UI.** Open http://127.0.0.1:8000 → *Knowledge bases* → **New**, or use
-**Seed demo** to get an instance preloaded with a UNHCR ontology, six card
-templates and a handful of documents.
+**From the UI.** Open http://127.0.0.1:8000 → *Knowledge bases* → **New**. Choose
+a starting vocabulary:
+
+- **Core starter ontology** (default) — 24 general classes with generated card
+  templates. Right for almost any corpus.
+- **UNHCR ontology preset** — the 83-class HKO and its six authored cards.
+- **Full demonstration** — the UNHCR preset plus sample sites, documents, graph
+  and cards.
+
+An empty ontology is not an option: with no declared types extraction produces
+nothing, so a "blank slate" was really a broken start.
 
 **From the API.**
 

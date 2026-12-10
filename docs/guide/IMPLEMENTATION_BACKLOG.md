@@ -14,6 +14,7 @@ known to be weak. The detailed plans with evidence per item live in
 |---|---|
 | Instance lifecycle — create, provision, archive, delete | Done. One database and one MCP server per instance |
 | Ontology authoring, presets, versioning, unmapped-signal capture | Done. Schema changes are validated before save |
+| Default starter ontology for every new knowledge base | Done. 24 classes, 12 relations, SKOS sectors; `core` is the default, `unhcr` remains available |
 | Card templates under compliance control | Done. Unknown fields and duplicate keys refused; risky edits must be acknowledged |
 | Reference sites, background discovery, chunked and resumable | Done. Paced, `robots.txt` aware, sitemap reading |
 | Upload files or a zip as an alternative to a source | Done. Bounded archive expansion; unreadable and skipped files reported by name |

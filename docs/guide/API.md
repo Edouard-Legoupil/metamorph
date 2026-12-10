@@ -40,7 +40,7 @@ another knowledge base is a 404, not a cross-instance read.
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/instances` | List, with counts |
-| POST | `/instances` | Create (provisions database + MCP port) |
+| POST | `/instances` | Create (provisions database + MCP port). Body: `name`, `description`, `seed_demo`, `ontology_preset` (`core` default, `unhcr`) |
 | POST | `/instances/seed-demo` | Create the demo instance |
 | GET/PATCH/DELETE | `/instances/{id}` | Read / update / delete |
 | GET | `/instances/{id}/journey`, `/metrics`, `/pulse`, `/audit` | Progress and activity |
@@ -50,6 +50,7 @@ another knowledge base is a 404, not a cross-instance read.
 
 | Method | Path | Purpose |
 |---|---|---|
+| GET | `/ontology/presets` | The starting vocabularies (`core`, `unhcr`) with their size |
 | GET/POST | `/instances/{id}/sites` | Reference sites |
 | PATCH/DELETE | `/instances/{id}/sites/{site_id}` | Edit or remove a site |
 | POST | `/instances/{id}/sites/{site_id}/discover` | Start a background discovery run |
@@ -117,7 +118,7 @@ deltas, and only runs a significance test when the sample supports one.
 
 | Group | Paths |
 |---|---|
-| Ontology | `GET/PUT /ontology`, `POST /ontology/preset`, `GET /ontology/population`, `GET /ontology/unmapped` |
+| Ontology | `GET/PUT /ontology`, `POST /ontology/preset` (`{"preset": "core"}` or `"unhcr"`; omitted = the instance's own), `GET /ontology/population`, `GET /ontology/unmapped` |
 | Templates | `GET/POST /templates`, `PATCH /templates/{id}`, `POST /templates/validate`, `POST /templates/generate-defaults` |
 | Pages (cards) | `GET/POST /pages`, `PATCH /pages/{id}`, `POST /pages/{id}/approve`, `…/regenerate`, `…/lock`, `…/revisions`, `…/comments` |
 | Suggestions | `GET /suggestions`, `POST /suggestions/generate`, `…/{id}/accept`, `…/dismiss`, `…/revert` |

@@ -76,6 +76,24 @@ mode and every screen says so rather than failing.
 `SECRET_KEY`, and optionally `LLM_BASE_URL`, `EMBEDDING_VLLM_URL`,
 `VLLM_BASE_URL`, `RERANK_VLLM_URL`.
 
+### The starting vocabulary
+
+A new knowledge base is created with an **ontology preset**, and the default is a
+general-purpose starter rather than a domain taxonomy:
+
+- **`core`** (default) — 24 classes: agents, places, activities, information
+  resources, policy, indicators and context, with twelve typed relationships and
+  a card template for each card-worthy type. Small enough to read, broad enough
+  to extract.
+- **`unhcr`** — the 83-class UNHCR Knowledge Ontology and its six authored card
+  templates, for a deployment that is UNHCR (and used by the demo).
+
+An empty ontology is deliberately not offered: extraction can map nothing without
+declared types, so "empty" is a broken start rather than a neutral one. The
+vocabulary is editable in the ontology workspace, and a preset can be re-applied
+or swapped later. See [docs/ontology/README.md](docs/ontology/README.md) for the
+design rules the starter follows.
+
 **Host prerequisites, once** — a knowledge base owns its own database, so the
 application role must be allowed to create them:
 
