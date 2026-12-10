@@ -37,6 +37,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from app.services.kb.prompts import MULTILINGUAL_RULE, language_supported
+
 log = logging.getLogger(__name__)
 
 MAX_TEXT_CHARS = int(os.getenv("KB_EXTRACTION_MAX_CHARS", "400000"))
@@ -301,6 +303,10 @@ class ExtractionResult:
     method: str = "rules"
     degraded: Optional[str] = None
     ontology_version: int = 0
+    # The language the text appears to be in, and whether that is one the
+    # deployment expects to ingest. ``unknown`` is treated as supported.
+    language: str = "unknown"
+    language_supported: bool = True
 
     def as_dict(self) -> Dict[str, Any]:
         return {
@@ -311,6 +317,8 @@ class ExtractionResult:
             "unmapped": self.unmapped,
             "degraded": self.degraded,
             "ontology_version": self.ontology_version,
+            "language": self.language,
+            "language_supported": self.language_supported,
             "stats": {
                 "triples": len(self.triples),
                 "properties": len(self.properties),
@@ -334,6 +342,49 @@ _DEFINITION = re.compile(
     r"(?:is|are)\s+(?:an?|the)\s+(?P<type>[A-Za-z][A-Za-z /-]{1,50}?)(?:\s|,|\.|;|$)",
     re.UNICODE,
 )
+# The same definition form in the two languages the corpora actually use, so a
+# French or Spanish sentence types its subject rather than falling through every
+# deterministic pass. The type noun is still resolved through the ontology: the
+# syntax is translated, the vocabulary is not (see prompts.py).
+_DEFINITION_FR = re.compile(
+    r"^\s*(?:[-*+]\s+)?(?P<subject>[A-Z\u00c0-\u00d6\u00d8-\u00de][^.:;\n]{1,80}?)\s+"
+    r"(?:est|sont)\s+(?:un|une|des)\s+"
+    r"(?P<type>[A-Za-z\u00c0-\u00ff][A-Za-z\u00c0-\u00ff /-]{1,50}?)(?:\s|,|\.|;|$)",
+    re.UNICODE,
+)
+_DEFINITION_ES = re.compile(
+    r"^\s*(?:[-*+]\s+)?(?P<subject>[A-Z\u00c0-\u00d6\u00d8-\u00de][^.:;\n]{1,80}?)\s+"
+    r"(?:es|son)\s+(?:un|una|unos|unas)\s+"
+    r"(?P<type>[A-Za-z\u00c0-\u00ff][A-Za-z\u00c0-\u00ff /-]{1,50}?)(?:\s|,|\.|;|$)",
+    re.UNICODE,
+)
+
+# Function words, chosen to be frequent and unambiguous enough for a hint. A
+# wrong hint only affects a metadata flag; it never changes the facts extracted.
+_STOPWORDS = {
+    "en": ("the", "and", "of", "to", "in", "is", "are", "was", "with", "for"),
+    "fr": ("le", "la", "les", "des", "est", "sont", "pour", "dans", "une", "du", "et"),
+    "es": ("el", "los", "las", "es", "son", "para", "en", "una", "del", "y", "por"),
+}
+_WORD_RE = re.compile(r"[A-Za-z\u00c0-\u00ff']+")
+
+
+def detect_language(text: str) -> str:
+    """A cheap language hint from function-word frequency: ``en``/``fr``/``es``.
+
+    Not a classifier and not used to decide extraction behaviour — only to tell an
+    operator that a document is outside ``KB_EXTRACTION_LANGUAGES``, a condition
+    that would otherwise look like a document with no facts in it.
+    """
+    words = [w.lower() for w in _WORD_RE.findall(text or "")[:8000]]
+    if not words:
+        return "unknown"
+    counts = {
+        code: sum(1 for word in words if word in set(stopwords))
+        for code, stopwords in _STOPWORDS.items()
+    }
+    best = max(counts, key=lambda code: counts[code])
+    return best if counts[best] >= 3 else "unknown"
 _TYPED_HEADING = [
     # "## Country: Kenya" / "## Country — Kenya"
     re.compile(r"^(?P<type>[A-Za-z][A-Za-z /-]{1,50}?)\s*[:—–-]\s*(?P<name>.+)$"),
@@ -585,7 +636,15 @@ def _extract_lines(
             continue
 
         # "Kenya is a country." — typing only; the graph node is the value.
-        definition = _DEFINITION.match(stripped)
+        # The definition form is language-dependent: French uses « est un/une »
+        # and Spanish « es un/una ». The type noun is still resolved through the
+        # ontology, so a language whose type words are absent from it simply
+        # matches nothing — a documented limitation, not a silent failure.
+        definition = None
+        for pattern in (_DEFINITION, _DEFINITION_FR, _DEFINITION_ES):
+            definition = pattern.match(stripped)
+            if definition:
+                break
         if definition:
             type_name = index.type_name(definition.group("type"))
             subject = _trim_name(definition.group("subject"))
@@ -670,7 +729,7 @@ def _llm_extract(
                 json={
                     "model": model,
                     "messages": [
-                        {"role": "system", "content": "You output strict JSON."},
+                        {"role": "system", "content": "You output strict JSON. " + MULTILINGUAL_RULE},
                         {"role": "user", "content": prompt},
                     ],
                     "temperature": 0,
@@ -771,32 +830,44 @@ def extract_document(
     with ``method`` saying what actually produced them.
     """
     mode = (mode or extraction_mode()).lower()
+    language = detect_language(text)
+    supported = language_supported(language)
+
+    def finish(result: ExtractionResult) -> ExtractionResult:
+        result.language = language
+        result.language_supported = supported
+        return result
+
     index = OntologyIndex.build(ontology_document or {})
     if not index.types:
-        return ExtractionResult(
-            method="rules", degraded="ontology has no entity types", ontology_version=ontology_version
+        return finish(
+            ExtractionResult(
+                method="rules",
+                degraded="ontology has no entity types",
+                ontology_version=ontology_version,
+            )
         )
 
     rules = _extract_lines(text, index, document_title, ontology_version)
 
     if mode == "rules":
-        return _merge_with_entities(rules, index, ontology_version)
+        return finish(_merge_with_entities(rules, index, ontology_version))
 
     if mode == "llm":
         llm = _llm_extract(text, index, document_title, ontology_version)
         if llm is None:
             rules.degraded = "llm unavailable; rules used"
             rules.method = "rules"
-            return _merge_with_entities(rules, index, ontology_version)
-        return _merge_with_entities(_combine(rules, llm), index, ontology_version)
+            return finish(_merge_with_entities(rules, index, ontology_version))
+        return finish(_merge_with_entities(_combine(rules, llm), index, ontology_version))
 
     # auto
     if not rules.is_empty():
-        return _merge_with_entities(rules, index, ontology_version)
+        return finish(_merge_with_entities(rules, index, ontology_version))
     llm = _llm_extract(text, index, document_title, ontology_version)
     if llm is None:
-        return _merge_with_entities(rules, index, ontology_version)
-    return _merge_with_entities(_combine(rules, llm), index, ontology_version)
+        return finish(_merge_with_entities(rules, index, ontology_version))
+    return finish(_merge_with_entities(_combine(rules, llm), index, ontology_version))
 
 
 def _combine(rules: ExtractionResult, llm: ExtractionResult) -> ExtractionResult:

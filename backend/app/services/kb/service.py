@@ -2092,6 +2092,18 @@ def extract_document_record(
         "extraction": payload,
         "indexed": False,
     }
+    # A document in a language the deployment did not declare is flagged, not
+    # failed: the facts found are still real, but an empty graph now has an
+    # explanation an operator can read.
+    if not payload.get("language_supported", True):
+        doc.crawl_metadata["extraction_language_unsupported"] = payload.get("language")
+        log.warning(
+            "Document %s is in %s, outside KB_EXTRACTION_LANGUAGES",
+            doc.id,
+            payload.get("language"),
+        )
+    else:
+        doc.crawl_metadata.pop("extraction_language_unsupported", None)
     doc.extraction_state = "extracted"
     doc.extraction_error = result.degraded
     doc.extraction_version = (doc.extraction_version or 0) + 1
@@ -2218,15 +2230,23 @@ def ingest_document(
     doc.status = "ingested"
     doc.ingested_at = now()
     # Section typing runs on the persisted rows so a reader can filter by it;
-    # failure here must not fail an otherwise good ingestion.
+    # failure here must not fail an otherwise good ingestion. A human correction
+    # is applied afterwards and wins over the inferred label, keyed on content
+    # hash and chunk index so it survives this re-ingestion.
     section_counts: Dict[str, int] = {}
+    correction_summary: Dict[str, Any] = {}
     try:
-        from app.services.kb import section_typing
+        from app.services.kb import corrections, section_typing
 
         if section_typing.section_typing_enabled() and chunk_rows:
             db.flush()
             section_counts = section_typing.apply_to_chunks(
                 db, chunk_rows, instance_id=instance.id
+            )
+        if chunk_rows:
+            db.flush()
+            correction_summary = corrections.apply_corrections(
+                db, instance.id, doc, chunk_rows
             )
     except Exception as exc:  # noqa: BLE001 - typing is an enrichment
         log.warning("Section typing skipped for %s: %s", doc.id, exc)
@@ -2240,6 +2260,7 @@ def ingest_document(
         "footnotes_inlined": inlined,
         "footnote_stats": chunking.footnote_stats(text),
         "sections": section_counts,
+        "section_corrections": correction_summary,
     }
     db.flush()
 

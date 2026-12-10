@@ -41,6 +41,7 @@ from app.models.sql.kb import (
     KBRegistryDocument,
     KBRelationship,
 )
+from app.services.kb.prompts import MULTILINGUAL_RULE
 
 # 6 passages of ~900 chars is roughly 1.4k tokens, which this model handles in a
 # few seconds. More evidence made sections slower without making them better.
@@ -531,7 +532,7 @@ Absolute rules:
 - Do not describe the knowledge base, the graph, the ontology, or the extraction process. Write about the subject.
 - Never address a proposal, a donor, or the reader. This is a reference card, not a pitch: no "this proposal", no recommendations, no calls to action.
 - Neutral, precise, non-promotional register. British spelling.
-- Length is a hard ceiling. A shorter section that says what the evidence shows is correct; padding to reach the target is not."""
+- Length is a hard ceiling. A shorter section that says what the evidence shows is correct; padding to reach the target is not.""" + "\n\n" + MULTILINGUAL_RULE
 
 
 def _user_prompt(
