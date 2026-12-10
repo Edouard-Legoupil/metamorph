@@ -158,7 +158,11 @@ export default function RegistryPanel({
   const [openRunLog, setOpenRunLog] = useState<string | null>(null);
   const [lastCandidates, setLastCandidates] = useState<number | null>(null);
   const [activeRun, setActiveRun] = useState<string | null>(null);
-  const [uploadLimits, setUploadLimits] = useState<{ max_total_bytes: number; max_file_bytes: number } | null>(null);
+  const [uploadLimits, setUploadLimits] = useState<{
+    max_total_bytes: number;
+    max_file_bytes: number;
+    max_member_bytes?: number;
+  } | null>(null);
   const [pipelineProgress, setPipelineProgress] = useState<{
     stage: string;
     done?: number;
@@ -177,7 +181,7 @@ export default function RegistryPanel({
       // State the upload limit before someone spends minutes uploading
       // something that would be refused. Fetched with the rest rather than on
       // demand so the hint is there when the form opens.
-      kbGet<{ limits: { max_total_bytes: number; max_file_bytes: number } }>(
+      kbGet<{ limits: { max_total_bytes: number; max_file_bytes: number; max_member_bytes?: number } }>(
         `/instances/${instance.id}/documents/upload-limits`
       )
         .then((data) => setUploadLimits(data.limits))
@@ -836,24 +840,75 @@ export default function RegistryPanel({
                 </span>
               </div>
             </div>
-            <button
-              type="button"
-              className="ds-btn ds-btn--secondary"
-              style={{ marginTop: "var(--space-2)" }}
-              onClick={uploadDocuments}
-              // Enabled unless something is already running. A button that
-              // greys itself out for "no file chosen" gives no reason and cannot
-              // be clicked to ask — pressing it now says what is missing.
-              disabled={busy}
-            >
-              <i className="fa-solid fa-arrow-up-from-bracket" aria-hidden="true" /> Upload{" "}
-              {uploadForm.files.length ? `${uploadForm.files.length} file(s)` : "files"}
-            </button>
-            <span className="ds-field__hint" style={{ marginLeft: "var(--space-2)" }}>
-              {uploadLimits
-                ? `up to ${formatBytes(uploadLimits.max_total_bytes)} per upload, ${formatBytes(uploadLimits.max_file_bytes)} per file`
-                : ""}
-            </span>
+            {(() => {
+              // Checked before the transfer, not after it. A 5 GB archive takes
+              // minutes to send; discovering at the end that it was always going
+              // to be refused is the worst possible order.
+              const total = uploadForm.files.reduce((sum, file) => sum + file.size, 0);
+              const tooBigFile = uploadLimits
+                ? uploadForm.files.find((file) => file.size > uploadLimits.max_file_bytes)
+                : undefined;
+              const tooBigTotal =
+                uploadLimits && total > uploadLimits.max_total_bytes ? total : undefined;
+              const blocking = tooBigFile || tooBigTotal;
+              return (
+                <>
+                  <div
+                    style={{
+                      marginTop: "var(--space-3)",
+                      paddingTop: "var(--space-3)",
+                      borderTop: "var(--border-width) solid var(--color-border)",
+                      display: "flex",
+                      flexWrap: "wrap",
+                      gap: "var(--space-2)",
+                      alignItems: "center",
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="ds-btn ds-btn--primary"
+                      onClick={uploadDocuments}
+                      // Enabled unless something is already running, or the
+                      // selection provably cannot succeed. The reason is always
+                      // stated next to it — a disabled control with no
+                      // explanation is the failure this card kept having.
+                      disabled={busy || Boolean(blocking)}
+                    >
+                      <i className="fa-solid fa-arrow-up-from-bracket" aria-hidden="true" />{" "}
+                      {busy
+                        ? "Uploading…"
+                        : uploadForm.files.length
+                        ? `Upload ${uploadForm.files.length} file(s) and create the source`
+                        : "Upload and create the source"}
+                    </button>
+                    <span className="ds-field__hint" style={{ margin: 0 }}>
+                      {uploadForm.files.length === 0
+                        ? "Choose a file above to enable this."
+                        : `Sends ${formatBytes(total)}${
+                            uploadLimits
+                              ? ` · limit ${formatBytes(uploadLimits.max_total_bytes)}`
+                              : ""
+                          }`}
+                    </span>
+                  </div>
+
+                  {tooBigFile && (
+                    <p className="ds-field__error" role="alert">
+                      <strong>{tooBigFile.name}</strong> is {formatBytes(tooBigFile.size)},
+                      over the {formatBytes(uploadLimits!.max_file_bytes)} limit for one uploaded
+                      file. Split the archive and upload it in parts.
+                    </p>
+                  )}
+                  {!tooBigFile && tooBigTotal && (
+                    <p className="ds-field__error" role="alert">
+                      The selection is {formatBytes(tooBigTotal)}, over the{" "}
+                      {formatBytes(uploadLimits!.max_total_bytes)} limit for one upload. Upload it
+                      in parts.
+                    </p>
+                  )}
+                </>
+              );
+            })()}
 
             {uploadProgress && (
               <div role="status" aria-live="polite" style={{ marginTop: "var(--space-2)" }}>

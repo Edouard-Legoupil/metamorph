@@ -177,6 +177,15 @@ An upload larger than the configured ceiling is refused with **413** before the
 body is read, naming the limit. Raise `KB_UPLOAD_MAX_TOTAL_BYTES` /
 `KB_UPLOAD_MAX_FILE_BYTES` if the ceiling is the problem rather than the timeout.
 
+### A zip upload is refused as "too large" when it is under the total limit
+
+There were two ceilings doing one job: a per-file limit (2 GB) and a per-request
+limit (8 GB). A zip is **one uploaded file**, so the per-file limit refused a 5 GB
+archive that the total allowed. They are now separate —
+`KB_UPLOAD_MAX_FILE_BYTES` for the uploaded file and `KB_UPLOAD_MAX_MEMBER_BYTES`
+for a document inside it — and the UI checks the selection before transferring
+anything.
+
 ### An upload's progress bar is very slow
 
 Two phases, and they are measured separately for a reason: the bar shows **bytes

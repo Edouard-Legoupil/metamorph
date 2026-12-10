@@ -204,6 +204,19 @@ def test_progress_reported_from_another_session_survives_completion(kb):
 # ----------------------------------------------------------------------
 # Upload limits
 # ----------------------------------------------------------------------
+def test_a_zip_larger_than_the_document_limit_is_still_an_acceptable_upload():
+    """Regression: one limit served two purposes, and that made the stated use
+    case impossible. A zip is a single uploaded file, so a 2 GB per-file limit
+    refused a 5 GB archive however generous the total was."""
+    from app.services.kb import uploads
+
+    limits = uploads.limits()
+    assert limits["max_file_bytes"] > limits["max_member_bytes"]
+    assert limits["max_file_bytes"] >= 5 * 1024 ** 3, "a 5 GB zip must be acceptable"
+    assert limits["max_member_bytes"] >= 1024 ** 3
+    assert limits["max_file_bytes"] <= limits["max_total_bytes"]
+
+
 def test_the_declared_limits_are_large_enough_for_a_real_bundle():
     """The stated use case is "a large collection of documents"; 400 MB total with
     60 MB per file was not that, and a 5 GB archive would have been refused after
@@ -215,5 +228,9 @@ def test_the_declared_limits_are_large_enough_for_a_real_bundle():
     assert limits["max_file_bytes"] >= 1024 ** 3
     assert limits["max_members"] >= 1000
     assert set(limits) == {
-        "max_file_bytes", "max_total_bytes", "max_members", "max_request_bytes"
+        "max_file_bytes",
+        "max_member_bytes",
+        "max_total_bytes",
+        "max_members",
+        "max_request_bytes",
     }

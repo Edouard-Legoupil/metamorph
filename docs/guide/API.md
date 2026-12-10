@@ -170,9 +170,20 @@ a UI polling it then stops instead of spinning on work nobody is doing.
 
 ### Upload limits, stated up front
 
-`GET …/upload-limits` publishes the ceilings (`KB_UPLOAD_MAX_FILE_BYTES`,
-`KB_UPLOAD_MAX_TOTAL_BYTES`, `KB_UPLOAD_MAX_MEMBERS`), and the UI shows them beside
-the upload control. An oversized upload is refused with **413** before the body is
+`GET …/upload-limits` publishes the ceilings, and the UI checks the selection
+against them **before** transferring it:
+
+- `max_file_bytes` — one uploaded file. A zip is a single uploaded file, so this
+  must be at least as large as the biggest archive you expect.
+- `max_member_bytes` — one document extracted from an archive.
+- `max_total_bytes` / `max_request_bytes` — one request.
+- `max_members` — documents per archive.
+
+These were previously one number, which made the stated use case impossible: with
+a 2 GB "per file" limit, a 5 GB zip was refused however generous the total was.
+Configure with `KB_UPLOAD_MAX_FILE_BYTES` (default 8 GB),
+`KB_UPLOAD_MAX_MEMBER_BYTES` (2 GB), `KB_UPLOAD_MAX_TOTAL_BYTES` (8 GB) and
+`KB_UPLOAD_MAX_MEMBERS` (5000). An oversized upload is refused with **413** before the body is
 read, naming the limit and the declared size — the check lives in middleware
 because a FastAPI handler that declares `files: UploadFile` has already consumed
 the whole body by the time it runs.

@@ -137,7 +137,7 @@ def test_an_unsupported_member_is_named_in_the_problems(kb):
 
 def test_a_zip_bomb_member_is_refused_by_size(kb, monkeypatch):
     """A member that decompresses beyond the limit must not be read in full."""
-    monkeypatch.setattr(uploads, "MAX_FILE_BYTES", 1024)
+    monkeypatch.setattr(uploads, "MAX_MEMBER_BYTES", 1024)
     db, instance = kb
     archive = _zip({"big.txt": b"x" * 5000})
     result = uploads.import_uploads(db, instance, [("b.zip", archive)])

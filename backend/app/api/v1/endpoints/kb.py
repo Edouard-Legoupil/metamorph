@@ -1001,12 +1001,13 @@ async def upload_documents(
                         handle.write(chunk)
 
             total_bytes += size
-            if size > uploads.MAX_FILE_BYTES:
+            if size > uploads.MAX_UPLOAD_BYTES:
                 raise HTTPException(
                     status_code=413,
                     detail=(
                         f"{name} is {size / (1024 ** 3):.2f} GB, over the "
-                        f"{uploads.MAX_FILE_BYTES / (1024 ** 3):.2f} GB per-file limit."
+                        f"{uploads.MAX_UPLOAD_BYTES / (1024 ** 3):.2f} GB limit for one "
+                        "uploaded file. Split the archive and upload it in parts."
                     ),
                 )
             if total_bytes > uploads.MAX_REQUEST_BYTES:

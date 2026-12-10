@@ -50,7 +50,11 @@ function mockApi() {
     if (path.includes("/discovery-runs")) return Promise.resolve({ runs: [] });
     if (path.endsWith("/upload-limits"))
       return Promise.resolve({
-        limits: { max_total_bytes: 8 * 1024 ** 3, max_file_bytes: 2 * 1024 ** 3 },
+        limits: {
+          max_total_bytes: 8 * 1024 ** 3,
+          max_file_bytes: 8 * 1024 ** 3,
+          max_member_bytes: 2 * 1024 ** 3,
+        },
       });
     return Promise.resolve({});
   });
@@ -135,6 +139,46 @@ describe("the upload control", () => {
 
     expect(uploadButton().disabled).toBe(false);
     expect(uploadButton().textContent).toMatch(/1 file/);
+  });
+
+  it("offers an explicit confirm action once a file is chosen", async () => {
+    /* The report was "1 file(s) ready … but there is no button to confirm".
+       The action must name itself, not just say "Upload". */
+    await renderSites();
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    await act(async () => {
+      fireEvent.change(input, { target: { files: [new File(["a"], "a.pdf")] } });
+    });
+    const confirm = screen.getByRole("button", { name: /create the source/i });
+    expect(confirm).toBeTruthy();
+    expect((confirm as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("states the total size and the limit beside the confirm action", async () => {
+    await renderSites();
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    await act(async () => {
+      fireEvent.change(input, { target: { files: [new File(["a"], "a.pdf")] } });
+    });
+    expect(screen.getByText(/Sends .*limit 8/i)).toBeTruthy();
+  });
+
+  it("refuses a selection over the per-file limit before transferring it", async () => {
+    /* A 5 GB zip once had to be uploaded for ten minutes before the server
+       refused it, because the per-file limit was smaller than the total. */
+    await renderSites();
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const huge = new File(["a"], "shape_full.zip", { type: "application/zip" });
+    Object.defineProperty(huge, "size", { value: 9 * 1024 ** 3 });
+
+    await act(async () => {
+      fireEvent.change(input, { target: { files: [huge] } });
+    });
+
+    const confirm = screen.getByRole("button", { name: /create the source/i }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+    expect(screen.getByRole("alert").textContent).toMatch(/over the 8/i);
+    expect(kbUploadWithProgress).not.toHaveBeenCalled();
   });
 
   it("uploads the chosen files when pressed", async () => {

@@ -61,15 +61,32 @@ UPLOAD_SCHEME = "upload:"
 # someone spends ten minutes uploading something that will be refused.
 MAX_MEMBERS = int(os.getenv("KB_UPLOAD_MAX_MEMBERS", "5000"))
 MAX_TOTAL_BYTES = int(os.getenv("KB_UPLOAD_MAX_TOTAL_BYTES", str(8 * 1024 * 1024 * 1024)))
-MAX_FILE_BYTES = int(os.getenv("KB_UPLOAD_MAX_FILE_BYTES", str(2 * 1024 * 1024 * 1024)))
+# Two different ceilings, which were previously one — and that made the stated
+# use case impossible. "A large collection of documents" is normally a **zip**,
+# and a zip is a single uploaded file: with a 2 GB per-file limit, a 5 GB archive
+# could never be accepted however generous the total was.
+#
+#   MAX_UPLOAD_BYTES  one file as the browser sends it (a zip may be this large)
+#   MAX_MEMBER_BYTES  one document extracted from that archive
+MAX_UPLOAD_BYTES = int(
+    os.getenv("KB_UPLOAD_MAX_FILE_BYTES", str(8 * 1024 * 1024 * 1024))
+)
+MAX_MEMBER_BYTES = int(os.getenv("KB_UPLOAD_MAX_MEMBER_BYTES", str(2 * 1024 * 1024 * 1024)))
 # One request may carry several files; their combined size is capped too.
 MAX_REQUEST_BYTES = MAX_TOTAL_BYTES
 
 
 def limits() -> Dict[str, Any]:
-    """What this deployment accepts, for the UI to state up front."""
+    """What this deployment accepts, for the UI to state up front.
+
+    ``max_file_bytes`` is the size of one **uploaded** file — a zip included —
+    and ``max_member_bytes`` is the size of one document inside it. The UI needs
+    both to explain a refusal correctly: "your zip is too large" and "a document
+    inside your zip is too large" have different fixes.
+    """
     return {
-        "max_file_bytes": MAX_FILE_BYTES,
+        "max_file_bytes": MAX_UPLOAD_BYTES,
+        "max_member_bytes": MAX_MEMBER_BYTES,
         "max_total_bytes": MAX_TOTAL_BYTES,
         "max_members": MAX_MEMBERS,
         "max_request_bytes": MAX_REQUEST_BYTES,
@@ -220,10 +237,10 @@ def _plan(filename: str, path: str) -> Tuple[List[Any], List[str], Dict[str, Any
                         f"{_safe_name(name)}: unsupported type ({ext or 'no extension'})"
                     )
                     continue
-                if entry.file_size > MAX_FILE_BYTES:
+                if entry.file_size > MAX_MEMBER_BYTES:
                     problems.append(
                         f"{_safe_name(name)}: {entry.file_size // (1024 * 1024)} MB, over the "
-                        f"{MAX_FILE_BYTES // (1024 * 1024)} MB per-file limit"
+                        f"{MAX_MEMBER_BYTES // (1024 * 1024)} MB per-document limit"
                     )
                     continue
                 total += entry.file_size
@@ -251,12 +268,12 @@ def _read_one(filename: str, path: str, entry: Any) -> Tuple[str, bytes]:
     """
     if entry is None:
         with open(path, "rb") as handle:
-            return filename, handle.read(MAX_FILE_BYTES + 1)
+            return filename, handle.read(MAX_MEMBER_BYTES + 1)
     with zipfile.ZipFile(path) as archive:
         with archive.open(entry) as handle:
             # One byte over the declared size: a member that lies about its
             # length is a decompression bomb.
-            return entry.filename, handle.read(MAX_FILE_BYTES + 1)
+            return entry.filename, handle.read(MAX_MEMBER_BYTES + 1)
 
 
 def _members(filename: str, content: bytes) -> Tuple[List[Tuple[str, bytes]], List[str], Dict[str, Any]]:
@@ -357,8 +374,8 @@ def import_uploads(
                     on_progress(f"reading {shown}", index - 1, total_work)
 
                 ext = os.path.splitext(member_name)[1].lower()
-                if len(data) > MAX_FILE_BYTES:
-                    problems.append(f"{shown}: expands beyond the per-file limit")
+                if len(data) > MAX_MEMBER_BYTES:
+                    problems.append(f"{shown}: expands beyond the per-document limit")
                     continue
                 text, note = discovery.extract_binary_text(
                     data, _CONTENT_TYPES.get(ext, ""), member_name
