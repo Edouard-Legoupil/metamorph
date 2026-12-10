@@ -1,7 +1,6 @@
 """
 Tests for robots.txt parsing functionality (FR-001d, NFR-009)
 """
-import pytest
 from unittest.mock import patch, MagicMock
 
 

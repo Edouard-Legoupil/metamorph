@@ -1,5 +1,4 @@
 from app.services.extraction.triplet_schema import (
-    Triplet,
     validate_triplet,
     EXAMPLES,
 )

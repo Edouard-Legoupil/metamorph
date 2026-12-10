@@ -4,9 +4,7 @@ Tests for sitemap.xml parsing functionality (FR-001b)
 Sitemap parsing is used for structured file discovery on websites.
 Supports both XML sitemaps and sitemap index files.
 """
-import pytest
 from unittest.mock import patch, MagicMock
-from datetime import datetime
 
 
 def test_parse_sitemap_xml_basic():

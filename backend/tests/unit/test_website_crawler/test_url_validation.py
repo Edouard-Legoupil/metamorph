@@ -2,12 +2,11 @@
 Tests for URL validation functionality (FR-001)
 """
 import pytest
-from pydantic import ValidationError
 
 
 def test_validate_url_valid_http():
     """Test validation of valid HTTP URL"""
-    from app.services.website_crawler.url_validator import validate_url, URLValidationError
+    from app.services.website_crawler.url_validator import validate_url
     
     # Should not raise for valid URLs
     result = validate_url("http://example.com")

@@ -8,10 +8,18 @@ client = TestClient(app)
 
 
 def test_health_check():
-    """Test basic health check endpoint."""
-    response = client.get("/")
+    """Liveness lives at /health.
+
+    "/" serves the SPA bundle, and the StaticFiles mount at "/" shadows any route
+    declared after it -- which is why the old @app.get("/") was unreachable.
+    """
+    response = client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    body = response.json()
+    # The probe reports a dependency summary as well as liveness; `status` is the
+    # contract monitoring relies on, and the extra keys are additive.
+    assert body["status"] == "ok"
+    assert "vector_store" in body
 
 
 def test_triplet_validation_endpoint():
@@ -69,8 +77,11 @@ def test_endpoint_error_handling():
     response = client.get("/nonexistent-endpoint")
     assert response.status_code == 404
     
-    # Test invalid method
-    response = client.post("/")
+    # Test an invalid method against a route that always exists.
+    # POST "/" used to be asserted here, but whether that is 405 or 404 depends on
+    # the SPA mount being present in the image, which makes the result an artefact
+    # of how the test is packaged rather than of the application.
+    response = client.post("/health")
     assert response.status_code == 405  # Method not allowed
 
 

@@ -1,5 +1,4 @@
 from app.services.ingestion.ingestion_pipeline import (
-    analyze_layout,
     route_parser,
     process_document,
 )
@@ -14,9 +13,24 @@ def test_layout_routing():
 
 
 def test_document_ingest_markdown_output():
-    with NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
-        tf.write(b"Test PDF content")
-        out = process_document(tf.name)
-        assert "markdown_path" in out
-        assert out["status"] == "EXTRACTED"
-        assert out["parser_used"] in ("docling", "mineru")
+    """parser_used reports what actually ran.
+
+    It used to be asserted as one of ("docling", "mineru") because those were the
+    only two names the code would emit -- while both wrote a placeholder line.
+    Extraction now reports the real path, and a fallback is labelled "stub" rather
+    than claiming a parser that did not run.
+    """
+    with NamedTemporaryFile(suffix=".md", delete=False) as tf:
+        tf.write(b"# Title\n\nSome body text.\n")
+        path = tf.name
+    out = process_document(path)
+    assert "markdown_path" in out
+    assert out["status"] == "EXTRACTED"
+    assert out["parser_used"] in (
+        "docling",
+        "mineru",
+        "markdown-passthrough",
+        "html-text",
+        "stub",
+    )
+    assert "embedding_status" in out, "ingestion must report whether it embedded"

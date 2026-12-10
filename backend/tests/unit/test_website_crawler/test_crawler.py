@@ -5,9 +5,7 @@ Tests BFS/DFS crawling, link extraction, and file discovery.
 Includes Cloudflare authentication tests (FR-001e).
 """
 import json
-import pytest
 from unittest.mock import patch, MagicMock
-from urllib.parse import urlparse
 
 
 # Helper to create a mock session
@@ -120,7 +118,7 @@ def test_crawl_website_max_depth():
     
     # Create HTML with nested links
     page1_html = '<html><body><a href="/page2.html">Page 2</a></body></html>'
-    page2_html = '<html><body><a href="/page3.html">Page 3</a></body></html>'
+    _page2_html = '<html><body><a href="/page3.html">Page 3</a></body></html>'
     
     with patch('requests.Session') as mock_session_class:
         mock_session = MagicMock()
@@ -169,7 +167,7 @@ def test_crawl_website_rate_limiting():
         
         start_time = time.time()
         result = crawler.crawl()
-        elapsed_time = time.time() - start_time
+        _elapsed_time = time.time() - start_time
         
         # With crawl_delay, multiple requests should take longer
         # (This is a basic test; more sophisticated timing tests may be needed)
@@ -382,7 +380,7 @@ def test_crawl_website_timeout():
 
 def test_cloudflare_config():
     """Test Cloudflare configuration"""
-    from app.services.website_crawler.crawler import CloudflareConfig, CrawlConfig
+    from app.services.website_crawler.crawler import CloudflareConfig
     
     config = CloudflareConfig(
         enabled=True,
@@ -461,7 +459,7 @@ def test_cloudflare_token_refresh():
             )
             
             # After init, token might be empty string, so trigger refresh
-            refreshed = crawler._refresh_cloudflare_token_if_needed()
+            _refreshed = crawler._refresh_cloudflare_token_if_needed()
             
             # Should have tried to refresh
             assert mock_post.call_count >= 1

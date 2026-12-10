@@ -1,231 +1,123 @@
-"""Unit tests for Vector Store Service"""
+"""
+Unit tests for the vector store.
+
+Replaces a test file that patched ``engine.connect`` and relied on the module
+import connecting to a live database — which made it hang. These test the parts
+that are pure logic: pgvector literal serialisation, jsonb serialisation, the
+dimension guard, and the width-reconciliation decision. No connection is opened.
+
+The database side is covered by ``tests/integration`` where a real Postgres is
+available.
+"""
+
+from unittest.mock import MagicMock
+
 import pytest
-from unittest.mock import patch, MagicMock
-from app.services.vector_store import VectorStoreService
 from fastapi import HTTPException
 
-
-def test_vector_store_initialization():
-    """Test VectorStoreService initialization"""
-    # Mock the database connection and extension check
-    with patch('app.services.vector_store.engine.connect') as mock_connect:
-        mock_conn = MagicMock()
-        mock_result = MagicMock()
-        mock_result.fetchone.return_value = (1,)  # Extension exists
-        
-        mock_conn.execute.return_value = mock_result
-        mock_conn.__enter__.return_value = mock_conn
-        mock_conn.commit.return_value = None
-        
-        mock_connect.return_value = mock_conn
-        
-        # Initialize the service
-        service = VectorStoreService()
-        
-        assert service.dimensions == 384
-        assert service.index_type == "HNSW"
-        assert service.hnsw_m == 16
+from app.services import vector_store as vs
 
 
-def test_store_document_embedding():
-    """Test storing document embedding"""
-    with patch('app.services.vector_store.engine.connect') as mock_connect:
-        mock_conn = MagicMock()
-        mock_result = MagicMock()
-        mock_result.fetchone.return_value = {
-            "id": 1,
-            "document_id": "test-doc-1",
-            "created_at": "2024-01-01T00:00:00",
-            "updated_at": "2024-01-01T00:00:00"
-        }
-        
-        mock_conn.execute.return_value = mock_result
-        mock_conn.__enter__.return_value = mock_conn
-        mock_conn.commit.return_value = None
-        
-        mock_connect.return_value = mock_conn
-        
-        service = VectorStoreService()
-        
-        # Test valid embedding
-        embedding = [0.1] * 384  # Correct dimensions
-        result = service.store_document_embedding(
-            document_id="test-doc-1",
-            embedding=embedding,
-            document_type="PDF",
-            document_source="http://example.com/test.pdf"
-        )
-        
-        assert result["document_id"] == "test-doc-1"
-        assert result["id"] == 1
+class TestPgvectorLiteral:
+    def test_renders_the_pgvector_text_form(self):
+        assert vs._pgvector_literal([1, 2.5]) == "[1.0,2.5]"
+
+    def test_empty_sequence_renders_an_empty_vector(self):
+        assert vs._pgvector_literal([]) == "[]"
+
+    def test_none_is_rejected(self):
+        with pytest.raises(ValueError):
+            vs._pgvector_literal(None)
+
+    def test_floats_are_not_locale_dependent(self):
+        """repr() is what pgvector parses; str() formatting could drift."""
+        assert "0.1" in vs._pgvector_literal([0.1])
 
 
-def test_store_document_embedding_dimension_mismatch():
-    """Test dimension mismatch error"""
-    service = VectorStoreService()
-    
-    # Test wrong dimensions
-    embedding = [0.1] * 100  # Wrong dimensions
-    
-    with pytest.raises(HTTPException) as exc_info:
-        service.store_document_embedding(
-            document_id="test-doc-1",
-            embedding=embedding,
-            document_type="PDF"
-        )
-    
-    assert exc_info.value.status_code == 400
-    assert "dimension mismatch" in str(exc_info.value.detail)
+class TestJsonSerialisation:
+    def test_dict_becomes_json_text(self):
+        """psycopg2 has no dict adapter; the value is cast to jsonb in SQL."""
+        assert vs._json_or_empty({"a": 1}) == '{"a": 1}'
+
+    def test_none_becomes_an_empty_object(self):
+        assert vs._json_or_empty(None) == "{}"
 
 
-def test_semantic_search_documents():
-    """Test semantic search on documents"""
-    with patch('app.services.vector_store.engine.connect') as mock_connect:
-        mock_conn = MagicMock()
-        mock_result = MagicMock()
-        mock_result.fetchall.return_value = [
-            {
-                "id": 1,
-                "document_id": "test-doc-1",
-                "document_type": "PDF",
-                "document_source": "http://example.com/test.pdf",
-                "metadata": {"title": "Test Document"},
-                "similarity_score": 0.95
-            }
-        ]
-        
-        mock_conn.execute.return_value = mock_result
-        mock_conn.__enter__.return_value = mock_conn
-        
-        mock_connect.return_value = mock_conn
-        
-        service = VectorStoreService()
-        
-        # Test search
-        embedding = [0.1] * 384
-        results = service.semantic_search_documents(
-            query_embedding=embedding,
-            limit=10,
-            min_score=0.1
-        )
-        
-        assert len(results) == 1
-        assert results[0]["document_id"] == "test-doc-1"
-        assert results[0]["similarity_score"] == 0.95
+class TestDimensionGuard:
+    def test_store_rejects_a_mismatched_vector(self):
+        svc = vs.VectorStoreService.__new__(vs.VectorStoreService)
+        svc.dimensions = 4
+        svc.index_type = "HNSW"
+        with pytest.raises(HTTPException) as exc:
+            svc.store_document_embedding("d1", [0.1, 0.2])
+        assert exc.value.status_code == 400
+        assert "Expected 4" in exc.value.detail
+
+    def test_search_rejects_a_mismatched_vector(self):
+        svc = vs.VectorStoreService.__new__(vs.VectorStoreService)
+        svc.dimensions = 4
+        with pytest.raises(HTTPException):
+            svc.semantic_search_documents([0.1])
+
+    def test_message_names_both_numbers(self):
+        """A bare 'mismatch' wastes the operator's next hour."""
+        svc = vs.VectorStoreService.__new__(vs.VectorStoreService)
+        svc.dimensions = 1024
+        with pytest.raises(HTTPException) as exc:
+            svc.store_document_embedding("d1", [0.1] * 3)
+        assert "1024" in exc.value.detail and "3" in exc.value.detail
 
 
-def test_hybrid_search():
-    """Test hybrid search combining vector and text"""
-    with patch('app.services.vector_store.engine.connect') as mock_connect:
-        mock_conn = MagicMock()
-        mock_result = MagicMock()
-        mock_result.fetchall.return_value = [
-            {
-                "id": 1,
-                "document_id": "test-doc-1",
-                "document_type": "PDF",
-                "document_source": "http://example.com/test.pdf",
-                "metadata": {"title": "Test Document"},
-                "similarity_score": 0.95,
-                "text_score": 0.85,
-                "combined_score": 0.92
-            }
-        ]
-        
-        mock_conn.execute.return_value = mock_result
-        mock_conn.__enter__.return_value = mock_conn
-        
-        mock_connect.return_value = mock_conn
-        
-        service = VectorStoreService()
-        
-        # Test hybrid search
-        embedding = [0.1] * 384
-        results = service.hybrid_search(
-            query_embedding=embedding,
-            text_query="test query",
-            limit=10,
-            min_score=0.1
-        )
-        
-        assert len(results) == 1
-        assert results[0]["combined_score"] == 0.92
+class TestDimensionReconciliation:
+    """Switching embedding model leaves a table sized for the old one."""
+
+    def test_matching_width_is_left_alone(self):
+        svc = vs.VectorStoreService.__new__(vs.VectorStoreService)
+        svc.dimensions = 1024
+        conn = MagicMock()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(svc, "_vector_column_dimensions", lambda *_: 1024)
+            svc._ensure_dimension(conn, "document_embeddings")
+        conn.execute.assert_not_called()
+
+    def test_empty_mismatched_table_is_recreated(self):
+        svc = vs.VectorStoreService.__new__(vs.VectorStoreService)
+        svc.dimensions = 1024
+        conn = MagicMock()
+        conn.execute.return_value.scalar.return_value = 0
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(svc, "_vector_column_dimensions", lambda *_: 384)
+            svc._ensure_dimension(conn, "document_embeddings")
+        statements = " ".join(str(c.args[0]) for c in conn.execute.call_args_list)
+        assert "DROP TABLE" in statements
+
+    def test_populated_mismatched_table_is_refused(self):
+        """Dropping embeddings silently would discard data — the operator decides."""
+        svc = vs.VectorStoreService.__new__(vs.VectorStoreService)
+        svc.dimensions = 1024
+        conn = MagicMock()
+        conn.execute.return_value.scalar.return_value = 7
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(svc, "_vector_column_dimensions", lambda *_: 384)
+            with pytest.raises(HTTPException) as exc:
+                svc._ensure_dimension(conn, "document_embeddings")
+        assert exc.value.status_code == 500
+        assert "384" in exc.value.detail and "1024" in exc.value.detail
+        assert "TRUNCATE" in exc.value.detail
 
 
-def test_get_embedding_stats():
-    """Test getting vector store statistics"""
-    with patch('app.services.vector_store.engine.connect') as mock_connect:
-        mock_conn = MagicMock()
-        
-        # Mock document stats
-        doc_result = MagicMock()
-        doc_result.fetchone.return_value = {
-            "document_count": 100,
-            "type_count": 5
-        }
-        
-        # Mock knowledge card stats
-        card_result = MagicMock()
-        card_result.fetchone.return_value = {
-            "card_count": 50,
-            "unique_cards": 20,
-            "section_count": 30
-        }
-        
-        mock_conn.execute.side_effect = [doc_result, card_result]
-        mock_conn.__enter__.return_value = mock_conn
-        
-        mock_connect.return_value = mock_conn
-        
-        service = VectorStoreService()
-        
-        stats = service.get_embedding_stats()
-        
-        assert stats["documents"]["document_count"] == 100
-        assert stats["documents"]["type_count"] == 5
-        assert stats["knowledge_cards"]["card_count"] == 50
-        assert stats["dimensions"] == 384
+class TestSearchDegradation:
+    def test_sql_failure_becomes_a_500_http_error(self):
+        """A driver error must reach the endpoint as an HTTP status, not a 500 trace."""
+        from sqlalchemy.exc import SQLAlchemyError
 
-
-def test_delete_document_embedding():
-    """Test deleting document embedding"""
-    with patch('app.services.vector_store.engine.connect') as mock_connect:
-        mock_conn = MagicMock()
-        mock_result = MagicMock()
-        mock_result.rowcount = 1  # One row deleted
-        
-        mock_conn.execute.return_value = mock_result
-        mock_conn.__enter__.return_value = mock_conn
-        mock_conn.commit.return_value = None
-        
-        mock_connect.return_value = mock_conn
-        
-        service = VectorStoreService()
-        
-        # Test deletion
-        success = service.delete_document_embedding("test-doc-1")
-        assert success is True
-
-
-def test_delete_nonexistent_document():
-    """Test deleting non-existent document"""
-    with patch('app.services.vector_store.engine.connect') as mock_connect:
-        mock_conn = MagicMock()
-        mock_result = MagicMock()
-        mock_result.rowcount = 0  # No rows deleted
-        
-        mock_conn.execute.return_value = mock_result
-        mock_conn.__enter__.return_value = mock_conn
-        mock_conn.commit.return_value = None
-        
-        mock_connect.return_value = mock_conn
-        
-        service = VectorStoreService()
-        
-        # Test deletion of non-existent document
-        success = service.delete_document_embedding("nonexistent-doc")
-        assert success is False
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+        svc = vs.VectorStoreService.__new__(vs.VectorStoreService)
+        svc.dimensions = 2
+        broken = MagicMock()
+        broken.connect.side_effect = SQLAlchemyError("down")
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(vs, "engine", broken)
+            with pytest.raises(HTTPException) as exc:
+                svc.semantic_search_documents([0.1, 0.2])
+        assert exc.value.status_code == 500
+        assert "down" in exc.value.detail

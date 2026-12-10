@@ -1,340 +1,189 @@
-"""Unit tests for Knowledge Graph Service"""
+"""
+Unit tests for the knowledge-graph service.
+
+The previous version of this file tested ``KnowledgeGraphService``, ``Entity`` and
+``Relationship`` — none of which exist. The service is ``KnowledgeGraph`` and its
+storage is PostgreSQL, so these tests target the real surface: deterministic ids,
+the flat dict shape callers index into, enum coercion, and delegation to the
+store.
+
+Storage is mocked. What is under test here is the service's contract, not
+Postgres; ``test_graph_store_integration.py`` covers the SQL.
+"""
+
+from unittest.mock import patch
+
 import pytest
-from unittest.mock import patch, MagicMock
-from datetime import datetime
 
-from app.services.knowledge_graph import KnowledgeGraphService, Entity, Relationship
-
-
-def test_knowledge_graph_initialization():
-    """Test KnowledgeGraphService initialization"""
-    service = KnowledgeGraphService()
-    assert service.cache_size == 1000
-    assert service.max_entity_name_length == 255
-    assert service.max_relationship_types == 50
+from app.services.knowledge_graph import (
+    EntityType,
+    KnowledgeGraph,
+    KnowledgeStatus,
+    ProvenanceLevel,
+    RelationshipType,
+    _as_enum,
+)
 
 
-def test_entity_creation():
-    """Test entity creation"""
-    service = KnowledgeGraphService()
-    
-    # Test valid entity creation
-    entity = service.create_entity("USAID", "ORGANIZATION", {"description": "US Agency for International Development"})
-    assert entity is not None
-    assert entity.entity_id is not None
-    assert entity.name == "USAID"
-    assert entity.type == "ORGANIZATION"
-    assert entity.properties["description"] == "US Agency for International Development"
+@pytest.fixture
+def kg():
+    return KnowledgeGraph()
 
 
-def test_entity_validation():
-    """Test entity validation"""
-    service = KnowledgeGraphService()
-    
-    # Test valid entity
-    valid_entity = Entity("test1", "ORGANIZATION", {"name": "Test Org"})
-    assert service._validate_entity(valid_entity) is True
-    
-    # Test invalid entity (missing required properties)
-    invalid_entity = Entity("test2", "ORGANIZATION", {})
-    assert service._validate_entity(invalid_entity) is False
-    
-    # Test entity with name too long
-    long_name = "A" * 300
-    invalid_entity = Entity("test3", "ORGANIZATION", {"name": long_name})
-    assert service._validate_entity(invalid_entity) is False
+class TestEnumCoercion:
+    def test_accepts_an_enum_member(self):
+        assert _as_enum(EntityType.PERSON, EntityType) is EntityType.PERSON
+
+    def test_accepts_the_string_value(self):
+        assert _as_enum("Person", EntityType) is EntityType.PERSON
+
+    def test_unknown_value_falls_back_to_generic(self):
+        """An extractor emitting an unseen label must not abort a document."""
+        assert _as_enum("Spacecraft", EntityType) is EntityType.GENERIC
+
+    def test_none_falls_back_to_generic(self):
+        assert _as_enum(None, EntityType) is EntityType.GENERIC
+
+    def test_relationship_fallback_is_generic(self):
+        assert _as_enum("WORMHOLE", RelationshipType) is RelationshipType.GENERIC
 
 
-def test_relationship_creation():
-    """Test relationship creation"""
-    service = KnowledgeGraphService()
-    
-    # Create entities first
-    entity1 = service.create_entity("USAID", "ORGANIZATION", {"name": "USAID"})
-    entity2 = service.create_entity("HIP 2024", "PROJECT", {"name": "HIP 2024"})
-    
-    # Test valid relationship creation
-    relationship = service.create_relationship(
-        entity1.entity_id, 
-        entity2.entity_id, 
-        "FUNDS", 
-        {"amount": 1000000, "currency": "USD"}
-    )
-    
-    assert relationship is not None
-    assert relationship.relationship_id is not None
-    assert relationship.source_id == entity1.entity_id
-    assert relationship.target_id == entity2.entity_id
-    assert relationship.type == "FUNDS"
+class TestDeterministicIdentity:
+    def test_same_type_and_name_gives_the_same_id(self, kg):
+        a = kg._generate_entity_id(EntityType.PERSON, "Ada Lovelace")
+        b = kg._generate_entity_id(EntityType.PERSON, "Ada Lovelace")
+        assert a == b
+
+    def test_identity_is_case_insensitive(self, kg):
+        assert kg._generate_entity_id(
+            EntityType.PERSON, "Ada Lovelace"
+        ) == kg._generate_entity_id(EntityType.PERSON, "ada lovelace")
+
+    def test_different_type_gives_a_different_id(self, kg):
+        assert kg._generate_entity_id(
+            EntityType.PERSON, "Analytical Engine"
+        ) != kg._generate_entity_id(EntityType.CONCEPT, "Analytical Engine")
+
+    def test_id_fits_the_identifier_column(self, kg):
+        """identifier is String(64); an md5 hex digest is 32 chars."""
+        assert len(kg._generate_entity_id(EntityType.PERSON, "x")) == 32
 
 
-def test_relationship_validation():
-    """Test relationship validation"""
-    service = KnowledgeGraphService()
-    
-    # Test valid relationship
-    valid_rel = Relationship("rel1", "entity1", "entity2", "FUNDS", {"amount": 1000000})
-    assert service._validate_relationship(valid_rel) is True
-    
-    # Test invalid relationship (same source and target)
-    invalid_rel = Relationship("rel2", "entity1", "entity1", "FUNDS", {})
-    assert service._validate_relationship(invalid_rel) is False
-    
-    # Test invalid relationship type
-    invalid_rel = Relationship("rel3", "entity1", "entity2", "INVALID_TYPE", {})
-    assert service._validate_relationship(invalid_rel) is False
+class TestCreateEntity:
+    def test_delegates_to_the_store_with_a_deterministic_id(self, kg):
+        stored = {"identifier": "abc", "name": "Ada", "type": "Person"}
+        with patch("app.services.knowledge_graph.graph_store") as store:
+            store.upsert_entity.return_value = stored
+            result = kg.create_entity("Ada", EntityType.PERSON, properties={"field": "maths"})
+
+        kwargs = store.upsert_entity.call_args.kwargs
+        assert kwargs["identifier"] == kg._generate_entity_id(EntityType.PERSON, "Ada")
+        assert kwargs["entity_type"] == "Person"
+        assert kwargs["status"] == KnowledgeStatus.PROPOSED.value
+        assert kwargs["properties"]["field"] == "maths"
+        assert result is stored
+
+    def test_provenance_level_is_defaulted(self, kg):
+        with patch("app.services.knowledge_graph.graph_store") as store:
+            store.upsert_entity.return_value = {}
+            kg.create_entity("Ada", EntityType.PERSON)
+        assert (
+            store.upsert_entity.call_args.kwargs["provenance"]["provenance_level"]
+            == ProvenanceLevel.MEDIUM.value
+        )
+
+    def test_source_document_is_recorded_as_a_property(self, kg):
+        with patch("app.services.knowledge_graph.graph_store") as store:
+            store.upsert_entity.return_value = {}
+            kg.create_entity("Ada", EntityType.PERSON, source_document_id="doc-1")
+        assert store.upsert_entity.call_args.kwargs["properties"]["source_document_id"] == "doc-1"
+
+    def test_creation_is_cached(self, kg):
+        with patch("app.services.knowledge_graph.graph_store") as store:
+            store.upsert_entity.return_value = {"identifier": "abc"}
+            kg.create_entity("Ada", EntityType.PERSON)
+        assert kg.entity_cache
 
 
-def test_entity_caching():
-    """Test entity caching functionality"""
-    service = KnowledgeGraphService()
-    
-    # Create an entity
-    entity1 = service.create_entity("TestEntity", "ORGANIZATION", {"name": "Test Entity"})
-    
-    # Retrieve from cache
-    cached_entity = service._get_cached_entity(entity1.entity_id)
-    assert cached_entity is not None
-    assert cached_entity.entity_id == entity1.entity_id
-    
-    # Test cache eviction (exceed max size)
-    service.cache_size = 2
-    entity2 = service.create_entity("TestEntity2", "ORGANIZATION", {"name": "Test Entity 2"})
-    entity3 = service.create_entity("TestEntity3", "ORGANIZATION", {"name": "Test Entity 3"})
-    
-    # First entity should be evicted
-    assert service._get_cached_entity(entity1.entity_id) is None
+class TestCreateRelationship:
+    def test_id_is_subject_predicate_object(self, kg):
+        with patch("app.services.knowledge_graph.graph_store") as store:
+            store.upsert_relationship.return_value = {"identifier": "x"}
+            kg.create_relationship("s1", RelationshipType.PART_OF, "o1")
+        assert store.upsert_relationship.call_args.kwargs["identifier"] == "s1_PART_OF_o1"
+
+    def test_string_predicate_is_accepted(self, kg):
+        with patch("app.services.knowledge_graph.graph_store") as store:
+            store.upsert_relationship.return_value = {}
+            kg.create_relationship("s1", "RELATED_TO", "o1")
+        assert store.upsert_relationship.call_args.kwargs["predicate"] == "RELATED_TO"
 
 
-def test_entity_search():
-    """Test entity search functionality"""
-    service = KnowledgeGraphService()
-    
-    # Create test entities
-    entity1 = service.create_entity("USAID", "ORGANIZATION", {"name": "USAID", "country": "USA"})
-    entity2 = service.create_entity("UNHCR", "ORGANIZATION", {"name": "UNHCR", "country": "Global"})
-    entity3 = service.create_entity("HIP 2024", "PROJECT", {"name": "HIP 2024", "funder": "USAID"})
-    
-    # Test search by name
-    results = service.search_entities("USAID")
-    assert len(results) >= 1
-    assert any(e.name == "USAID" for e in results)
-    
-    # Test search by type
-    org_results = service.search_entities("", entity_type="ORGANIZATION")
-    assert len(org_results) >= 2
-    assert all(e.type == "ORGANIZATION" for e in org_results)
+class TestQueriesDelegate:
+    def test_search_passes_the_type_value(self, kg):
+        with patch("app.services.knowledge_graph.graph_store") as store:
+            store.search_entities.return_value = []
+            kg.search_entities("ada", EntityType.PERSON, 5)
+        store.search_entities.assert_called_once_with("ada", "Person", 5)
+
+    def test_entity_relationships_pass_the_predicate_value(self, kg):
+        with patch("app.services.knowledge_graph.graph_store") as store:
+            store.get_entity_relationships.return_value = []
+            kg.get_entity_relationships("id-1", RelationshipType.PART_OF)
+        store.get_entity_relationships.assert_called_once_with("id-1", "PART_OF")
+
+    def test_recent_changes_are_exposed(self, kg):
+        """The monitor calls this; it did not exist before and failed silently."""
+        with patch("app.services.knowledge_graph.graph_store") as store:
+            store.recent_changes.return_value = [{"entity_id": "e"}]
+            assert kg.get_recent_changes(6) == [{"entity_id": "e"}]
+        store.recent_changes.assert_called_once_with(6)
+
+    def test_stats_come_from_the_store(self, kg):
+        with patch("app.services.knowledge_graph.graph_store") as store:
+            store.stats.return_value = {"total_entities": 3}
+            assert kg.get_knowledge_graph_stats() == {"total_entities": 3}
+
+    def test_find_related_passes_predicate_values(self, kg):
+        with patch("app.services.knowledge_graph.graph_store") as store:
+            store.find_related.return_value = {"paths_found": 0}
+            kg.find_related_entities("id", 2, [RelationshipType.PART_OF])
+        store.find_related.assert_called_once_with("id", 2, ["PART_OF"])
+
+    def test_export_rejects_unsupported_formats(self, kg):
+        with pytest.raises(ValueError, match="JSON"):
+            kg.export_knowledge_subgraph(["a"], format="graphml")
+
+    def test_export_json_delegates(self, kg):
+        with patch("app.services.knowledge_graph.graph_store") as store:
+            store.export_subgraph.return_value = "{}"
+            assert kg.export_knowledge_subgraph(["a"]) == "{}"
 
 
-def test_relationship_search():
-    """Test relationship search functionality"""
-    service = KnowledgeGraphService()
-    
-    # Create entities and relationships
-    entity1 = service.create_entity("USAID", "ORGANIZATION", {"name": "USAID"})
-    entity2 = service.create_entity("HIP 2024", "PROJECT", {"name": "HIP 2024"})
-    entity3 = service.create_entity("UNHCR", "ORGANIZATION", {"name": "UNHCR"})
-    
-    rel1 = service.create_relationship(entity1.entity_id, entity2.entity_id, "FUNDS", {"amount": 1000000})
-    rel2 = service.create_relationship(entity1.entity_id, entity3.entity_id, "PARTNERS_WITH", {})
-    
-    # Test search by type
-    funding_rels = service.search_relationships("FUNDS")
-    assert len(funding_rels) >= 1
-    assert any(r.type == "FUNDS" for r in funding_rels)
-    
-    # Test search by source entity
-    usaid_rels = service.search_relationships("", source_id=entity1.entity_id)
-    assert len(usaid_rels) >= 2
-    assert all(r.source_id == entity1.entity_id for r in usaid_rels)
+class TestValidation:
+    def test_validated_status_on_success(self, kg):
+        with patch("app.services.knowledge_graph.graph_store") as store:
+            store.update_entity.return_value = {}
+            result = kg.validate_knowledge("e1", "curator", True, "looks right")
+        assert result["new_status"] == KnowledgeStatus.VALIDATED.value
+        assert result["validated_by"] == "curator"
+
+    def test_rejected_status_on_failure(self, kg):
+        with patch("app.services.knowledge_graph.graph_store") as store:
+            store.update_entity.return_value = {}
+            result = kg.validate_knowledge("e1", "curator", False)
+        assert result["new_status"] == KnowledgeStatus.REJECTED.value
 
 
-def test_graph_statistics():
-    """Test graph statistics calculation"""
-    service = KnowledgeGraphService()
-    
-    # Create test data
-    entity1 = service.create_entity("USAID", "ORGANIZATION", {})
-    entity2 = service.create_entity("HIP 2024", "PROJECT", {})
-    entity3 = service.create_entity("UNHCR", "ORGANIZATION", {})
-    
-    rel1 = service.create_relationship(entity1.entity_id, entity2.entity_id, "FUNDS", {})
-    rel2 = service.create_relationship(entity1.entity_id, entity3.entity_id, "PARTNERS_WITH", {})
-    
-    # Get statistics
-    stats = service.get_graph_statistics()
-    
-    assert stats.total_entities >= 3
-    assert stats.total_relationships >= 2
-    assert stats.entity_types >= 2
-    assert stats.relationship_types >= 2
-
-
-def test_entity_update():
-    """Test entity update functionality"""
-    service = KnowledgeGraphService()
-    
-    # Create an entity
-    entity = service.create_entity("TestEntity", "ORGANIZATION", {"name": "Original Name"})
-    
-    # Update the entity
-    updated_entity = service.update_entity(
-        entity.entity_id,
-        name="Updated Name",
-        entity_type="ORGANIZATION",
-        properties={"name": "Updated Name", "description": "Updated description"}
-    )
-    
-    assert updated_entity is not None
-    assert updated_entity.name == "Updated Name"
-    assert updated_entity.properties["description"] == "Updated description"
-
-
-def test_relationship_update():
-    """Test relationship update functionality"""
-    service = KnowledgeGraphService()
-    
-    # Create entities and relationship
-    entity1 = service.create_entity("USAID", "ORGANIZATION", {})
-    entity2 = service.create_entity("HIP 2024", "PROJECT", {})
-    
-    relationship = service.create_relationship(
-        entity1.entity_id, 
-        entity2.entity_id, 
-        "FUNDS", 
-        {"amount": 1000000}
-    )
-    
-    # Update the relationship
-    updated_rel = service.update_relationship(
-        relationship.relationship_id,
-        source_id=entity1.entity_id,
-        target_id=entity2.entity_id,
-        relationship_type="FUNDS",
-        properties={"amount": 1500000, "currency": "USD"}
-    )
-    
-    assert updated_rel is not None
-    assert updated_rel.properties["amount"] == 1500000
-    assert updated_rel.properties["currency"] == "USD"
-
-
-def test_entity_deletion():
-    """Test entity deletion functionality"""
-    service = KnowledgeGraphService()
-    
-    # Create an entity
-    entity = service.create_entity("TestEntity", "ORGANIZATION", {})
-    entity_id = entity.entity_id
-    
-    # Verify entity exists
-    assert service.get_entity(entity_id) is not None
-    
-    # Delete the entity
-    success = service.delete_entity(entity_id)
-    assert success is True
-    
-    # Verify entity is deleted
-    assert service.get_entity(entity_id) is None
-
-
-def test_relationship_deletion():
-    """Test relationship deletion functionality"""
-    service = KnowledgeGraphService()
-    
-    # Create entities and relationship
-    entity1 = service.create_entity("USAID", "ORGANIZATION", {})
-    entity2 = service.create_entity("HIP 2024", "PROJECT", {})
-    
-    relationship = service.create_relationship(
-        entity1.entity_id, 
-        entity2.entity_id, 
-        "FUNDS", 
-        {}
-    )
-    rel_id = relationship.relationship_id
-    
-    # Verify relationship exists
-    assert service.get_relationship(rel_id) is not None
-    
-    # Delete the relationship
-    success = service.delete_relationship(rel_id)
-    assert success is True
-    
-    # Verify relationship is deleted
-    assert service.get_relationship(rel_id) is None
-
-
-def test_graph_export_import():
-    """Test graph export and import functionality"""
-    service = KnowledgeGraphService()
-    
-    # Create test data
-    entity1 = service.create_entity("USAID", "ORGANIZATION", {"name": "USAID"})
-    entity2 = service.create_entity("HIP 2024", "PROJECT", {"name": "HIP 2024"})
-    
-    rel = service.create_relationship(
-        entity1.entity_id, 
-        entity2.entity_id, 
-        "FUNDS", 
-        {"amount": 1000000}
-    )
-    
-    # Export graph
-    export_data = service.export_graph()
-    
-    assert export_data is not None
-    assert "entities" in export_data
-    assert "relationships" in export_data
-    assert len(export_data["entities"]) >= 2
-    assert len(export_data["relationships"]) >= 1
-
-
-def test_related_entities():
-    """Test finding related entities"""
-    service = KnowledgeGraphService()
-    
-    # Create entities and relationships
-    usaid = service.create_entity("USAID", "ORGANIZATION", {})
-    hip = service.create_entity("HIP 2024", "PROJECT", {})
-    unhcr = service.create_entity("UNHCR", "ORGANIZATION", {})
-    
-    service.create_relationship(usaid.entity_id, hip.entity_id, "FUNDS", {})
-    service.create_relationship(usaid.entity_id, unhcr.entity_id, "PARTNERS_WITH", {})
-    
-    # Find entities related to USAID
-    related = service.get_related_entities(usaid.entity_id)
-    
-    assert len(related) >= 2
-    related_ids = [e.entity_id for e in related]
-    assert hip.entity_id in related_ids
-    assert unhcr.entity_id in related_ids
-
-
-def test_graph_analysis():
-    """Test graph analysis functions"""
-    service = KnowledgeGraphService()
-    
-    # Create a more complex graph
-    usaid = service.create_entity("USAID", "ORGANIZATION", {})
-    hip = service.create_entity("HIP 2024", "PROJECT", {})
-    unhcr = service.create_entity("UNHCR", "ORGANIZATION", {})
-    refugee_camp = service.create_entity("Bidi Bidi", "LOCATION", {"type": "refugee_camp"})
-    
-    service.create_relationship(usaid.entity_id, hip.entity_id, "FUNDS", {"amount": 1000000})
-    service.create_relationship(hip.entity_id, refugee_camp.entity_id, "SUPPORTS", {})
-    service.create_relationship(usaid.entity_id, unhcr.entity_id, "PARTNERS_WITH", {})
-    
-    # Test shortest path
-    path = service.find_shortest_path(usaid.entity_id, refugee_camp.entity_id)
-    assert path is not None
-    assert len(path) >= 2  # Should be USAID -> HIP -> Refugee Camp
-    
-    # Test community detection
-    communities = service.detect_communities()
-    assert communities is not None
-    assert len(communities) > 0
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+class TestCardDelegation:
+    def test_create_knowledge_card_delegates_to_the_card_service(self, kg):
+        """The method existed only as a call site before; this pins it exists."""
+        with patch(
+            "app.services.knowledge_cards.create_knowledge_card",
+            return_value={"id": "card-1"},
+        ) as create:
+            result = kg.create_knowledge_card("KC-1", "# T\n\n## A\n\nb", source_entity="e1")
+        assert result == {"id": "card-1"}
+        kwargs = create.call_args.kwargs
+        assert kwargs["card_type"] == "KC-1"
+        assert kwargs["source_entity"] == "e1"

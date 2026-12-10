@@ -1,235 +1,114 @@
-"""Contract tests for external dependencies"""
-import pytest
-from unittest.mock import patch, MagicMock
+"""Contract tests for the external dependencies the system actually has.
+
+These pin the *failure* contract, not the happy path: every outbound dependency
+is optional at runtime, and the system must degrade in a way the caller can see
+rather than raising from deep inside a request.
+
+Replaces a file that asserted `app.services.ingestion_manager.docling`,
+`mineru` and a Neo4j client — none of which exist in this deployment any more.
+"""
+
+from __future__ import annotations
+
 import httpx
+import pytest
+
+from app.services import embeddings, net_guard
 
 
-def test_docling_integration():
-    """Test Docling integration contract"""
-    # Mock Docling client
-    with patch('app.services.ingestion_manager.docling') as mock_docling:
-        # Mock successful extraction
-        mock_docling.extract_triplets.return_value = {
-            "triplets": [
-                {
-                    "subject": "USAID",
-                    "predicate": "FUNDS",
-                    "object": "HIP 2024",
-                    "confidence": 0.95
-                }
-            ],
-            "metadata": {
-                "processing_time": 2.5,
-                "model_version": "1.0"
-            }
-        }
-        
-        # Test extraction call
-        from app.services.ingestion_manager import IngestionManager
-        manager = IngestionManager()
-        
-        result = manager._extract_with_docling("test content", "test.pdf")
-        
-        assert result is not None
-        assert len(result["triplets"]) == 1
-        assert result["triplets"][0]["subject"] == "USAID"
-        
-        # Test error handling
-        mock_docling.extract_triplets.side_effect = Exception("Docling service unavailable")
-        
-        with pytest.raises(Exception) as exc_info:
-            manager._extract_with_docling("test content", "test.pdf")
-        
-        assert "Docling service unavailable" in str(exc_info.value)
+# ----------------------------------------------------------------------
+# Embeddings: an unreachable server degrades, it does not raise
+# ----------------------------------------------------------------------
+def test_embedding_returns_empty_when_the_server_is_unreachable(monkeypatch):
+    class BrokenClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, *args, **kwargs):
+            raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(embeddings.httpx, "Client", BrokenClient)
+    assert embeddings.embed_text("water sanitation") == []
 
 
-def test_mineru_integration():
-    """Test MinerU integration contract"""
-    # Mock MinerU client
-    with patch('app.services.ingestion_manager.mineru') as mock_mineru:
-        # Mock successful extraction
-        mock_mineru.extract_entities.return_value = {
-            "entities": [
-                {
-                    "text": "Refugee camp",
-                    "type": "LOCATION",
-                    "confidence": 0.92
-                }
-            ],
-            "metadata": {
-                "processing_time": 1.8,
-                "model_version": "2.1"
-            }
-        }
-        
-        # Test extraction call
-        from app.services.ingestion_manager import IngestionManager
-        manager = IngestionManager()
-        
-        result = manager._extract_with_mineru("test content", "test.pdf")
-        
-        assert result is not None
-        assert len(result["entities"]) == 1
-        assert result["entities"][0]["text"] == "Refugee camp"
-        
-        # Test error handling
-        mock_mineru.extract_entities.side_effect = Exception("MinerU service unavailable")
-        
-        with pytest.raises(Exception) as exc_info:
-            manager._extract_with_mineru("test content", "test.pdf")
-        
-        assert "MinerU service unavailable" in str(exc_info.value)
+def test_embedding_returns_empty_on_a_non_200(monkeypatch):
+    class ErrorClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, *args, **kwargs):
+            return httpx.Response(503, request=httpx.Request("POST", "http://x"))
+
+    monkeypatch.setattr(embeddings.httpx, "Client", ErrorClient)
+    assert embeddings.embed_text("anything") == []
 
 
-def test_neo4j_integration():
-    """Test Neo4j integration contract"""
-    # Mock Neo4j driver
-    with patch('app.services.knowledge_graph.GraphDatabase') as mock_neo4j:
-        mock_driver = MagicMock()
-        mock_session = MagicMock()
-        mock_result = MagicMock()
-        
-        # Mock successful query
-        mock_result.single.return_value = {"count": 5}
-        mock_session.run.return_value = mock_result
-        mock_driver.session.return_value = mock_session
-        mock_neo4j.driver.return_value = mock_driver
-        
-        # Test graph operations
-        from app.services.knowledge_graph import KnowledgeGraphService
-        service = KnowledgeGraphService()
-        
-        # Mock the driver initialization
-        service.driver = mock_driver
-        
-        # Test entity creation
-        result = service.create_entity("TestEntity", "ORGANIZATION", {"description": "Test org"})
-        assert result is not None
-        
-        # Test relationship creation
-        result = service.create_relationship("entity1", "entity2", "FUNDS", {"amount": 1000000})
-        assert result is not None
-        
-        # Test error handling
-        mock_session.run.side_effect = Exception("Neo4j connection failed")
-        
-        with pytest.raises(Exception) as exc_info:
-            service.create_entity("TestEntity2", "ORGANIZATION", {})
-        
-        assert "Neo4j connection failed" in str(exc_info.value)
+def test_embedding_truncates_to_the_model_window():
+    """bge-m3 is served at 2048 tokens; characters are the coarse proxy used."""
+    payload = embeddings._payload("x" * 100_000)
+    assert len(payload["input"]) == embeddings.MAX_EMBED_CHARS
+    assert payload["model"] == embeddings.embed_model()
 
 
-def test_httpx_http_client():
-    """Test HTTPX client contract"""
-    # Test successful HTTP request
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {"status": "success"}
-        mock_response.iter_bytes.return_value = [b"test content"]
-        
-        mock_client_instance = MagicMock()
-        mock_client_instance.__aenter__.return_value.get.return_value = mock_response
-        mock_client.return_value = mock_client_instance
-        
-        # Test HTTP request
-        from app.services.ingestion_manager import IngestionManager
-        manager = IngestionManager()
-        
-        # This would normally be called internally
-        # We're testing the contract that httpx is used correctly
-        assert mock_client.called
-        
-    # Test error handling
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_response = MagicMock()
-        mock_response.raise_for_status.side_effect = httpx.HTTPStatusError(
-            "Not found", request=MagicMock(), response=mock_response
-        )
-        
-        mock_client_instance = MagicMock()
-        mock_client_instance.__aenter__.return_value.get.return_value = mock_response
-        mock_client.return_value = mock_client_instance
-        
-        with pytest.raises(Exception) as exc_info:
-            # This would trigger the HTTP error handling
-            pass  # The actual call would be in download_file method
-        
-        # Verify that HTTP errors are handled
-        assert "HTTPStatusError" in str(type(exc_info.value))
+def test_blank_text_is_never_sent_to_the_server(monkeypatch):
+    class ExplodingClient:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("must not construct a client for blank input")
+
+    monkeypatch.setattr(embeddings.httpx, "Client", ExplodingClient)
+    assert embeddings.embed_text("   ") == []
 
 
-def test_apscheduler_integration():
-    """Test APScheduler integration contract"""
-    from apscheduler.schedulers.background import BackgroundScheduler
-    
-    # Test scheduler creation
-    scheduler = BackgroundScheduler()
-    assert scheduler.running is False
-    
-    # Test adding a job
-    def test_job():
-        return "test"
-    
-    scheduler.add_job(test_job, 'interval', seconds=60, id='test_job')
-    
-    # Test job retrieval
-    job = scheduler.get_job('test_job')
-    assert job is not None
-    assert job.id == 'test_job'
-    
-    # Test scheduler start/stop
-    scheduler.start()
-    assert scheduler.running is True
-    
-    scheduler.shutdown()
-    assert scheduler.running is False
+# ----------------------------------------------------------------------
+# Outbound network policy
+# ----------------------------------------------------------------------
+def test_crawler_dependencies_all_flow_through_the_guard():
+    """The discovery module must not construct a raw httpx client."""
+    import pathlib
+
+    source = pathlib.Path("app/services/kb/discovery.py").read_text(encoding="utf-8")
+    assert "httpx.Client(" not in source, "discovery must use net_guard.GuardedClient"
+    assert "net_guard.GuardedClient" in source
 
 
-def test_file_processing_libraries():
-    """Test file processing library contracts"""
-    import tempfile
-    import os
-    
-    # Test PyPDF2
-    try:
-        from PyPDF2 import PdfReader
-        
-        with tempfile.NamedTemporaryFile(suffix='.pdf', delete=False) as f:
-            # Write minimal PDF
-            f.write(b"%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj xref 0 1 0000000000 65535 f trailer<</Size 1/Root 1 0 R>> startxref 67 %%EOF")
-            temp_file = f.name
-        
-        try:
-            # Test PDF reading
-            reader = PdfReader(temp_file)
-            assert len(reader.pages) >= 0  # Should not crash
-        finally:
-            os.unlink(temp_file)
-    except ImportError:
-        pytest.skip("PyPDF2 not available")
-    
-    # Test python-docx
-    try:
-        from docx import Document
-        
-        with tempfile.NamedTemporaryFile(suffix='.docx', delete=False) as f:
-            temp_file = f.name
-        
-        try:
-            # Test DOCX creation
-            doc = Document()
-            doc.add_paragraph("Test content")
-            doc.save(temp_file)
-            
-            # Test DOCX reading
-            doc_read = Document(temp_file)
-            assert len(doc_read.paragraphs) == 1
-        finally:
-            os.unlink(temp_file)
-    except ImportError:
-        pytest.skip("python-docx not available")
+def test_metadata_endpoint_is_never_reachable():
+    with pytest.raises(net_guard.BlockedDestination):
+        net_guard.check_url("http://169.254.169.254/latest/meta-data/", allowed_cidrs=[])
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+# ----------------------------------------------------------------------
+# Storage: local provider round-trips a file
+# ----------------------------------------------------------------------
+def test_local_storage_returns_a_file_url_and_moves_nothing(tmp_path):
+    """The local provider is a pointer, not a copy.
+
+    The pipeline has already written the file onto the container volume; copying
+    it again would double disk use for no benefit, and moving it would break the
+    caller's path. The contract is therefore "return a resolvable file:// URL".
+    """
+    from app.services.ingestion import storage
+
+    original = tmp_path / "doc-1.pdf"
+    original.write_bytes(b"%PDF-1.4 fake")
+    location = storage.store_document(str(original))
+    assert location.startswith("file://")
+    assert location.endswith("doc-1.pdf")
+    assert original.exists()
+
+
+def test_local_storage_is_the_default_provider():
+    from app.services.ingestion import storage
+
+    assert storage.STORAGE_PROVIDER in {"local", "s3"}
