@@ -400,6 +400,31 @@ MIGRATIONS: List[Migration] = [
             "ADD COLUMN IF NOT EXISTS crawl_profile VARCHAR(20) NOT NULL DEFAULT 'polite'",
         ),
     ),
+    Migration(
+        version="0017",
+        name="kb_document_sources",
+        scope="instance",
+        apply=_create_instance_tables("kb_document_sources"),
+        # Backfill: every document that already carries a site_id gains one
+        # source row, so the per-source filter keeps working for documents
+        # registered before this table existed. Idempotent by the NOT EXISTS
+        # guard, and it never overwrites a row the application already wrote.
+        statements=(
+            """
+            INSERT INTO kb_document_sources
+                (id, instance_id, document_id, site_id, url, first_seen_at, last_seen_at)
+            SELECT
+                'kbds_' || substr(md5(d.id || d.site_id), 1, 16),
+                d.instance_id, d.id, d.site_id, d.canonical_url, NOW(), NOW()
+            FROM kb_registry_documents d
+            WHERE d.site_id IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM kb_document_sources s
+                  WHERE s.document_id = d.id AND s.site_id = d.site_id
+              )
+            """,
+        ),
+    ),
 ]
 
 

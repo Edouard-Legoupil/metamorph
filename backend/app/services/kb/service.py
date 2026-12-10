@@ -49,6 +49,7 @@ from app.models.sql.kb import (
     KBPageRevision,
     KBCardTemplate,
     KBChunk,
+    KBDocumentSource,
     KBDocumentVersion,
     KBEntity,
     KBInstance,
@@ -1560,6 +1561,81 @@ def ingest_and_index_document(
     return {"ingestion": ingestion, "indexing": indexing, "document": doc.as_dict()}
 
 
+def record_document_source(
+    db: Session,
+    instance: KBInstance,
+    document: KBRegistryDocument,
+    site: Optional[KBReferenceSite],
+    *,
+    url: Optional[str] = None,
+    run_id: Optional[str] = None,
+) -> Tuple[Optional[KBDocumentSource], bool]:
+    """Record that a source included this document. Returns ``(row, is_new)``.
+
+    Called for every candidate, not only for new ones: a document already known
+    from source A and now found on source B must appear under both, or source B
+    looks as though its crawl found nothing. The expensive work — chunking,
+    embedding, extraction — stays tied to the one document row.
+
+    Idempotent on ``(document, source)``: a re-crawl of the same site refreshes
+    ``last_seen_at`` rather than adding a row. Deduplication is done here rather
+    than by a unique constraint because PostgreSQL treats NULLs as distinct, so a
+    constraint would not stop two rows for "no source", and a partial index would
+    behave differently on the SQLite the unit tests use.
+    """
+    document_id = document.id
+    site_id = site.id if site else None
+
+    existing = (
+        db.query(KBDocumentSource)
+        .filter(
+            KBDocumentSource.instance_id == instance.id,
+            KBDocumentSource.document_id == document_id,
+            KBDocumentSource.site_id.is_(None) if site_id is None
+            else KBDocumentSource.site_id == site_id,
+        )
+        .first()
+    )
+    if existing is not None:
+        existing.last_seen_at = func.now()
+        if url and not existing.url:
+            existing.url = url
+        return existing, False
+
+    row = KBDocumentSource(
+        instance_id=instance.id,
+        document_id=document_id,
+        site_id=site_id,
+        url=url or document.canonical_url,
+        run_id=run_id,
+    )
+    db.add(row)
+    return row, True
+
+
+def document_sources(
+    db: Session, instance_id: str, document_id: str
+) -> List[Dict[str, Any]]:
+    """Every source that included one document, with the site's name."""
+    rows = (
+        db.query(KBDocumentSource, KBReferenceSite)
+        .outerjoin(KBReferenceSite, KBReferenceSite.id == KBDocumentSource.site_id)
+        .filter(
+            KBDocumentSource.instance_id == instance_id,
+            KBDocumentSource.document_id == document_id,
+        )
+        .order_by(KBDocumentSource.first_seen_at)
+        .all()
+    )
+    out = []
+    for row, site in rows:
+        data = row.as_dict()
+        data["site_name"] = site.name if site else None
+        data["site_url"] = site.url if site else None
+        out.append(data)
+    return out
+
+
 def upsert_candidate(
     db: Session,
     instance: KBInstance,
@@ -1586,6 +1662,13 @@ def upsert_candidate(
         .first()
     )
     if existing is not None:
+        # The bytes are already registered, so no second document row and no
+        # second set of embeddings. But the *source* is new information: without
+        # this row a second site that found the same PDF looks as though its
+        # crawl found nothing.
+        _source, linked = record_document_source(
+            db, instance, existing, site, url=candidate.get("url")
+        )
         _audit(
             db,
             instance.id,
@@ -1593,7 +1676,13 @@ def upsert_candidate(
             actor=actor,
             target_type="document",
             target_id=existing.id,
-            detail={"url": candidate.get("url")},
+            detail={
+                "url": candidate.get("url"),
+                "site_id": site.id if site else None,
+                # Distinguished so the log answers "did this crawl add anything?"
+                # rather than showing one undifferentiated duplicate event.
+                "source_linked": linked,
+            },
         )
         if commit:
             db.commit()
@@ -1650,6 +1739,7 @@ def upsert_candidate(
                 change_summary=diff[:2000] or "Content changed on re-crawl.",
             )
         )
+        record_document_source(db, instance, same_url, site, url=candidate.get("url"))
         _audit(
             db,
             instance.id,
@@ -1689,6 +1779,7 @@ def upsert_candidate(
         doc.validated_at = now()
     db.add(doc)
     db.flush()
+    record_document_source(db, instance, doc, site, url=candidate.get("url"))
     db.add(
         KBDocumentVersion(
             instance_id=instance.id,
@@ -1963,11 +2054,64 @@ def list_documents(
         query = query.filter(KBRegistryDocument.status == status)
     if site_id:
         if site_id == "none":
-            query = query.filter(KBRegistryDocument.site_id.is_(None))
+            # Neither a legacy column value nor a join row: a document that
+            # belongs to no source at all.
+            # "No source" means no *named* source. Every document has a link row
+            # now — a sourceless one has a row with a NULL site_id — so asking
+            # for "any row at all" would return nothing.
+            sourced = db.query(KBDocumentSource.document_id).filter(
+                KBDocumentSource.instance_id == instance_id,
+                KBDocumentSource.site_id.isnot(None),
+            )
+            query = query.filter(
+                KBRegistryDocument.site_id.is_(None),
+                ~KBRegistryDocument.id.in_(sourced),
+            )
         else:
-            query = query.filter(KBRegistryDocument.site_id == site_id)
+            # Membership, not the legacy column: a document found by two sources
+            # now belongs to both, and filtering by either must return it.
+            sourced = db.query(KBDocumentSource.document_id).filter(
+                KBDocumentSource.instance_id == instance_id,
+                KBDocumentSource.site_id == site_id,
+            )
+            query = query.filter(
+                or_(
+                    KBRegistryDocument.site_id == site_id,
+                    KBRegistryDocument.id.in_(sourced),
+                )
+            )
     rows = query.order_by(KBRegistryDocument.discovered_at.desc()).limit(limit).all()
-    return [row.as_dict(include_content=include_content) for row in rows]
+    documents = [row.as_dict(include_content=include_content) for row in rows]
+
+    # Attach the source lineage in one query rather than one per document: a list
+    # of 200 would otherwise be 200 round trips, and the count is what tells a
+    # curator "this PDF was found by two sites" at a glance.
+    if documents:
+        ids = [doc["id"] for doc in documents]
+        rows_by_document: Dict[str, List[Dict[str, Any]]] = {}
+        links = (
+            db.query(KBDocumentSource, KBReferenceSite)
+            .outerjoin(KBReferenceSite, KBReferenceSite.id == KBDocumentSource.site_id)
+            .filter(
+                KBDocumentSource.instance_id == instance_id,
+                KBDocumentSource.document_id.in_(ids),
+            )
+            .order_by(KBDocumentSource.first_seen_at)
+            .all()
+        )
+        for link, site in links:
+            rows_by_document.setdefault(link.document_id, []).append(
+                {
+                    "site_id": link.site_id,
+                    "site_name": site.name if site else None,
+                    "url": link.url,
+                }
+            )
+        for document in documents:
+            entries = rows_by_document.get(document["id"], [])
+            document["source_count"] = len(entries)
+            document["sources"] = entries
+    return documents
 
 
 def set_document_status(
@@ -2308,8 +2452,48 @@ def ingest_document(
     existing_chunks = (
         db.query(KBChunk).filter(KBChunk.document_id == doc.id).count()
     )
-    if doc.status == "ingested" and existing_chunks:
-        return {"document_id": doc.id, "status": "ingested", "chunks": existing_chunks, "skipped": True}
+
+    # Has this exact content already been ingested? Decided by hash, not by
+    # status. A status-only check ("ingested and has chunks → skip") looked
+    # equivalent and is not: a document whose bytes changed while its status was
+    # still `ingested` would never re-embed, so a corrected PDF kept the old
+    # vectors forever.
+    #
+    # When the hash matches, the whole pipeline is skipped: this is what stops the
+    # same PDF — found again by a second source, re-uploaded under another name,
+    # or re-queued after a version bump that did not change its content — from
+    # paying the embedding cost twice.
+    ingested_hash = (doc.crawl_metadata or {}).get("ingested_hash")
+    if existing_chunks and ingested_hash and ingested_hash == doc.content_hash:
+        _audit(
+            db,
+            instance.id,
+            "ingestion_skipped",
+            actor=actor,
+            target_type="document",
+            target_id=doc.id,
+            detail={"reason": "content unchanged", "chunks": existing_chunks},
+        )
+        doc.status = "ingested"
+        db.commit()
+        return {
+            "document_id": doc.id,
+            "status": "ingested",
+            "chunks": existing_chunks,
+            "skipped": True,
+            "reason": "content unchanged; embeddings already stored",
+        }
+    if doc.status == "ingested" and existing_chunks and not ingested_hash:
+        # Legacy rows ingested before this hash was recorded: no way to prove the
+        # content is unchanged, so keep the historical behaviour rather than
+        # re-embedding every old document on the next pass.
+        return {
+            "document_id": doc.id,
+            "status": "ingested",
+            "chunks": existing_chunks,
+            "skipped": True,
+            "reason": "already ingested (no content hash recorded)",
+        }
 
     text = doc.content_text or doc.snippet or ""
     if not text.strip():
@@ -2424,6 +2608,9 @@ def ingest_document(
         "footnote_stats": chunking.footnote_stats(text),
         "sections": section_counts,
         "section_corrections": correction_summary,
+        # The content hash this ingestion ran against. Compared next time to
+        # decide whether re-embedding could change anything.
+        "ingested_hash": doc.content_hash,
     }
     db.flush()
 

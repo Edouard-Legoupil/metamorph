@@ -394,6 +394,67 @@ class KBRegistryDocument(KBBase):
         return data
 
 
+class KBDocumentSource(KBBase):
+    """Which sources included a document.
+
+    A registry document is unique by content hash, so the same PDF found on two
+    sites — or uploaded twice under different names — is **one** document with
+    **one** set of embeddings. What was missing is the provenance: the document
+    row carries a single ``site_id``, so a second source that found the same file
+    looked as though it had found nothing.
+
+    This table is the join: one row per (document, source). A document therefore
+    appears under every source that included it, while the expensive work —
+    chunking, embedding, extraction — happens once.
+
+    ``site_id`` is nullable for a document with no declared source (a direct
+    upload before uploads had a source, or an operator's manual entry). The
+    uniqueness that matters is enforced in ``services.kb.service`` rather than by
+    a constraint, because PostgreSQL treats NULLs as distinct and a partial
+    index would behave differently on SQLite, where the unit tests run.
+    """
+
+    __tablename__ = "kb_document_sources"
+    __table_args__ = (
+        Index("ix_kb_doc_source_document", "instance_id", "document_id"),
+        Index("ix_kb_doc_source_site", "instance_id", "site_id"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: new_id("kbds"))
+    instance_id = Column(
+        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id = Column(
+        String(64),
+        ForeignKey("kb_registry_documents.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    site_id = Column(
+        String(64),
+        ForeignKey("kb_reference_sites.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    # Where this source saw it: the page URL that linked it, or the file name for
+    # an upload. Two sources can reference the same bytes at different addresses.
+    url = Column(String(1000), nullable=True)
+    run_id = Column(String(64), nullable=True)
+    first_seen_at = Column(DateTime(timezone=True), server_default=func.now())
+    last_seen_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "document_id": self.document_id,
+            "site_id": self.site_id,
+            "url": self.url,
+            "run_id": self.run_id,
+            "first_seen_at": self.first_seen_at.isoformat() if self.first_seen_at else None,
+            "last_seen_at": self.last_seen_at.isoformat() if self.last_seen_at else None,
+        }
+
+
 class KBDocumentVersion(KBBase):
     """A content snapshot of a registry document."""
 

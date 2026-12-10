@@ -831,6 +831,24 @@ def upload_documents(
         )
 
 
+@router.get("/instances/{instance_id}/documents/{document_id}/sources")
+def list_document_sources(
+    instance_id: str,
+    document_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Every source that included this document.
+
+    A document is unique by content, so the same PDF on two sites is one document
+    with one set of embeddings and two source rows. This is where the second
+    source is visible.
+    """
+    with instance_session(instance_id) as (local, db):
+        return {
+            "sources": service.document_sources(db, local.id, document_id)
+        }
+
+
 @router.get("/instances/{instance_id}/documents/{document_id}")
 def get_document(
     instance_id: str,
