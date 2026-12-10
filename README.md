@@ -63,6 +63,103 @@ SECRET_KEY
 
 ---
 
+## Knowledge Base Builder
+
+The application's primary journey is the **Knowledge Base Builder**, reached at
+`/kb`. It lets you create multiple isolated knowledge-base instances and walk the
+full specification: create an instance, define or load a seed ontology, define
+card templates, declare reference sites, validate candidates, ingest, index into
+the knowledge graph, review suggestions, and read the resulting wiki.
+
+Every knowledge base is a **dedicated PostgreSQL database** (`kb_<slug>`) and a
+**dedicated MCP server** on its own loopback port (`http://127.0.0.1:85xx/mcp`).
+The control database holds only the instance registry.
+
+### The interface has four layers
+
+- **Consult** — Cards (`/cards`), Search (`/search`), and the workspace's Cards
+  tab. Read-only. Scoped to the instance selected in the top-menu switcher. Card
+  sections are summarised prose with per-claim citations, not graph dumps; each
+  section discloses the evidence behind it and is labelled `narrative`,
+  `facts only` (model unavailable) or `coverage gap`. Every card has a
+  diff-style **History** and a section-anchored **Discussion**, and each card is
+  addressable: `/kb/<instance>?tab=wiki&page=<card>&section=<section>`.
+
+  Both side panes collapse — the section menu to an icon rail or away entirely
+  (`Full` / `Compact menu` / `Focus`, remembered per browser), the card list to
+  a `Show cards` toggle that becomes a selector below 1200px — so the card keeps
+  the design system's 65–75 character measure. Measured: no horizontal overflow
+  from 360px to 1920px, 14px minimum font.
+- **Manage** — Registry, Candidate review, and the Suggestion queue, inside the
+  instance workspace (`/kb/:id?tab=…`). Curating changes knowledge and is audited.
+  A document's source text can be corrected there: the edit becomes a new
+  version with a diff. Validated documents return to `validated` for
+  re-ingestion; rejected or failed ones re-open as `candidate`, back in the
+  review queue.
+- **Configure** — Reference sites, Ontology, Card templates, and Settings inside
+  the workspace. Everything here is editable in place: a site's name, URL, scope,
+  schedule and Cloudflare Access credentials; the instance's name and description;
+  the ontology and templates. Changes are versioned and can mark cards stale.
+
+  Card templates are edited under **compliance control**: every section is
+  validated against the ontology (unknown fields and duplicate keys are refused),
+  weak sections are flagged (missing guidance, nothing to ground them, near-duplicate
+  names), and an edit that would change existing cards must be acknowledged — which
+  marks those cards stale rather than letting the change pass silently.
+
+  **Refresh discovery** crawls a site (depth 0–2, `robots.txt` respected,
+  sitemaps read) and stores each candidate with its real text and metadata —
+  title, description, content type, publication date, language — hashing that
+  text, so a changed page becomes a new version while an unchanged one is a
+  duplicate. Scanned PDFs are OCR'd. A protected site is reported as blocked
+  rather than silently returning nothing.
+
+  Documents are collected as **leaves**: found however the page references them
+  (`<a>`, `<iframe>`, `<object>`, `<embed>`, `link rel=alternate`, query-string or
+  extensionless download links) and at any page depth, so a PDF three pages in is
+  still found. Documents on the site's own subdomains are collected
+  automatically; other hosts (a CDN or data portal) go in the site's
+  **Document hosts** field, and a document that cannot be collected is reported
+  rather than dropped.
+
+  Discovery is a **background job**: the request returns immediately with a run
+  id, and the crawl continues after you navigate away. The run is drained in
+  chunks that carry their frontier, so a large site is worked through rather than
+  restarted, and the run log shows status, chunks and remaining URLs live.
+  Crawling is paced: a minimum interval between requests (seeded from `robots.txt`
+  `Crawl-delay`), slower on HTTP 429/503.
+
+  Sites set to **recurring** are refreshed automatically by an in-process
+  scheduler; a per-site PostgreSQL advisory lock keeps concurrent workers from
+  duplicating a crawl. Disable with `KB_DISCOVERY_SCHEDULER=off`.
+
+  Every discovery run is logged with an outcome — `ok`, `empty`, `blocked` or
+  `error` — and its full report, so "nothing appeared" can be told apart from
+  "the site refused us". Discovery never ingests: what it surfaces enters the
+  registry as **candidates** and waits for review.
+- **Administer** — `/admin`: users, teams, taxonomy, and system status.
+
+The former single-tenant pipeline screens (websites, scraping, ingestion) have
+been removed; declaring a source, discovering candidates and ingesting now happen
+inside a knowledge base. Their old URLs redirect to `/kb`. See
+[the UI architecture review](docs/ui-information-architecture-review.md) for the
+findings behind this split, the full route contract, and what backend surface
+remains.
+
+### Host prerequisites (once)
+
+```bash
+# The application role provisions databases on instance creation.
+psql -U parcimonie -d metamorph -c 'ALTER ROLE metamorph CREATEDB;'
+# Every new database inherits pgvector from template1.
+psql -U parcimonie -d template1 -c 'CREATE EXTENSION IF NOT EXISTS vector;'
+```
+
+The per-instance MCP servers are templated systemd units reconciled by
+`scripts/sync_kb_mcp.sh` through `metamorph-kb-mcp-sync.path`. The backend only
+writes `instances/<slug>.env` (port and database name — never credentials); the
+path unit starts or stops `metamorph-kb-mcp@<slug>.service`.
+
 ## What This Is
 
 Humanitarian organisations produce and consume enormous volumes of documents — policy frameworks, field assessments, evaluation reports, situation reports, funding agreements, SOPs. This knowledge exists, but it is buried, siloed, and inaccessible at the moment it is most needed: when a proposal deadline is approaching, when a new staff member needs to understand a context, when a programme team needs to know what the evidence says about a specific intervention.
@@ -119,6 +216,56 @@ Cards are read in a defined order: field context first to establish the situatio
 
 **Honesty over presentation.** Cards are designed to surface difficulties — partner compliance issues, evidence gaps, contested findings, scenario deterioration — not to produce polished narrative that obscures operational realities. Proposals that hide problems lose donor trust. Proposals that acknowledge them and explain mitigations build it.
 
+
+---
+
+## Engineering notes (current)
+
+**Schema changes go through the migration runner**, not `create_all`:
+
+```bash
+python -m app.db.migrate list        # what exists
+python -m app.db.migrate status      # current version per database
+python -m app.db.migrate upgrade     # apply (control + every instance)
+```
+
+It is idempotent, adopts a `create_all`-built database as its baseline, records
+what ran in `schema_migrations`, refuses a migration whose file changed after it
+shipped, and fails with a clear message (rather than hanging) if another process
+holds the lock.
+
+**Errors are `application/problem+json`** with a stable `code` and a
+`request_id`; see `app/core/errors.py`.
+
+**Authentication is two credentials, one dependency**: the service key
+(`X-API-Key`) and a signed session cookie (`POST /api/v1/auth/session`). Roles
+and permissions are in `app/core/authz.py`, which is the specification; the
+tests assert every cell of it. See
+[ADR-0001](docs/adr/0001-tenancy-mcp-topology-and-deferred-identity.md).
+
+**Extraction is part of ingestion.** A validated document is chunked, embedded,
+and extracted into ontology-bound facts; unknown labels become
+`KBUnmappedSignal` rows for the refinement loop rather than invented graph
+nodes. `KB_EXTRACTION_MODE=rules` (default) needs no model server.
+
+**Search is hybrid** — lexical and semantic, fused by reciprocal rank, with
+per-instance weights (`GET/PUT /api/v1/kb/instances/{id}/settings/search`). The
+response reports which retriever found each hit and whether the semantic arm was
+degraded.
+
+**Verification** (the commands CI runs):
+
+```bash
+cd backend && python -m ruff check app tests && python -m pytest tests
+cd frontend && npm run typecheck && npm run test:unit && npm run build
+cd mcp/kb   && python -m pytest tests
+```
+
+The full comparison that produced this work, with every finding traced to a fix,
+is in
+[the alignment implementation plan](docs/plans/2026-12-09-vibexp-alignment-implementation-plan.md).
+
+---
 
 ## Vibe coding
 
