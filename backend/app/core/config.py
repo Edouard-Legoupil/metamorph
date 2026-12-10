@@ -140,6 +140,13 @@ class Settings(BaseSettings):
         )
     )
 
+    # Origin the SPA should call for the API, when it is not the same origin
+    # that served the bundle. Empty means same origin (the normal deployment).
+    # Do NOT include /api/v1: paths already carry their version prefix.
+    api_public_base_url: str = Field(
+        default_factory=lambda: os.getenv("API_PUBLIC_BASE_URL", "")
+    )
+
     # -- database ----------------------------------------------------------
     sqlalchemy_database_url: str = Field(
         default_factory=lambda: os.getenv(
@@ -241,10 +248,18 @@ class Settings(BaseSettings):
         return self
 
     def public_config(self) -> Dict[str, Any]:
-        """Non-secret values the frontend may receive via /config.js."""
+        """Non-secret values the frontend may receive via /config.js.
+
+        ``apiBaseUrl`` is an **origin**, not a path prefix. Every caller already
+        builds ``/api/v1/...`` (``KB_BASE``, ``/api/v1/system/info``), so
+        publishing ``/api/v1`` here produced ``/api/v1/api/v1/kb/instances`` —
+        which the SPA mount answered with 404 (GET) and 405 (POST), because a
+        static-files mount allows only GET and HEAD. Empty means same origin,
+        which is the normal case: the backend serves the SPA.
+        """
         return {
             "environment": self.environment,
-            "apiBaseUrl": self.api_v1_str,
+            "apiBaseUrl": (self.api_public_base_url or "").rstrip("/"),
             "projectName": self.project_name,
         }
 

@@ -235,3 +235,26 @@ def test_unavailable_instance_is_a_503():
     response = TestClient(app, raise_server_exceptions=False).get("/instances/x/documents")
     assert response.status_code == 503
     assert response.json()["code"] == errors.CODES["unavailable"]
+
+
+# ----------------------------------------------------------------------
+# /config.js publishes an origin, not a path prefix
+# ----------------------------------------------------------------------
+def test_public_config_reports_an_origin_not_a_version_prefix():
+    """Regression: `/config.js` published `apiBaseUrl: "/api/v1"` while every
+    caller already built `/api/v1/...`, so the SPA requested
+    `/api/v1/api/v1/kb/instances` — 404 for GET, 405 for POST from the static
+    mount, and the instances page silently failed to load.
+    """
+    from app.core.config import settings
+
+    config = settings.public_config()
+    assert config["apiBaseUrl"] == "", "same origin must be expressed as empty"
+    assert not config["apiBaseUrl"].endswith("/api/v1")
+
+
+def test_a_configured_origin_is_reported_without_a_trailing_slash(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "api_public_base_url", "https://api.example.org/")
+    assert settings.public_config()["apiBaseUrl"] == "https://api.example.org"

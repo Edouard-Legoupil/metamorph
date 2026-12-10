@@ -10,10 +10,35 @@
 
 import { apiBaseUrl } from "./runtimeEnv";
 
+/**
+ * Join an API origin with a request path.
+ *
+ * `path` always carries its own `/api/v1/...` prefix — that is the convention
+ * at every call site (`KB_BASE`, `/api/v1/system/info`). `base` is therefore an
+ * ORIGIN: either empty for same-origin or an absolute URL like
+ * `https://api.example.org`.
+ *
+ * This is a function rather than an inline template because getting it wrong is
+ * silent: publishing `/api/v1` as the base produced
+ * `/api/v1/api/v1/kb/instances`, which the SPA mount answered with 404 for GET
+ * and 405 for POST (a static mount allows only GET and HEAD), so the instances
+ * page simply failed to load with no obvious cause.
+ */
+export function resolveApiUrl(path: string, base?: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const origin = (base ?? apiBaseUrl()).replace(/\/+$/, "");
+  const suffix = path.startsWith("/") ? path : `/${path}`;
+  // Defensive: a *path-like* base that is already a prefix of the request adds
+  // nothing and would double it. Absolute origins never hit this branch, so a
+  // genuinely wrong host is still visible rather than silently corrected.
+  if (origin.startsWith("/") && suffix.startsWith(origin)) return suffix;
+  return `${origin}${suffix}`;
+}
+
 export async function apiFetch(path: string, options: any = {}) {
   const apiKey =
     typeof window !== "undefined" ? window.localStorage.getItem("API_KEY") : null;
-  const resolved = path.startsWith("http") ? path : `${apiBaseUrl()}${path}`;
+  const resolved = resolveApiUrl(path);
   options.credentials = options.credentials ?? "include";
   options.headers = {
     ...(options.headers || {}),
