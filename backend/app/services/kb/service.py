@@ -194,34 +194,55 @@ def _docs_for_entity(db: Session, instance_id: str, entity: KBEntity) -> List[st
 # ----------------------------------------------------------------------
 # Instances
 # ----------------------------------------------------------------------
-def bootstrap_ontology(db: Session, instance: KBInstance, *, actor: str = ACTOR_DEFAULT) -> None:
+def bootstrap_ontology(
+    db: Session,
+    instance: KBInstance,
+    *,
+    preset: Optional[str] = None,
+    actor: str = ACTOR_DEFAULT,
+) -> None:
     """Create version 1 of a freshly provisioned instance's ontology.
 
-    Version 1 is the authored preset, not an empty document. An empty ontology
-    is not a neutral starting point for this deployment: extraction can map
-    nothing without declared types, card templates have no entity type to attach
-    to, and every document silently produces zero facts. An operator who wants a
-    blank slate can still replace the ontology through the ontology editor —
-    but the default must be the one that works.
+    Version 1 is a **preset**, never an empty document. An empty ontology is not
+    a neutral starting point: extraction can map nothing without declared types,
+    card templates have no entity type to attach to, and every document silently
+    produces zero facts — which reads as a broken system rather than an unset
+    one.
 
-    If the authored artefacts are absent from the image (a stripped build), the
-    fallback stays honest: an empty ontology, recorded as such.
+    ``preset`` selects the starting vocabulary:
+
+    * ``core`` (default) — the general starter in
+      ``docs/ontology/core-knowledge-ontology.ttl``: 24 classes covering agents,
+      places, activities, information resources, policy and context. Small enough
+      to read, broad enough to extract.
+    * ``unhcr`` — the 80+ class UNHCR Knowledge Ontology and its six authored
+      card templates, for a deployment that is that organisation.
+
+    Card templates follow the preset: the authored six come with ``unhcr``, and
+    ``core`` generates one per card-worthy type from the ontology itself. A type
+    with no template is a card the suggestion engine can never propose.
+
+    If the artefacts are absent from the image (a stripped build), the fallback
+    stays honest: an empty ontology, recorded as such.
     """
     if latest_ontology(db, instance.id) is not None:
         return
 
+    chosen = ontology_lib.normalise_preset(preset)
     document: Dict[str, Any]
     summary: str
     try:
-        document = ontology_lib.load_authored_ontology()
+        loaded = ontology_lib.load_preset(chosen)
+        document = loaded["ontology"]
         summary = (
-            "UNHCR Knowledge Ontology preset seeded with the instance "
-            "(docs/ontology/unhcr-knowledge-ontology.ttl)."
+            f"{document.get('name') or chosen} preset ({chosen}) seeded with the instance "
+            f"({document.get('source') or 'authored'})."
         )
     except Exception as exc:  # missing/unparseable artefacts
-        log.warning("Authored ontology unavailable, starting empty: %s", exc)
+        log.warning("Ontology preset %r unavailable, starting empty: %s", chosen, exc)
         document = {"entity_types": [], "relationships": [], "global_properties": []}
         summary = f"Empty ontology created with the instance ({type(exc).__name__})."
+        loaded = {"templates": [], "card_types": []}
 
     db.add(
         KBOntologyVersion(
@@ -234,26 +255,10 @@ def bootstrap_ontology(db: Session, instance: KBInstance, *, actor: str = ACTOR_
         )
     )
     instance.ontology_version = 1
+    # Flush so the template generator below reads the version it is attaching to.
+    db.flush()
 
-    # Templates come with the preset, for the same reason: a card type with no
-    # template is a card the suggestion engine can never propose.
-    if document.get("entity_types"):
-        try:
-            for template in ontology_lib.load_authored_templates():
-                db.add(
-                    KBCardTemplate(
-                        instance_id=instance.id,
-                        entity_type=template["entity_type"],
-                        card_code=template["card_code"],
-                        name=template["name"],
-                        description=template["description"],
-                        sections=template["sections"],
-                        ontology_version=1,
-                        is_default=True,
-                    )
-                )
-        except Exception as exc:
-            log.warning("Authored card templates unavailable: %s", exc)
+    created_templates = _seed_preset_templates(db, instance, document, loaded, version=1, actor=actor)
 
     _audit(
         db,
@@ -263,12 +268,64 @@ def bootstrap_ontology(db: Session, instance: KBInstance, *, actor: str = ACTOR_
         target_type="instance",
         target_id=instance.id,
         detail={
+            "preset": chosen,
             "entity_types": len(document.get("entity_types") or []),
             "relationships": len(document.get("relationships") or []),
+            "templates": created_templates,
         },
     )
     db.commit()
     _mirror_version(instance)
+
+
+def _seed_preset_templates(
+    db: Session,
+    instance: KBInstance,
+    document: Dict[str, Any],
+    loaded: Dict[str, Any],
+    *,
+    version: int,
+    actor: str,
+) -> int:
+    """Attach the card templates that belong to a preset's ontology.
+
+    Authored templates are only valid for the ontology they were written against:
+    the UNHCR six name Donor, Country, InterventionType and so on. Attaching them
+    to a different vocabulary would create cards the compliance checker rejects
+    on the first edit. So a preset either ships templates that match its types, or
+    has them generated from its own definitions.
+    """
+    if not document.get("entity_types"):
+        return 0
+
+    if loaded.get("templates"):
+        try:
+            for template in loaded["templates"]:
+                db.add(
+                    KBCardTemplate(
+                        instance_id=instance.id,
+                        entity_type=template["entity_type"],
+                        card_code=template["card_code"],
+                        name=template["name"],
+                        description=template["description"],
+                        sections=template["sections"],
+                        ontology_version=version,
+                        is_default=True,
+                    )
+                )
+            return len(loaded["templates"])
+        except Exception as exc:  # noqa: BLE001 - templates are an enrichment
+            log.warning("Authored card templates unavailable: %s", exc)
+            return 0
+
+    created = 0
+    for entity_type in loaded.get("card_types") or []:
+        try:
+            ensure_default_template(db, instance, entity_type, actor=actor)
+            created += 1
+        except Exception as exc:  # noqa: BLE001 - one bad type must not abort the seed
+            log.warning("No card template for %s: %s", entity_type, exc)
+    return created
 
 
 def _mirror_version(instance: KBInstance) -> None:
@@ -315,10 +372,30 @@ def instance_counts(db: Session, instance_id: str) -> Dict[str, Any]:
 # ----------------------------------------------------------------------
 # Presets and seeding
 # ----------------------------------------------------------------------
-def apply_preset(db: Session, instance: KBInstance, *, actor: str = ACTOR_DEFAULT) -> Dict[str, Any]:
-    """Load the authored HKO ontology and its six card templates."""
-    document = ontology_lib.load_authored_ontology()
-    templates = ontology_lib.load_authored_templates()
+def apply_preset(
+    db: Session,
+    instance: KBInstance,
+    *,
+    preset: Optional[str] = None,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Publish a preset as a new ontology version, replacing the current one.
+
+    This is a **replacement**, not a merge: a preset defines a whole vocabulary,
+    and merging two would produce a document neither preset describes. Documents
+    and entities already extracted are untouched; the new version governs what
+    happens next, and entities whose type no longer exists become unmapped
+    signals rather than disappearing.
+
+    Defaults to the preset this instance was created with, read from its current
+    ontology's provenance summary, so "re-apply the preset" on a core instance
+    does not silently install the UNHCR taxonomy.
+    """
+    if preset is None:
+        preset = instance_preset(db, instance)
+    chosen = ontology_lib.normalise_preset(preset)
+    loaded = ontology_lib.load_preset(chosen)
+    document = loaded["ontology"]
 
     version = instance.ontology_version + 1
     row = KBOntologyVersion(
@@ -326,13 +403,18 @@ def apply_preset(db: Session, instance: KBInstance, *, actor: str = ACTOR_DEFAUL
         version=version,
         status="published",
         document=document,
-        change_summary="UNHCR Knowledge Ontology preset (docs/ontology/unhcr-knowledge-ontology.ttl).",
+        change_summary=(
+            f"{document.get('name') or chosen} preset ({chosen}) applied "
+            f"({document.get('source') or 'authored'})."
+        ),
         created_by=actor,
     )
     db.add(row)
     instance.ontology_version = version
+    db.flush()
 
     created = 0
+    templates = loaded.get("templates") or []
     for template in templates:
         exists = (
             db.query(KBCardTemplate)
@@ -364,6 +446,11 @@ def apply_preset(db: Session, instance: KBInstance, *, actor: str = ACTOR_DEFAUL
             )
             created += 1
 
+    if not templates and loaded.get("card_types"):
+        created = _seed_preset_templates(
+            db, instance, document, loaded, version=version, actor=actor
+        )
+
     _audit(
         db,
         instance.id,
@@ -371,11 +458,26 @@ def apply_preset(db: Session, instance: KBInstance, *, actor: str = ACTOR_DEFAUL
         actor=actor,
         target_type="ontology",
         target_id=row.id,
-        detail={"version": version, "templates": len(templates), "created_templates": created},
+        detail={"preset": chosen, "version": version, "templates": created},
     )
     db.commit()
     _mirror_version(instance)
-    return {"ontology_version": version, "templates": len(templates)}
+    return {"ontology_version": version, "preset": chosen, "templates": created}
+
+
+def instance_preset(db: Session, instance: KBInstance) -> str:
+    """Which preset an instance's current ontology came from.
+
+    Read from the version's change summary rather than stored in a column: the
+    summary is what an operator sees anyway, and a guessed default would be worse
+    than an honest one — an unrecognised document reports the default preset,
+    which is also what its type names most resemble.
+    """
+    latest = latest_ontology(db, instance.id)
+    summary = (latest.change_summary if latest else "") or ""
+    if ontology_lib.PRESET_UNHCR in summary.lower():
+        return ontology_lib.PRESET_UNHCR
+    return ontology_lib.PRESET_CORE
 
 
 def seed_demo_instance(db: Session, instance: KBInstance, *, actor: str = "demo-seed") -> KBInstance:
@@ -385,7 +487,12 @@ def seed_demo_instance(db: Session, instance: KBInstance, *, actor: str = "demo-
     instance, and each fixture document is deduplicated by content hash, so a
     retried request cannot double the registry.
     """
-    preset = apply_preset(db, instance, actor=actor)
+    # The demo corpus is UNHCR documents with the six authored cards; it pins its
+    # preset rather than inheriting the deployment default, or a demo on a core
+    # instance would have no card templates for its own documents.
+    preset = apply_preset(
+        db, instance, preset=ontology_lib.PRESET_UNHCR, actor=actor
+    )
     version = preset["ontology_version"]
 
     sites: Dict[str, KBReferenceSite] = {}

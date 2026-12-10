@@ -43,7 +43,14 @@ def instance_env():
 
     init_db()
     name = f"Pipeline test {uuid.uuid4().hex[:8]}"
-    instance = provisioning.create_instance(name, "integration test instance")
+    # This fixture's documents are UNHCR-shaped (Country/ISO3, Settlement/
+    # Population Figure, a Donor funding a Project), so it pins the UNHCR
+    # vocabulary. The default preset is deliberately a smaller general one, and a
+    # domain test should say which vocabulary it is testing rather than depending
+    # on whichever preset happens to be the default.
+    instance = provisioning.create_instance(
+        name, "integration test instance", ontology_preset="unhcr"
+    )
     yield instance, instance_session
     try:
         provisioning.delete_instance(instance.id, hard=True)

@@ -28,6 +28,9 @@ interface Population {
 interface OntologyResponse {
   ontology: { version: number; document: any; change_summary?: string; created_at?: string; source?: string } | null;
   population: Population;
+  // Which preset this ontology came from; null before the first version exists.
+  preset?: string | null;
+  presets?: string[];
 }
 
 interface Unmapped {
@@ -111,12 +114,24 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
     }
   };
 
-  const applyPreset = async () => {
-    if (!window.confirm("Replace the current ontology with the authored UNHCR Knowledge Ontology and its six templates?")) return;
+  const applyPreset = async (preset?: string) => {
+    const chosen = preset || data?.preset || "core";
+    const label =
+      chosen === "unhcr"
+        ? "the authored UNHCR Knowledge Ontology (80+ types) and its six card templates"
+        : "the Core starter ontology and its generated card templates";
+    if (
+      !window.confirm(
+        `Replace the current ontology with ${label}?\n\n` +
+          "This publishes a new version. Documents and entities already extracted are kept, " +
+          "but a type the new vocabulary does not declare becomes an unmapped signal."
+      )
+    )
+      return;
     setBusy(true);
     setError(null);
     try {
-      await kbPost(`/instances/${instance.id}/ontology/preset`);
+      await kbPost(`/instances/${instance.id}/ontology/preset`, { preset: chosen });
       await load();
       await onChanged();
     } catch (err: any) {
@@ -217,9 +232,26 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
             </p>
           </div>
           <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap" }}>
-            <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={applyPreset} disabled={busy}>
-              Apply UNHCR preset
+            <button
+              type="button"
+              className="ds-btn ds-btn--secondary ds-btn--sm"
+              onClick={() => applyPreset(data?.preset || "core")}
+              disabled={busy}
+              title="Replace this ontology with the preset the instance started from"
+            >
+              Re-apply {data?.preset === "unhcr" ? "UNHCR" : "Core"} preset
             </button>
+            {data?.preset !== "unhcr" && (
+              <button
+                type="button"
+                className="ds-btn ds-btn--ghost ds-btn--sm"
+                onClick={() => applyPreset("unhcr")}
+                disabled={busy}
+                title="Replace this ontology with the full UNHCR taxonomy"
+              >
+                Use UNHCR ontology
+              </button>
+            )}
             <button type="button" className="ds-btn ds-btn--primary ds-btn--sm" onClick={save} disabled={!dirty || busy}>
               {busy ? "Publishing…" : "Publish new version"}
             </button>

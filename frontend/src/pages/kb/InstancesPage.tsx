@@ -24,7 +24,7 @@ interface InstanceRow {
   };
 }
 
-type CreateMode = "empty" | "preset" | "demo";
+type CreateMode = "core" | "unhcr" | "demo";
 
 export default function KBInstancesPage() {
   const navigate = useNavigate();
@@ -34,7 +34,7 @@ export default function KBInstancesPage() {
   const [showCreate, setShowCreate] = useState(false);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [mode, setMode] = useState<CreateMode>("preset");
+  const [mode, setMode] = useState<CreateMode>("core");
   const [busy, setBusy] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
 
@@ -55,11 +55,16 @@ export default function KBInstancesPage() {
     load();
   }, []);
 
-  const create = async (seedDemo: boolean): Promise<InstanceRow | null> => {
+  const create = async (): Promise<InstanceRow | null> => {
+    // The preset is chosen at creation and applied by the bootstrap, so there is
+    // no second call to fix it up afterwards. A new instance always starts with
+    // a working vocabulary: an empty ontology extracts nothing, so "empty" was
+    // never a neutral option — it was a broken one.
     const created = await kbPost<{ instance: InstanceRow }>("/instances", {
       name: name || "Untitled knowledge base",
       description: description || null,
-      seed_demo: seedDemo,
+      seed_demo: mode === "demo",
+      ontology_preset: mode === "demo" ? null : mode,
     });
     return created.instance;
   };
@@ -69,11 +74,8 @@ export default function KBInstancesPage() {
     setBusy(true);
     setError(null);
     try {
-      const created = await create(mode === "demo");
+      const created = await create();
       if (!created) return;
-      if (mode === "preset") {
-        await kbPost(`/instances/${created.id}/ontology/preset`);
-      }
       setShowCreate(false);
       setName("");
       setDescription("");
@@ -158,8 +160,8 @@ export default function KBInstancesPage() {
           <div className="ds-card__header">
             <h2 className="ds-card__title">Create a knowledge base</h2>
             <p className="ds-card__description">
-              Choose how the instance starts. You can change any of this later; nothing here is
-              irreversible.
+              Every instance starts with a working vocabulary, because an ontology with no types
+              extracts nothing. You can replace or edit it later; nothing here is irreversible.
             </p>
           </div>
           <div className="ds-field">
@@ -173,9 +175,28 @@ export default function KBInstancesPage() {
           <fieldset className="ds-field" style={{ border: "none", padding: 0 }}>
             <legend style={{ fontWeight: 600, marginBottom: "var(--space-2)" }}>Starting point</legend>
             {[
-              { key: "empty", title: "Empty instance", body: "Define the ontology and templates yourself, from scratch." },
-              { key: "preset", title: "UNHCR ontology preset", body: "Load the authored HKO ontology and its six card templates." },
-              { key: "demo", title: "Full demonstration", body: "Preset, sample sites, candidates, ingested documents, graph, suggestions and cards." },
+              {
+                key: "core",
+                title: "Core starter ontology (default)",
+                body:
+                  "A general vocabulary — agents, places, activities, documents, policy, indicators, " +
+                  "context — with a card template for each card-worthy type. Small enough to read, " +
+                  "broad enough to extract.",
+              },
+              {
+                key: "unhcr",
+                title: "UNHCR ontology preset",
+                body:
+                  "The full authored HKO ontology (80+ types) and its six knowledge-card templates, " +
+                  "for a deployment that is UNHCR.",
+              },
+              {
+                key: "demo",
+                title: "Full demonstration",
+                body:
+                  "The UNHCR preset, plus sample sites, candidates, ingested documents, graph, " +
+                  "suggestions and cards.",
+              },
             ].map((option) => (
               <label key={option.key} style={{ display: "flex", gap: "var(--space-2)", alignItems: "flex-start", marginBottom: "var(--space-2)" }}>
                 <input type="radio" name="mode" checked={mode === option.key} onChange={() => setMode(option.key as CreateMode)} />

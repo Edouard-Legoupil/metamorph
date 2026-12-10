@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 from app.core import authz as authz_module
 from app.core.security import get_api_key, get_principal, require_permission
+from app.services.kb import ontology as ontology_lib
 from app.services.kb import (
     corrections,
     uploads,
@@ -84,6 +85,11 @@ class InstanceCreate(BaseModel):
     name: str = Field(..., min_length=1)
     description: Optional[str] = None
     seed_demo: bool = False
+    # Starting vocabulary: "core" (default, general purpose) or "unhcr".
+    # An unknown value falls back to "core" rather than failing the create.
+    ontology_preset: Optional[str] = Field(
+        default=None, description="core | unhcr — the starting ontology"
+    )
 
 
 class InstanceUpdate(BaseModel):
@@ -227,6 +233,7 @@ def create_instance(
         payload.name,
         payload.description,
         seed_demo=payload.seed_demo,
+        ontology_preset=payload.ontology_preset,
         actor=api_key,
     )
     with instance_session(instance.id) as (local, db):
@@ -420,6 +427,10 @@ def get_ontology(
         return {
             "ontology": row.as_dict() if row else None,
             "population": service.ontology_population(db, local.id),
+            # Which preset this ontology came from, so the UI can offer
+            # "re-apply core" rather than guessing or always offering UNHCR.
+            "preset": service.instance_preset(db, local) if row else None,
+            "presets": list(ontology_lib.PRESETS),
         }
 
 
@@ -441,18 +452,57 @@ def save_ontology(
         return {"ontology": row, "population": service.ontology_population(db, local.id)}
 
 
+class PresetRequest(BaseModel):
+    """Which preset to install. Omitted means "the one this instance uses"."""
+
+    preset: Optional[str] = Field(default=None, description="core | unhcr")
+
+
 @router.post("/instances/{instance_id}/ontology/preset")
 def apply_ontology_preset(
     instance_id: str,
+    payload: Optional[PresetRequest] = None,
     api_key: str = Depends(get_api_key),
 ) -> Dict[str, Any]:
     with instance_session(instance_id) as (local, db):
-        result = _call(service.apply_preset, db, local, actor=api_key)
+        result = _call(
+            service.apply_preset,
+            db,
+            local,
+            preset=payload.preset if payload else None,
+            actor=api_key,
+        )
         return {
             **result,
             "ontology": service.latest_ontology(db, local.id).as_dict(),
             "population": service.ontology_population(db, local.id),
         }
+
+
+@router.get("/ontology/presets")
+def list_ontology_presets(api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
+    """The starting vocabularies an instance can be created with."""
+    from app.services.kb import ontology as ontology_lib
+
+    presets = []
+    for name in ontology_lib.PRESETS:
+        try:
+            loaded = ontology_lib.load_preset(name)
+            document = loaded["ontology"]
+            presets.append(
+                {
+                    "name": name,
+                    "label": document.get("name"),
+                    "description": document.get("description"),
+                    "version": document.get("version_label"),
+                    "entity_types": len(document.get("entity_types") or []),
+                    "relationships": len(document.get("relationships") or []),
+                    "is_default": name == ontology_lib.DEFAULT_PRESET,
+                }
+            )
+        except Exception as exc:  # a missing artefact must not hide the other
+            presets.append({"name": name, "error": str(exc)[:200]})
+    return {"presets": presets, "default": ontology_lib.DEFAULT_PRESET}
 
 
 @router.get("/instances/{instance_id}/ontology/population")

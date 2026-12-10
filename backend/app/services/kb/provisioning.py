@@ -417,6 +417,7 @@ def create_instance(
     description: Optional[str] = None,
     *,
     seed_demo: bool = False,
+    ontology_preset: Optional[str] = None,
     actor: str = "metamorph",
 ) -> KBInstance:
     from . import service  # local import: service depends on provisioning
@@ -446,7 +447,9 @@ def create_instance(
             if seed_demo:
                 service.seed_demo_instance(db, instance, actor=actor)
             else:
-                service.bootstrap_ontology(db, instance, actor=actor)
+                service.bootstrap_ontology(
+                    db, instance, preset=ontology_preset, actor=actor
+                )
             version = instance.ontology_version
 
         update_instance(row.id, status="active", _skip_mirror=False)
