@@ -334,12 +334,6 @@ MIGRATIONS: List[Migration] = [
         apply=_create_instance_tables("kb_model_providers"),
     ),
     Migration(
-        version="0012",
-        name="kb_result_ratings",
-        scope="instance",
-        apply=_create_instance_tables("kb_result_ratings"),
-    ),
-    Migration(
         version="0011",
         name="auth_hardening",
         scope="control",
@@ -364,6 +358,35 @@ MIGRATIONS: List[Migration] = [
             )
             """,
         ),
+    ),
+    Migration(
+        version="0012",
+        name="kb_result_ratings",
+        scope="instance",
+        apply=_create_instance_tables("kb_result_ratings"),
+    ),
+    # Strategic frameworks: the vocabulary a document is scored against.
+    # A component is a classification dimension, not a graph entity — Kakuma is
+    # an entity; "GCM objective 7" is a dimension to rank documents along.
+    Migration(
+        version="0013",
+        name="kb_strategic_frameworks",
+        scope="instance",
+        apply=_create_instance_tables(
+            "kb_frameworks", "kb_framework_components", "kb_framework_links"
+        ),
+    ),
+    Migration(
+        version="0014",
+        name="kb_document_mappings",
+        scope="instance",
+        apply=_create_instance_tables("kb_mapping_runs", "kb_document_mappings"),
+    ),
+    Migration(
+        version="0015",
+        name="kb_chunk_corrections",
+        scope="instance",
+        apply=_create_instance_tables("kb_chunk_corrections"),
     ),
 ]
 

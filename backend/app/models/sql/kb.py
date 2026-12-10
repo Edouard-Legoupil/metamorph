@@ -1342,3 +1342,278 @@ class KBResultRating(KBBase):
             "rater": self.rater,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
+
+
+# ----------------------------------------------------------------------
+# Strategic frameworks: classifying documents *along* a vocabulary
+#
+# A framework component is NOT an ontology entity. An entity is a thing the
+# corpus talks about (Kakuma, WFP); a component is a dimension to classify a
+# document along (GCM objective 7). Conflating them would put a scoring
+# dimension into the graph and make every extraction query ambiguous.
+# ----------------------------------------------------------------------
+class KBFramework(KBBase):
+    """A versioned strategic framework: the vocabulary a document is scored against.
+
+    Versions are immutable once ``published``. A reworded objective is a new
+    version, never an edit, because scores recorded against the old wording must
+    stay attributable to it.
+    """
+
+    __tablename__ = "kb_frameworks"
+    __table_args__ = (
+        UniqueConstraint("instance_id", "slug", "version", name="uq_kb_framework_version"),
+        Index("ix_kb_framework_status", "instance_id", "status"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: new_id("kbfw"))
+    instance_id = Column(
+        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name = Column(String(200), nullable=False)
+    slug = Column(String(120), nullable=False)
+    version = Column(Integer, nullable=False, default=1)
+    # draft | published | superseded
+    status = Column(String(20), nullable=False, default="draft")
+    description = Column(Text, nullable=True)
+    source_url = Column(String(1000), nullable=True)
+    # Calibrated thresholds and anything else a published version carries.
+    settings = Column(JSON, nullable=False, default=dict)
+    created_by = Column(String(120), nullable=False, default="system")
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    published_at = Column(DateTime(timezone=True), nullable=True)
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "instance_id": self.instance_id,
+            "name": self.name,
+            "slug": self.slug,
+            "version": self.version,
+            "status": self.status,
+            "description": self.description,
+            "source_url": self.source_url,
+            "settings": self.settings or {},
+            "created_by": self.created_by,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "published_at": self.published_at.isoformat() if self.published_at else None,
+        }
+
+
+class KBFrameworkComponent(KBBase):
+    """One component of a framework, optionally nested (objective → outcome → output).
+
+    ``level`` makes the layers explicit so coarse-to-fine narrowing can score the
+    top layer and then only the linked components of the layer below.
+    """
+
+    __tablename__ = "kb_framework_components"
+    __table_args__ = (
+        UniqueConstraint(
+            "framework_id", "code", "parent_id", name="uq_kb_component_code"
+        ),
+        Index("ix_kb_component_framework_level", "framework_id", "level"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: new_id("kbfc"))
+    instance_id = Column(
+        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    framework_id = Column(
+        String(64),
+        ForeignKey("kb_frameworks.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    parent_id = Column(String(64), nullable=True, index=True)
+    code = Column(String(60), nullable=False, index=True)
+    title = Column(String(500), nullable=False)
+    description = Column(Text, nullable=True)
+    level = Column(Integer, nullable=False, default=1)
+    sort_order = Column(Integer, nullable=False, default=0)
+    # Whatever the vocabulary carries beyond title and description.
+    metadata_json = Column("metadata", JSON, nullable=False, default=dict)
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "framework_id": self.framework_id,
+            "parent_id": self.parent_id,
+            "code": self.code,
+            "title": self.title,
+            "description": self.description,
+            "level": self.level,
+            "sort_order": self.sort_order,
+            "metadata": self.metadata_json or {},
+        }
+
+
+class KBFrameworkLink(KBBase):
+    """A crosswalk edge between two components, possibly across frameworks.
+
+    This is what makes a large vocabulary traversable: score the 23 objectives,
+    follow the links to the 100+ outputs they govern, and score only those.
+    """
+
+    __tablename__ = "kb_framework_links"
+    __table_args__ = (
+        UniqueConstraint(
+            "instance_id", "from_component_id", "to_component_id", "link_type",
+            name="uq_kb_framework_link",
+        ),
+        Index("ix_kb_link_from", "instance_id", "from_component_id"),
+        Index("ix_kb_link_to", "instance_id", "to_component_id"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: new_id("kbfl"))
+    instance_id = Column(
+        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    from_component_id = Column(String(64), nullable=False)
+    to_component_id = Column(String(64), nullable=False)
+    # addresses | contributes-to | measures
+    link_type = Column(String(40), nullable=False, default="addresses")
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "from_component_id": self.from_component_id,
+            "to_component_id": self.to_component_id,
+            "link_type": self.link_type,
+        }
+
+
+class KBMappingRun(KBBase):
+    """One scoring pass over one framework.
+
+    A re-run is a new row, so old scores stay inspectable and a prompt or model
+    change is comparable (F4.2 diffs two runs).
+    """
+
+    __tablename__ = "kb_mapping_runs"
+    __table_args__ = (Index("ix_kb_mapping_run_framework", "instance_id", "framework_id"),)
+
+    id = Column(String(64), primary_key=True, default=lambda: new_id("kbmr"))
+    instance_id = Column(
+        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    framework_id = Column(
+        String(64),
+        ForeignKey("kb_frameworks.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    status = Column(String(20), nullable=False, default="queued")  # queued|running|complete|failed
+    scope = Column(JSON, nullable=False, default=dict)
+    config = Column(JSON, nullable=False, default=dict)
+    summary = Column(JSON, nullable=False, default=dict)
+    error = Column(Text, nullable=True)
+    started_at = Column(DateTime(timezone=True), server_default=func.now())
+    finished_at = Column(DateTime(timezone=True), nullable=True)
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "framework_id": self.framework_id,
+            "status": self.status,
+            "scope": self.scope or {},
+            "config": self.config or {},
+            "summary": self.summary or {},
+            "error": self.error,
+            "started_at": self.started_at.isoformat() if self.started_at else None,
+            "finished_at": self.finished_at.isoformat() if self.finished_at else None,
+        }
+
+
+class KBDocumentMapping(KBBase):
+    """How strongly one document addresses one framework component.
+
+    ``band`` is derived from ``score`` by code, not taken from the model: the
+    score is the measurement and the band is its interpretation. ``evidence``
+    holds the quoted passage the score rests on, with whether that quote was
+    verified against the text the model actually read.
+    """
+
+    __tablename__ = "kb_document_mappings"
+    __table_args__ = (
+        UniqueConstraint(
+            "document_id", "component_id", "run_id", name="uq_kb_document_mapping"
+        ),
+        Index("ix_kb_mapping_document", "instance_id", "document_id"),
+        Index("ix_kb_mapping_component", "instance_id", "component_id"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: new_id("kbdm"))
+    instance_id = Column(
+        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id = Column(String(64), nullable=False, index=True)
+    framework_id = Column(String(64), nullable=False, index=True)
+    component_id = Column(String(64), nullable=False, index=True)
+    run_id = Column(
+        String(64),
+        ForeignKey("kb_mapping_runs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    score = Column(Float, nullable=False)
+    band = Column(String(30), nullable=False)
+    reasoning = Column(Text, nullable=True)
+    evidence = Column(JSON, nullable=False, default=dict)
+    model = Column(String(200), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "document_id": self.document_id,
+            "framework_id": self.framework_id,
+            "component_id": self.component_id,
+            "run_id": self.run_id,
+            "score": self.score,
+            "band": self.band,
+            "reasoning": self.reasoning,
+            "evidence": self.evidence or {},
+            "model": self.model,
+        }
+
+
+class KBChunkCorrection(KBBase):
+    """A human's section-type correction that must survive re-ingestion.
+
+    Keyed on the document's content hash and chunk index, not the chunk row's id:
+    re-ingesting unchanged content creates new chunk rows, and a correction that
+    vanished on re-ingest would be worse than no correction at all.
+    """
+
+    __tablename__ = "kb_chunk_corrections"
+    __table_args__ = (
+        UniqueConstraint(
+            "document_id", "content_hash", "chunk_index", name="uq_kb_chunk_correction"
+        ),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: new_id("kbcc"))
+    instance_id = Column(
+        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id = Column(String(64), nullable=False, index=True)
+    content_hash = Column(String(64), nullable=False, index=True)
+    chunk_index = Column(Integer, nullable=False)
+    section_type = Column(String(40), nullable=False)
+    previous_type = Column(String(40), nullable=True)
+    corrected_by = Column(String(120), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "document_id": self.document_id,
+            "content_hash": self.content_hash,
+            "chunk_index": self.chunk_index,
+            "section_type": self.section_type,
+            "previous_type": self.previous_type,
+            "corrected_by": self.corrected_by,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
