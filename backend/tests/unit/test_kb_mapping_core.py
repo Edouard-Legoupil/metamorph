@@ -93,17 +93,20 @@ def _fake_model(score_by_code, quote="Coverage rose in 2024 by twelve percent"):
             for line in components_md.splitlines()
             if line.startswith("## ")
         ]
-        return {
-            "scores": [
-                {
-                    "component_code": code,
-                    "score": score_by_code.get(code, 0.5),
-                    "reasoning": "because the report says so",
-                    "quote": quote,
-                }
-                for code in codes
-            ]
-        }
+        return (
+            {
+                "scores": [
+                    {
+                        "component_code": code,
+                        "score": score_by_code.get(code, 0.5),
+                        "reasoning": "because the report says so",
+                        "quote": quote,
+                    }
+                    for code in codes
+                ]
+            },
+            "stub-model",
+        )
 
     return call
 
@@ -338,6 +341,36 @@ def test_a_run_writes_one_mapping_per_component_with_verified_evidence(kb, monke
     assert len(rows) == 2
     assert all(row["evidence"]["verified"] is True for row in rows)
     assert all(row["run_id"] == run["id"] for row in rows)
+    # Provenance: the model that actually answered is recorded, not the caller's
+    # None. Without it a re-run comparison cannot say what changed.
+    assert all(row["model"] == "stub-model" for row in rows)
+
+
+def test_the_run_summary_ranks_its_top_components_by_score(kb, monkeypatch):
+    """Regression: "top" was the first three components in vocabulary order, so
+    the strongest component could be missing from its own summary."""
+    db, instance = kb
+    document = _document(db, instance)
+    published = _published_framework(
+        db,
+        instance,
+        [
+            frameworks.ComponentSpec("A_LOW", "Low", sort_order=0),
+            frameworks.ComponentSpec("B_HIGH", "High", sort_order=1),
+            frameworks.ComponentSpec("C_MID", "Mid", sort_order=2),
+            frameworks.ComponentSpec("D_OFF", "Off", sort_order=3),
+        ],
+    )
+    monkeypatch.setattr(
+        mapper,
+        "_call_model",
+        _fake_model({"A_LOW": 0.2, "B_HIGH": 0.95, "C_MID": 0.7, "D_OFF": 0.1}),
+    )
+    run = mapper.create_run(db, instance, framework_id=published["id"],
+                            document_ids=[document.id])
+    result = mapper.run_mapping(db, instance, run["id"])
+
+    assert result["summary"]["per_document"][0]["top"] == ["B_HIGH", "C_MID"]
 
 
 def test_an_unverifiable_quote_keeps_the_score_but_marks_it_unverified(kb, monkeypatch):
@@ -389,7 +422,7 @@ def test_an_unknown_component_code_marks_the_run_failed_and_writes_nothing(kb, m
     monkeypatch.setattr(
         mapper,
         "_call_model",
-        lambda **kwargs: {"scores": [{"component_code": "ZZZ", "score": 0.5}]},
+        lambda **kwargs: ({"scores": [{"component_code": "ZZZ", "score": 0.5}]}, "stub-model"),
     )
     run = mapper.create_run(db, instance, framework_id=published["id"],
                             document_ids=[document.id])

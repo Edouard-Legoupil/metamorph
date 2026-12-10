@@ -320,8 +320,14 @@ def create_run(
 def _call_model(
     *, rubric: str, components_md: str, text: str, instance_id: str, model: Optional[str],
     actor: str,
-) -> Optional[Any]:
-    """One mapping call. Returns the parsed JSON, or None when unavailable."""
+) -> Optional[Tuple[Any, str]]:
+    """One mapping call: ``(parsed JSON, model actually used)`` or None.
+
+    The resolved model is returned alongside the reply because ``llm.chat`` picks
+    it (an instance provider row wins over the process default). Storing the
+    caller's ``None`` would make every mapping row's ``model`` column empty, which
+    is exactly the provenance a re-run comparison needs.
+    """
     from app.services.kb import llm
 
     completion = llm.chat(
@@ -343,7 +349,19 @@ def _call_model(
     parsed = llm.parse_json(completion.text)
     if parsed is None:
         raise MappingError(f"model reply was not JSON: {completion.text[:200]!r}")
-    return parsed
+    return parsed, completion.model
+
+
+def _leading(scored: Sequence[Scored], *, threshold: float, limit: int = 3) -> List[str]:
+    """The components that scored at or above the threshold, strongest first.
+
+    The run summary calls this "top". Taking the first three in component order
+    made it read as a ranking while being an artefact of the vocabulary's order —
+    the strongest component could be missing from its own summary.
+    """
+    above = [item for item in scored if item.score >= threshold]
+    ranked = sorted(above, key=lambda item: item.score, reverse=True)
+    return [item.component_code for item in ranked[:limit]]
 
 
 def score_document(
@@ -362,7 +380,7 @@ def score_document(
 ) -> List[Scored]:
     """Score one document against one component list and persist the mappings."""
     rubric = render_rubric()
-    payload = _call_model(
+    reply = _call_model(
         rubric=rubric,
         components_md=render_components(components),
         text=text.text,
@@ -370,8 +388,9 @@ def score_document(
         model=model,
         actor=actor,
     )
-    if payload is None:
+    if reply is None:
         raise MappingError("model unavailable")
+    payload, used_model = reply
 
     scored = parse_scores(payload, components)
     framework_id = db.get(KBMappingRun, run_id).framework_id
@@ -397,7 +416,7 @@ def score_document(
                 band=item.band,
                 reasoning=item.reasoning,
                 evidence=item.evidence,
-                model=model,
+                model=used_model,
             )
         )
     db.commit()
@@ -527,7 +546,7 @@ def run_mapping(
                     "document_id": document_id,
                     "narrowed": narrowed,
                     "components": len(selected_for_doc),
-                    "top": [s.component_code for s in scored[:3]],
+                    "top": _leading(scored, threshold=float(cut)),
                     "text": text.as_dict(),
                 }
             )
