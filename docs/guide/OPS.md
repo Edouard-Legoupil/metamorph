@@ -130,6 +130,14 @@ The run report carries a `block` object with a `kind` and a remedy:
 A `challenge` reported as a credential problem is the failure mode ADR-0002 exists
 to prevent — check the `kind` before changing credentials.
 
+Before escalating, check the run report's `profile`. A site crawled `polite` may
+simply not have been tried properly: set the site's **Crawl profile** to
+`standard` (coherent browser headers) or `aggressive` (adds HTTP/2, a referer
+chain, one retry on a transient 403, and mines feeds, sitemaps and JSON-LD first)
+and re-run. `aggressive` deliberately still cannot solve a bot challenge, rotate
+proxies, or cycle user agents — if it is still blocked, the answer is a service
+token, an official API, or an agreement with the publisher.
+
 ### Discovery finds nothing but reports `ok`
 
 Look at `documents_queued` and `links_found` in the report. Zero of both means the

@@ -39,7 +39,7 @@ is broken, that is a bug in this file.
 ## Reading order by role
 
 **Evaluating the project** — start with the
-[promotion page](../promotion.html), then [ARCHITECTURE.md](./ARCHITECTURE.md).
+[overview page](../index.html), then [ARCHITECTURE.md](./ARCHITECTURE.md).
 
 **Running it** — [get-started.md](./get-started.md), then [OPS.md](./OPS.md).
 

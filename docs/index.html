@@ -553,6 +553,17 @@
           </p>
         </article>
         <article class="card">
+          <h3>Crawl posture is per site</h3>
+          <p>
+            <code>polite</code>, <code>standard</code> or <code>aggressive</code> —
+            chosen per source. The aggressive profile reads a site's own feeds,
+            sitemaps and structured data before crawling, and keeps one coherent
+            browser session. It does not solve CAPTCHAs, rotate proxies, or cycle
+            user agents: a deliberate block is answered with a service token or an
+            agreement, not with evasion.
+          </p>
+        </article>
+        <article class="card">
           <h3>SSRF guarded on every hop</h3>
           <p>
             Redirects are followed by the guard, so a public host that

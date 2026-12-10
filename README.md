@@ -175,6 +175,21 @@ token), `throttled` (slow down). Telling an operator to configure credentials fo
 a bot challenge sends them to fix the wrong thing, so the report names which one
 it was.
 
+Each site also carries a **crawl profile**, because how hard to try is a property
+of the site's terms, not of the deployment:
+
+| Profile | What it does |
+|---|---|
+| `polite` (default) | Identifies itself as a bot, low concurrency, `robots.txt` respected |
+| `standard` | Coherent browser headers and a session cookie for the run |
+| `aggressive` | Adds HTTP/2, a referer chain, one retry on a transient 403, and mines **feeds, sitemaps and JSON-LD first** — asking the way the site advertises rather than fighting the front door |
+
+What no profile does is defeat a block. There is no CAPTCHA solving, no proxy or
+IP rotation, and no user-agent cycling — a test asserts those strings never enter
+the crawl implementation. When even `aggressive` is refused, the run says so and
+names the routes that work: a service token, an official API, or an arrangement
+with the publisher.
+
 ---
 
 ## What this is for
@@ -325,7 +340,7 @@ tests**, all green.
 - [Alignment plans](docs/plans/) — what was compared against VibeXP, Evidence Lab
   and iomeval, and what landed from each
 - [Ontology reference](docs/ontology/README.md) — the UNHCR Knowledge Ontology
-- [Promotion page](docs/promotion.html) — a single-page overview for sharing
+- [Overview page](docs/index.html) — a single-page introduction, suitable for sharing
 
 ---
 

@@ -57,6 +57,8 @@ See [ADR-0002](../adr/0002-document-access-cloudflare-and-viewers.md).
 | PDF.js viewer URL resolution | Done |
 | Block classification (challenge / access / throttled) with a matching remedy | Done |
 | Outbound SSRF guard on every hop | Done |
+| Per-site crawl posture: `polite` / `standard` / `aggressive` | Done |
+| Published-interface mining (feeds, sitemaps, JSON-LD) on `aggressive` | Done |
 
 ---
 
@@ -105,12 +107,23 @@ are placeholders, not live credentials — verified — but tracked env files ar
 wrong shape, and a placeholder that someone later fills in becomes a leaked
 secret. They should be reduced to `.env.example`-style templates.
 
-### Bot challenges cannot be solved
+### Bot challenges cannot be solved — by design
 
 A site behind Cloudflare bot management answers `403` with
-`cf-mitigated: challenge`. No credential satisfies it; that needs a browser and an
-arrangement with the publisher. Metamorph reports it correctly and stops there.
-That is a scope boundary, not an oversight.
+`cf-mitigated: challenge`. The `aggressive` profile improves the *request* a great
+deal — coherent browser headers, HTTP/2, a referer chain, a retry with a fresh
+session, and the site's own feeds and structured data mined first — but it does
+not defeat the challenge, and there is deliberately no code path that could.
+
+Not implemented, on purpose, with the reasons in `services/kb/fetch_policy.py`:
+CAPTCHA solving services, proxy/IP rotation to escape a block, headless-browser
+challenge solving, and user-agent cycling. A test asserts those strings never
+appear in the crawl implementation, so adding one is a visible, argued change
+rather than a quiet import.
+
+What works instead: a Cloudflare Access service token (if the publisher issues
+one), an official API or bulk download, or an agreement with the publisher. Those
+are the only honest routes past a deliberate block.
 
 ### Cloudflare Access is unproven against a live policy
 

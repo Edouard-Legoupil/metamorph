@@ -296,7 +296,7 @@ docs/
   ontology/               the UNHCR Knowledge Ontology
   plans/                  alignment plans with per-item evidence
   prompt/                 the specifications this was built from
-  promotion.html          single-page overview
+  index.html              single-page overview
 README.md
 DEPLOYMENT.md
 ```
