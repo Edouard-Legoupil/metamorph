@@ -1,5 +1,6 @@
-from fastapi import APIRouter, Body
-from typing import List, Dict, Any
+from fastapi import APIRouter, Body, Depends
+from app.core.security import get_api_key
+from typing import List, Dict
 from app.services.routing.trust_router import (
     determine_tier,
     shadow_update,
@@ -7,13 +8,12 @@ from app.services.routing.trust_router import (
     human_escalation,
     routing_report,
 )
-from datetime import datetime
 
 router = APIRouter()
 
 
 @router.post("/batch-route")
-def batch_trust_route(triplets: List[Dict], existing_state: Dict = Body({})):
+def batch_trust_route(triplets: List[Dict], existing_state: Dict = Body({}), api_key: str = Depends(get_api_key)):
     results = []
     for triplet in triplets:
         outcome, details = determine_tier(
@@ -39,5 +39,5 @@ def batch_trust_route(triplets: List[Dict], existing_state: Dict = Body({})):
 
 
 @router.get("/sla-metrics")
-def get_sla_metrics():
+def get_sla_metrics(api_key: str = Depends(get_api_key)):
     return routing_report()

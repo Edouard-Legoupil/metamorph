@@ -8,7 +8,8 @@ Provides RESTful endpoints for vector operations including:
 - Vector store statistics and management
 """
 
-from fastapi import APIRouter, HTTPException, Body, Query
+from fastapi import APIRouter, HTTPException, Body, Query, Depends
+from app.core.security import get_api_key
 from typing import List, Dict, Any
 from pydantic import BaseModel
 
@@ -58,8 +59,8 @@ class HybridSearchRequest(BaseModel):
 @router.post("/documents/", response_model=Dict[str, Any])
 async def store_document_embedding(
     document_id: str = Query(..., description="Unique document identifier"),
-    request: EmbeddingRequest = Body(...)
-):
+    request: EmbeddingRequest = Body(...),
+    api_key: str = Depends(get_api_key)):
     """
     Store a document embedding in the vector store
     
@@ -89,8 +90,8 @@ async def store_document_embedding(
 
 @router.post("/knowledge-cards/", response_model=Dict[str, Any])
 async def store_knowledge_card_embedding(
-    request: KnowledgeCardEmbeddingRequest = Body(...)
-):
+    request: KnowledgeCardEmbeddingRequest = Body(...),
+    api_key: str = Depends(get_api_key)):
     """
     Store a knowledge card section embedding in the vector store
     
@@ -120,8 +121,8 @@ async def store_knowledge_card_embedding(
 
 @router.post("/documents/search", response_model=Dict[str, Any])
 async def semantic_search_documents(
-    request: SearchRequest = Body(...)
-):
+    request: SearchRequest = Body(...),
+    api_key: str = Depends(get_api_key)):
     """
     Perform semantic search on documents using vector similarity
     
@@ -149,8 +150,8 @@ async def semantic_search_documents(
 
 @router.post("/knowledge-cards/search", response_model=Dict[str, Any])
 async def semantic_search_knowledge_cards(
-    request: SearchRequest = Body(...)
-):
+    request: SearchRequest = Body(...),
+    api_key: str = Depends(get_api_key)):
     """
     Perform semantic search on knowledge card sections using vector similarity
     
@@ -178,8 +179,8 @@ async def semantic_search_knowledge_cards(
 
 @router.post("/hybrid-search", response_model=Dict[str, Any])
 async def hybrid_search(
-    request: HybridSearchRequest = Body(...)
-):
+    request: HybridSearchRequest = Body(...),
+    api_key: str = Depends(get_api_key)):
     """
     Perform hybrid search combining vector similarity and text search
     
@@ -207,7 +208,7 @@ async def hybrid_search(
 
 
 @router.get("/stats", response_model=Dict[str, Any])
-async def get_vector_stats():
+async def get_vector_stats(api_key: str = Depends(get_api_key)):
     """
     Get statistics about the vector store
     
@@ -227,8 +228,8 @@ async def get_vector_stats():
 
 @router.delete("/documents/{document_id}", response_model=Dict[str, Any])
 async def delete_document_embedding(
-    document_id: str
-):
+    document_id: str,
+    api_key: str = Depends(get_api_key)):
     """
     Delete a document embedding from the vector store
     
@@ -258,8 +259,8 @@ async def delete_document_embedding(
 
 @router.delete("/knowledge-cards/{card_id}", response_model=Dict[str, Any])
 async def delete_knowledge_card_embeddings(
-    card_id: str
-):
+    card_id: str,
+    api_key: str = Depends(get_api_key)):
     """
     Delete all embeddings for a knowledge card
     
@@ -288,7 +289,7 @@ async def delete_knowledge_card_embeddings(
 
 
 @router.get("/health", response_model=Dict[str, Any])
-async def vector_health_check():
+async def vector_health_check(api_key: str = Depends(get_api_key)):
     """
     Health check endpoint for vector store service
     

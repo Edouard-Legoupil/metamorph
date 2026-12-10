@@ -5,7 +5,7 @@ API endpoints for managing crawler configuration settings for users and teams.
 """
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from typing import List, Optional, Dict, Any
+from typing import List, Optional
 from pydantic import BaseModel, Field
 from datetime import datetime
 from sqlalchemy.orm import Session
@@ -73,7 +73,7 @@ class CrawlerSettingsResponse(CrawlerSettingsBase):
     rate_limit_requests_per_minute: int
     custom_user_agent: Optional[str]
     created_at: datetime
-    updated_at: datetime
+    updated_at: Optional[datetime] = None
     
     class Config:
         from_attributes = True
@@ -122,7 +122,7 @@ class NotificationSettingsResponse(NotificationSettingsBase):
     discord_webhook_url: Optional[str]
     in_app_enabled: bool
     created_at: datetime
-    updated_at: datetime
+    updated_at: Optional[datetime] = None
     
     class Config:
         from_attributes = True

@@ -4,7 +4,8 @@ Advanced Search Endpoints
 Provides BM25, semantic, and hybrid search capabilities for the Metamorph system.
 """
 
-from fastapi import APIRouter, HTTPException, Body
+from fastapi import APIRouter, HTTPException, Body, Depends
+from app.core.security import get_api_key
 from typing import Dict, Any, Optional, List
 from pydantic import BaseModel
 from app.services.search_service import search_service
@@ -50,8 +51,8 @@ class AdvancedSearchRequest(BaseModel):
 
 @router.post("/bm25", response_model=Dict[str, Any])
 async def bm25_search(
-    request: BM25SearchRequest = Body(...)
-) -> Dict[str, Any]:
+    request: BM25SearchRequest = Body(...),
+    api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
     """
     Perform BM25 keyword-based search with optional metadata filtering and reranking
     
@@ -104,8 +105,8 @@ async def bm25_search(
 
 @router.post("/semantic", response_model=Dict[str, Any])
 async def semantic_search(
-    request: SemanticSearchRequest = Body(...)
-) -> Dict[str, Any]:
+    request: SemanticSearchRequest = Body(...),
+    api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
     """
     Perform semantic search using vector embeddings
     
@@ -143,8 +144,8 @@ async def semantic_search(
 
 @router.post("/hybrid", response_model=Dict[str, Any])
 async def hybrid_search(
-    request: HybridSearchRequest = Body(...)
-) -> Dict[str, Any]:
+    request: HybridSearchRequest = Body(...),
+    api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
     """
     Perform hybrid search combining BM25 and semantic search
     
@@ -182,8 +183,8 @@ async def hybrid_search(
 
 @router.post("/advanced", response_model=Dict[str, Any])
 async def advanced_search(
-    request: AdvancedSearchRequest = Body(...)
-) -> Dict[str, Any]:
+    request: AdvancedSearchRequest = Body(...),
+    api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
     """
     Perform advanced search with configurable search type and metadata support
     
@@ -242,7 +243,7 @@ async def advanced_search(
 
 
 @router.get("/health", response_model=Dict[str, Any])
-async def search_health() -> Dict[str, Any]:
+async def search_health(api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
     """
     Check the health status of the search service
     
@@ -276,7 +277,7 @@ async def search_health() -> Dict[str, Any]:
 
 
 @router.post("/reindex", response_model=Dict[str, Any])
-async def reindex_search() -> Dict[str, Any]:
+async def reindex_search(api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
     """
     Reindex all content for search
     

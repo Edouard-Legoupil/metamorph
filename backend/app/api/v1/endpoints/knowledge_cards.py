@@ -6,7 +6,6 @@ Corresponds to API endpoints defined in spec.md v3.0.
 """
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.security import HTTPBearer
 from typing import List, Optional, Dict, Any
 from pydantic import BaseModel, Field
 from datetime import datetime, timedelta
@@ -18,7 +17,6 @@ from app.models.sql.knowledge_card import (
     KnowledgeCard, WikiBlock, ValidationCard, DiscussionThread, DiscussionComment,
     CardType, CardStatus, BlockType, VerificationState
 )
-from app.models.sql.user import User
 
 router = APIRouter(prefix="/cards", tags=["knowledge_cards"])
 
@@ -100,6 +98,44 @@ class KnowledgeCardListResponse(BaseModel):
     page: int
     page_size: int
     has_more: bool
+
+
+def card_payload(db: Session, card: KnowledgeCard) -> Dict[str, Any]:
+    """Serialise a card for KnowledgeCardResponse.
+
+    The response model requires three counts (blocks, validation cards, discussion
+    threads) that are relationships rather than columns, so returning the ORM
+    object directly failed validation with "Field required" and every read of
+    /api/v1/cards/ answered 500 -- including the card this service now creates.
+    Counting here, in one place, keeps list/detail/patch consistent.
+    """
+    return {
+        "id": card.id,
+        "card_type": card.card_type,
+        "title": card.title,
+        "description": card.description,
+        "domain": card.domain,
+        "status": card.status,
+        "validity_start": card.validity_start,
+        "validity_end": card.validity_end,
+        "created_at": card.created_at,
+        "created_by": card.created_by,
+        "updated_at": card.updated_at,
+        "updated_by": card.updated_by,
+        "approved_at": card.approved_at,
+        "approved_by": card.approved_by,
+        "rejected_at": card.rejected_at,
+        "rejected_by": card.rejected_by,
+        "source_websites": card.source_websites or [],
+        "source_documents": card.source_documents or [],
+        "source_entities": card.source_entities or [],
+        "tags": card.tags or [],
+        "confidence_score": card.confidence_score,
+        "version": card.version or 1,
+        "blocks_count": len(card.blocks or []),
+        "validation_cards_count": len(card.validation_cards or []),
+        "discussion_threads_count": len(card.discussion_threads or []),
+    }
 
 
 class WikiBlockCreate(BaseModel):
@@ -416,7 +452,7 @@ async def create_knowledge_card(
     db.commit()
     db.refresh(db_card)
     
-    return db_card
+    return card_payload(db, db_card)
 
 
 @router.get("/", response_model=KnowledgeCardListResponse)
@@ -487,7 +523,7 @@ async def list_knowledge_cards(
     cards = query.all()
     
     return {
-        "data": cards,
+        "data": [card_payload(db, card) for card in cards],
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -507,7 +543,7 @@ async def get_knowledge_card(
     db_card = db.query(KnowledgeCard).filter(KnowledgeCard.id == card_id).first()
     if not db_card:
         raise HTTPException(status_code=404, detail="Knowledge card not found")
-    return db_card
+    return card_payload(db, db_card)
 
 
 @router.patch("/{card_id}", response_model=KnowledgeCardResponse)
@@ -544,7 +580,7 @@ async def update_knowledge_card(
     db.commit()
     db.refresh(db_card)
     
-    return db_card
+    return card_payload(db, db_card)
 
 
 @router.post("/{card_id}/approve", response_model=KnowledgeCardResponse)
@@ -588,7 +624,7 @@ async def approve_knowledge_card(
     db.commit()
     db.refresh(db_card)
     
-    return db_card
+    return card_payload(db, db_card)
 
 
 @router.post("/{card_id}/reject", response_model=KnowledgeCardResponse)
@@ -625,7 +661,7 @@ async def reject_knowledge_card(
     db.commit()
     db.refresh(db_card)
     
-    return db_card
+    return card_payload(db, db_card)
 
 
 @router.post("/{card_id}/blocks", response_model=WikiBlockResponse, status_code=status.HTTP_201_CREATED)

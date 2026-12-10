@@ -60,7 +60,7 @@ class TopicResponse(BaseModel):
     website_count: int
     file_count: int
     created_at: datetime
-    updated_at: datetime
+    updated_at: Optional[datetime] = None
     
     class Config:
         from_attributes = True
@@ -145,7 +145,10 @@ async def list_topics(
         else:
             query = query.filter(Topic.parent_id == parent_id)
     
-    query = query.offset(offset).limit(limit).order_by(Topic.order_index, Topic.name)
+    # order_by must precede offset/limit: SQLAlchemy 2.x raises
+    # "Query.order_by() being called on a Query which already has LIMIT or OFFSET
+    # applied". The old order made GET /api/v1/topics/ answer 500 every time.
+    query = query.order_by(Topic.order_index, Topic.name).offset(offset).limit(limit)
     
     return query.all()
 

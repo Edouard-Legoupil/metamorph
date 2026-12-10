@@ -8,8 +8,9 @@ Provides RESTful endpoints for agentic content generation including:
 - Managing knowledge card updates
 """
 
-from fastapi import APIRouter, HTTPException, Body, Query
-from typing import List, Dict, Any
+from fastapi import APIRouter, HTTPException, Body, Depends
+from app.core.security import get_api_key
+from typing import Dict, Any
 from pydantic import BaseModel
 import asyncio
 
@@ -39,8 +40,8 @@ class MonitoringStatus(BaseModel):
 
 @router.post("/generate/", response_model=Dict[str, Any])
 async def generate_content(
-    request: ContentGenerationRequest = Body(...)
-):
+    request: ContentGenerationRequest = Body(...),
+    api_key: str = Depends(get_api_key)):
     """
     Generate content based on a natural language query
     
@@ -74,7 +75,7 @@ async def generate_content(
 
 
 @router.post("/monitoring/start", response_model=Dict[str, Any])
-async def start_monitoring():
+async def start_monitoring(api_key: str = Depends(get_api_key)):
     """
     Start the knowledge graph monitoring process
     
@@ -97,7 +98,7 @@ async def start_monitoring():
 
 
 @router.post("/monitoring/stop", response_model=Dict[str, Any])
-async def stop_monitoring():
+async def stop_monitoring(api_key: str = Depends(get_api_key)):
     """
     Stop the knowledge graph monitoring process
     
@@ -123,7 +124,7 @@ async def stop_monitoring():
 
 
 @router.get("/monitoring/status", response_model=Dict[str, Any])
-async def get_monitoring_status():
+async def get_monitoring_status(api_key: str = Depends(get_api_key)):
     """
     Get the current monitoring status
     
@@ -145,7 +146,7 @@ async def get_monitoring_status():
 
 
 @router.get("/agents/status", response_model=Dict[str, Any])
-async def get_agent_status():
+async def get_agent_status(api_key: str = Depends(get_api_key)):
     """
     Get detailed status of all agents
     
@@ -158,6 +159,13 @@ async def get_agent_status():
         return {
             "success": True,
             "agents": status.get("agents", {}),
+            # Surfaced so a caller can tell which orchestration layer is live. The
+            # service moved from CrewAI to LangGraph; without this field the only
+            # way to know was to read the image.
+            "framework": status.get("framework"),
+            "model": status.get("model"),
+            "llm_base_url": status.get("llm_base_url"),
+            "embedding_model": status.get("embedding_model"),
             "message": "Agent status retrieved successfully"
         }
     except Exception as e:
@@ -165,7 +173,7 @@ async def get_agent_status():
 
 
 @router.get("/health", response_model=Dict[str, Any])
-async def agentic_health_check():
+async def agentic_health_check(api_key: str = Depends(get_api_key)):
     """
     Health check endpoint for agentic content service
     

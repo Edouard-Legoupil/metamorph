@@ -1,4 +1,5 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+from app.core.security import get_api_key
 from app.services.wiki.card_templates import (
     KC1DonorCard,
     KC2FieldContextCard,
@@ -13,7 +14,7 @@ router = APIRouter()
 
 
 @router.get("/enumerate-cards")
-def get_card_templates():
+def get_card_templates(api_key: str = Depends(get_api_key)):
     cards = [
         KC1DonorCard(),
         KC2FieldContextCard(),
@@ -34,7 +35,7 @@ def get_card_templates():
 
 
 @router.get("/validate-card/{card_id}")
-def validate_card_route(card_id: str):
+def validate_card_route(card_id: str, api_key: str = Depends(get_api_key)):
     # Returns list of errors (empty if valid for default queries/sections)
     errors = validate_assembled_blocks(card_id, "ui-page-test")
     return {"errors": errors}

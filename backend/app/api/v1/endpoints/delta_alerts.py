@@ -1,8 +1,7 @@
-from fastapi import APIRouter, Query, Body
-from typing import List
+from fastapi import APIRouter, Query, Body, Depends
+from app.core.security import get_api_key
 from app.services.alerts.delta_alert_service import (
     ALERTS,
-    create_alert,
     acknowledge_alert,
     dismiss_alert,
     snooze_alert,
@@ -13,7 +12,7 @@ router = APIRouter()
 
 
 @router.get("/card/{card_id}/alerts")
-def get_card_alerts(card_id: str, status: str = Query(None)):
+def get_card_alerts(card_id: str, status: str = Query(None), api_key: str = Depends(get_api_key)):
     alerts = [a for a in ALERTS if a["card_id"] == card_id]
     if status:
         alerts = [a for a in alerts if a["status"] == status]
@@ -21,7 +20,7 @@ def get_card_alerts(card_id: str, status: str = Query(None)):
 
 
 @router.get("/alerts")
-def get_dashboard_alerts(status: str = Query(None)):
+def get_dashboard_alerts(status: str = Query(None), api_key: str = Depends(get_api_key)):
     alerts = ALERTS
     if status:
         alerts = [a for a in alerts if a["status"] == status]
@@ -57,5 +56,5 @@ def post_snooze_alert(
 
 
 @router.get("/analytics")
-def get_alert_analytics():
+def get_alert_analytics(api_key: str = Depends(get_api_key)):
     return alert_analytics()

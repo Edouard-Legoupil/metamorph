@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Query, Body
+from fastapi import APIRouter, Query, Body, Depends
+from app.core.security import get_api_key
 from app.services.wiki.block_assembler import (
     assemble_blocks_for_card,
     render_live_block,
@@ -11,7 +12,6 @@ from app.services.trust.community_trust import (
     flag_block,
     get_verification_icon,
 )
-from typing import Dict
 
 # In-memory block trust store (demo only; should be persisted/DB-backed)
 block_trust_store = {}
@@ -21,8 +21,8 @@ router = APIRouter()
 
 @router.get("/card/{card_id}/preview")
 def get_card_block_preview(
-    card_id: str, page_id: str, section: str = Query(None), user_id: str = None
-):
+    card_id: str, page_id: str, section: str = Query(None), user_id: str = None,
+    api_key: str = Depends(get_api_key)):
     blocks = assemble_blocks_for_card(card_id, page_id)
     if section:
         blocks = [b for b in blocks if b["section_name"] == section]
@@ -51,7 +51,7 @@ def get_card_block_preview(
 
 
 @router.post("/block/{block_id}/verify")
-def post_block_verify(block_id: str, user_id: str = Body(...)):
+def post_block_verify(block_id: str, user_id: str = Body(...), api_key: str = Depends(get_api_key)):
     trust = block_trust_store.setdefault(block_id, BlockTrust(block_id))
     trust.increment_verify(user_id)
     return {
@@ -62,7 +62,7 @@ def post_block_verify(block_id: str, user_id: str = Body(...)):
 
 
 @router.post("/block/{block_id}/flag")
-def post_block_flag(block_id: str, user_id: str = Body(...)):
+def post_block_flag(block_id: str, user_id: str = Body(...), api_key: str = Depends(get_api_key)):
     trust = block_trust_store.setdefault(block_id, BlockTrust(block_id))
     trust = flag_block(trust, user_id)
     return {

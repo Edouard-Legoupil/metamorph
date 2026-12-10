@@ -13,7 +13,8 @@ from sqlalchemy.orm import Session
 from app.core.security import get_api_key
 from app.database import get_db
 from app.models.sql.website import Website
-from app.models.sql.settings import Topic, WebsiteTopic
+from app.models.sql.settings import Topic
+from app.models.sql.website import WebsiteTopic
 
 router = APIRouter(prefix="/website-topics", tags=["website-topics"])
 

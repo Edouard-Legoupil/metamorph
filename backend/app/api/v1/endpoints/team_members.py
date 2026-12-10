@@ -43,7 +43,7 @@ class TeamMemberResponse(TeamMemberBase):
     invited_at: Optional[datetime]
     joined_at: Optional[datetime]
     created_at: datetime
-    updated_at: datetime
+    updated_at: Optional[datetime] = None
     
     class Config:
         from_attributes = True

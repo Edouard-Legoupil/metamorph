@@ -6,22 +6,19 @@ Corresponds to API endpoints defined in spec.md v3.0.
 """
 
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, status
-from fastapi.security import HTTPBearer
 from typing import List, Optional, Dict, Any
 from pydantic import BaseModel, Field, HttpUrl
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from app.core.security import get_api_key
 from app.core.config import settings
-from app.database import get_db
+from app.database import SessionLocal, get_db
 from app.models.sql.website import (
     Website, WebsiteStatus, DiscoveredFile, FileStatus, 
     ScrapeSession, ScrapeSessionStatus, IngestionJob, IngestionJobStatus, FileType
 )
-from app.models.sql.user import User
-from app.models.sql.settings import Topic, AppSettings
-from app.services.website_crawler.crawler import WebsiteCrawler, CloudflareConfig, CrawlConfig
+from app.services.website_crawler.crawler import WebsiteCrawler, CloudflareConfig
 from app.services.preview_service import preview_service
 from app.services.ingestion_manager import ingestion_manager
 from app.services.scheduling_service import scheduling_service
@@ -99,7 +96,7 @@ class WebsiteResponse(BaseModel):
     total_files_ingested: int
     
     created_at: datetime
-    updated_at: datetime
+    updated_at: Optional[datetime] = None
     
     class Config:
         from_attributes = True
@@ -459,7 +456,7 @@ async def trigger_scrape(
     
     # Update website status
     db_website.status = WebsiteStatus.ACTIVE
-    db_website.last_scraped_at = datetime.now()
+    db_website.last_scraped_at = datetime.now(timezone.utc)
     db.commit()
     
     # Run scrape in background if background_tasks is available
@@ -514,7 +511,9 @@ async def list_discovered_files(
     if file_type:
         query = query.filter(DiscoveredFile.file_type == file_type)
     
-    query = query.offset(offset).limit(limit).order_by(DiscoveredFile.discovered_at.desc())
+    # order_by before offset/limit -- see the note in topics.py; SQLAlchemy 2.x
+    # rejects the reverse order at execution time.
+    query = query.order_by(DiscoveredFile.discovered_at.desc()).offset(offset).limit(limit)
     
     return query.all()
 
@@ -531,7 +530,7 @@ async def list_scrape_sessions(
     List scrape sessions for a website.
     """
     query = db.query(ScrapeSession).filter(ScrapeSession.website_id == website_id)
-    query = query.offset(offset).limit(limit).order_by(ScrapeSession.created_at.desc())
+    query = query.order_by(ScrapeSession.created_at.desc()).offset(offset).limit(limit)
     return query.all()
 
 
@@ -756,7 +755,10 @@ async def trigger_immediate_scrape(
     """
     Trigger an immediate scrape of a website (outside of schedule).
     """
-    return await scheduling_service.trigger_immediate_scrape(db, website_id)
+    # Not awaited: the scraper is synchronous. It runs against this request's
+    # session, which is why it is safe to do so here -- the dependency closes it
+    # when the response is produced, unlike the scheduler path.
+    return scheduling_service.trigger_immediate_scrape(db, website_id)
 
 
 @router.get("/scheduling/schedules")
@@ -909,14 +911,13 @@ async def run_scrape_session(
     """
     Run a scrape session in the background.
     """
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-    from app.core.config import settings
-    
-    # Create a new session for background task
-    engine = create_engine(settings.sqlalchemy_database_url)
-    Session = sessionmaker(bind=engine)
-    db = Session()
+    # Use the application's shared session factory. These two tasks used to call
+    # create_engine() per invocation, which builds a *new* connection pool each
+    # time and never disposes it -- each call left up to five connections behind,
+    # and the pool's connection stayed checked out long enough to be observed as
+    # "idle in transaction". One process-wide pool is what the rest of the app
+    # already uses.
+    db = SessionLocal()
     
     try:
         # Get website and session
@@ -946,7 +947,7 @@ async def run_scrape_session(
         
         # Run crawl
         db_session.status = ScrapeSessionStatus.RUNNING
-        db_session.started_at = datetime.now()
+        db_session.started_at = datetime.now(timezone.utc)
         db.commit()
         
         try:
@@ -970,7 +971,7 @@ async def run_scrape_session(
                         path=file_meta.get("path"),
                         scrape_session_id=session_id,
                         status=FileStatus.DISCOVERED,
-                        discovered_at=datetime.now(),
+                        discovered_at=datetime.now(timezone.utc),
                     )
                     db.add(db_file)
             
@@ -978,19 +979,19 @@ async def run_scrape_session(
             db_session.pages_crawled = result.pages_crawled
             db_session.files_discovered = result.files_discovered
             db_session.status = ScrapeSessionStatus.COMPLETED
-            db_session.completed_at = datetime.now()
+            db_session.completed_at = datetime.now(timezone.utc)
             db_session.duration_seconds = result.duration
             
             # Update website stats
             db_website.total_files_discovered += result.files_discovered
-            db_website.last_scraped_at = datetime.now()
+            db_website.last_scraped_at = datetime.now(timezone.utc)
             db_website.status = WebsiteStatus.ACTIVE
             
             db.commit()
             
-        except Exception as e:
+        except Exception:  # noqa: BLE001 - the failure is recorded on the session
             db_session.status = ScrapeSessionStatus.FAILED
-            db_session.completed_at = datetime.now()
+            db_session.completed_at = datetime.now(timezone.utc)
             db_website.status = WebsiteStatus.ERROR
             db.commit()
             
@@ -1002,14 +1003,13 @@ async def process_ingestion_job(job_id: int) -> None:
     """
     Process an ingestion job in the background.
     """
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-    from app.core.config import settings
-    
-    # Create a new session for background task
-    engine = create_engine(settings.sqlalchemy_database_url)
-    Session = sessionmaker(bind=engine)
-    db = Session()
+    # Use the application's shared session factory. These two tasks used to call
+    # create_engine() per invocation, which builds a *new* connection pool each
+    # time and never disposes it -- each call left up to five connections behind,
+    # and the pool's connection stayed checked out long enough to be observed as
+    # "idle in transaction". One process-wide pool is what the rest of the app
+    # already uses.
+    db = SessionLocal()
     
     try:
         # Use the ingestion manager to process the job

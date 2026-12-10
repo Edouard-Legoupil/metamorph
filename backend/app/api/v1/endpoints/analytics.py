@@ -4,8 +4,9 @@ Analytics Endpoints
 Provides comprehensive analytics and insights across the Metamorph platform.
 """
 
-from fastapi import APIRouter, HTTPException, Body
-from typing import Dict, Any, Optional
+from fastapi import APIRouter, HTTPException, Body, Depends
+from app.core.security import get_api_key
+from typing import Dict, Any
 from pydantic import BaseModel
 from app.services.analytics_service import AnalyticsService
 
@@ -21,7 +22,7 @@ class TimeRangeRequest(BaseModel):
 
 
 @router.get("/health", response_model=Dict[str, Any])
-async def analytics_health() -> Dict[str, Any]:
+async def analytics_health(api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
     """
     Check analytics service health
     
@@ -35,7 +36,7 @@ async def analytics_health() -> Dict[str, Any]:
 
 
 @router.get("/dashboard", response_model=Dict[str, Any])
-async def get_comprehensive_dashboard() -> Dict[str, Any]:
+async def get_comprehensive_dashboard(api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
     """
     Get comprehensive analytics dashboard
     
@@ -57,7 +58,7 @@ async def get_comprehensive_dashboard() -> Dict[str, Any]:
 
 
 @router.get("/content/quality", response_model=Dict[str, Any])
-async def get_content_quality_metrics() -> Dict[str, Any]:
+async def get_content_quality_metrics(api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
     """
     Get content quality metrics
     
@@ -83,7 +84,7 @@ async def get_content_quality_metrics() -> Dict[str, Any]:
 
 
 @router.get("/wiki/quality", response_model=Dict[str, Any])
-async def get_wiki_quality_metrics() -> Dict[str, Any]:
+async def get_wiki_quality_metrics(api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
     """
     Get wiki block quality metrics
     
@@ -105,7 +106,7 @@ async def get_wiki_quality_metrics() -> Dict[str, Any]:
 
 
 @router.get("/system/usage", response_model=Dict[str, Any])
-async def get_system_usage_stats() -> Dict[str, Any]:
+async def get_system_usage_stats(api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
     """
     Get system usage statistics
     
@@ -127,7 +128,7 @@ async def get_system_usage_stats() -> Dict[str, Any]:
 
 
 @router.get("/validation/metrics", response_model=Dict[str, Any])
-async def get_validation_workflow_metrics() -> Dict[str, Any]:
+async def get_validation_workflow_metrics(api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
     """
     Get validation workflow metrics
     
@@ -149,7 +150,7 @@ async def get_validation_workflow_metrics() -> Dict[str, Any]:
 
 
 @router.get("/discussion/metrics", response_model=Dict[str, Any])
-async def get_discussion_activity_metrics() -> Dict[str, Any]:
+async def get_discussion_activity_metrics(api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
     """
     Get discussion activity metrics
     
@@ -171,7 +172,7 @@ async def get_discussion_activity_metrics() -> Dict[str, Any]:
 
 
 @router.get("/ingestion/metrics", response_model=Dict[str, Any])
-async def get_ingestion_pipeline_metrics() -> Dict[str, Any]:
+async def get_ingestion_pipeline_metrics(api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
     """
     Get ingestion pipeline metrics
     
@@ -194,8 +195,8 @@ async def get_ingestion_pipeline_metrics() -> Dict[str, Any]:
 
 @router.post("/trends/content", response_model=Dict[str, Any])
 async def get_content_growth_trends(
-    request: TimeRangeRequest = Body(...)
-) -> Dict[str, Any]:
+    request: TimeRangeRequest = Body(...),
+    api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
     """
     Get content growth trends
     
@@ -224,8 +225,8 @@ async def get_content_growth_trends(
 
 @router.post("/trends/validation", response_model=Dict[str, Any])
 async def get_validation_activity_trends(
-    request: TimeRangeRequest = Body(...)
-) -> Dict[str, Any]:
+    request: TimeRangeRequest = Body(...),
+    api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
     """
     Get validation activity trends
     
@@ -252,7 +253,7 @@ async def get_validation_activity_trends(
 
 
 @router.get("/key-insights", response_model=Dict[str, Any])
-async def get_key_insights() -> Dict[str, Any]:
+async def get_key_insights(api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
     """
     Get key insights
     
