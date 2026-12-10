@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 from app.core import authz as authz_module
 from app.core.security import get_api_key, get_principal, require_permission
+from app.services.kb import design_assistant
 from app.services.kb import ontology as ontology_lib
 from app.services.kb import (
     corrections,
@@ -372,6 +373,60 @@ def remove_instance_member(
     return {"status": "removed"}
 
 
+class DuplicateRequest(BaseModel):
+    """Name for the copy. Omitted means "<original> (copy)"."""
+
+    name: Optional[str] = Field(default=None, min_length=1, max_length=200)
+
+
+@router.post("/instances/{instance_id}/duplicate", status_code=201)
+def duplicate_instance(
+    instance_id: str,
+    payload: Optional[DuplicateRequest] = None,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Create a new knowledge base with the same ontology, templates and sources.
+
+    Structure is copied; documents, entities, cards and embeddings are not. Those
+    are the output of running the pipeline over a corpus, and copying them would
+    double the disk cost of a knowledge base while looking like a fresh start —
+    the duplicate re-discovers its sources instead, which also means it gets the
+    current version of each document rather than a snapshot.
+
+    Cloudflare credentials *are* copied, because they are part of how a source is
+    reached and a source that cannot be crawled is not a usable duplicate.
+    """
+    clone = _call(
+        provisioning.duplicate_instance,
+        instance_id,
+        name=payload.name if payload else None,
+        actor=api_key,
+    )
+    with instance_session(clone.id) as (local, db):
+        return {"instance": {**local.as_dict(), "counts": service.instance_counts(db, local.id)}}
+
+
+@router.get("/instances/{instance_id}/storage")
+def instance_storage(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Disk used by this knowledge base, and where it goes.
+
+    One number is not enough to act on: a curator deciding whether to archive a
+    knowledge base wants to know whether the size is documents or embeddings.
+    """
+    with instance_session(instance_id) as (local, db):
+        total = provisioning.database_size_bytes(local.database_name)
+        counts = service.instance_counts(db, local.id)
+        return {
+            "instance_id": local.id,
+            "database_name": local.database_name,
+            "disk_size_bytes": total,
+            "counts": counts,
+        }
+
+
 @router.get("/instances/{instance_id}/pulse")
 def instance_pulse(
     instance_id: str,
@@ -456,6 +511,61 @@ class PresetRequest(BaseModel):
     """Which preset to install. Omitted means "the one this instance uses"."""
 
     preset: Optional[str] = Field(default=None, description="core | unhcr")
+
+
+class DesignReviewRequest(BaseModel):
+    """A draft ontology or card template, for review before it is saved.
+
+    The draft is sent, not the stored version: the point of the review is to
+    happen *while* someone is writing, and requiring a save first would mean the
+    advice arrives after the decision.
+    """
+
+    kind: str = Field(description="ontology | template")
+    document: Dict[str, Any]
+    # For a template: the ontology its section fields must resolve against.
+    # Defaults to the instance's current ontology when omitted.
+    ontology: Optional[Dict[str, Any]] = None
+    model: Optional[str] = None
+
+
+@router.post("/instances/{instance_id}/assistant/review")
+def design_review(
+    instance_id: str,
+    payload: DesignReviewRequest,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Review a draft ontology or card template, and suggest improvements.
+
+    Two halves, deliberately distinguishable in the response:
+
+    - **findings** are mechanical and always present: a relationship pointing at a
+      type that does not exist, a section referencing a field the ontology lacks, a
+      duplicated key, a type with no description. These are wrong regardless of
+      opinion, and they are checked without a model so the review still works when
+      none is reachable.
+    - **commentary** is a model's reading — which types will stay empty, what is
+      missing, where two sections overlap. It carries `is_opinion: true`, because
+      it is advice and not a verdict.
+
+    When no model answers, `commentary` is null and `model_note` says why. The
+    endpoint never returns an empty review as though it had found nothing to
+    criticise.
+    """
+    with instance_session(instance_id) as (local, db):
+        ontology = payload.ontology
+        if ontology is None and payload.kind == "template":
+            latest = service.latest_ontology(db, local.id)
+            ontology = latest.document if latest else None
+        return _call(
+            design_assistant.review,
+            payload.kind,
+            payload.document,
+            ontology=ontology,
+            instance_id=local.id,
+            actor=api_key,
+            model=payload.model,
+        )
 
 
 @router.post("/instances/{instance_id}/ontology/preset")
@@ -1740,6 +1850,76 @@ def edit_page(
             local,
             page_id,
             payload.section_key,
+            payload.content,
+            actor=api_key,
+        )
+        return {"page": row}
+
+
+@router.get("/instances/{instance_id}/pages/{page_id}/sections")
+def list_page_sections(
+    instance_id: str,
+    page_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """The sections of one knowledge card, in template order.
+
+    A card is composed of named sections — overview, findings, recommendations —
+    and each is the unit a reader reads, a curator edits and an agent cites. This
+    returns them all with the state a screen needs: content, guidance from the
+    template, whether a human edited it, whether it is narrative prose or a
+    facts-only fallback, and its citations.
+
+    `mode` is deliberately explicit. A section that could not be summarised is
+    reported as `facts` or `empty` rather than as blank prose, because an empty
+    string reads as "there is nothing on this subject" when the truth may be that
+    a model was unreachable.
+    """
+    with instance_session(instance_id) as (local, db):
+        return _call(service.list_page_sections, db, local.id, page_id)
+
+
+@router.get("/instances/{instance_id}/pages/{page_id}/sections/{section_key}")
+def get_page_section(
+    instance_id: str,
+    page_id: str,
+    section_key: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """One section of one card, with its card for context."""
+    with instance_session(instance_id) as (local, db):
+        return _call(service.get_page_section, db, local.id, page_id, section_key)
+
+
+class SectionReplace(BaseModel):
+    """Replace one section's prose.
+
+    Only the text is writable here: citations, mode and provenance are produced by
+    the generator, and letting a caller set them would let an edited section claim
+    a source it does not have. A human edit is recorded — `edited_by` and
+    `generated: false` — so a later regeneration can tell what it must not
+    overwrite.
+    """
+
+    content: str = Field(min_length=0, max_length=200_000)
+
+
+@router.put("/instances/{instance_id}/pages/{page_id}/sections/{section_key}")
+def replace_page_section(
+    instance_id: str,
+    page_id: str,
+    section_key: str,
+    payload: SectionReplace,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Replace one section. Idempotent: the same text twice leaves one version."""
+    with instance_session(instance_id) as (local, db):
+        row = _call(
+            service.edit_page_section,
+            db,
+            local,
+            page_id,
+            section_key,
             payload.content,
             actor=api_key,
         )

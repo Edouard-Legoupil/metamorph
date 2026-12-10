@@ -124,6 +124,46 @@ def test_switching_preset_publishes_a_new_version(kb):
     assert instance.ontology_version == 2
 
 
+def test_the_preset_is_recorded_in_the_document_not_inferred_from_a_name(kb):
+    """Regression: a duplicate whose summary said "Copied from UNHCR …" reported
+    the UNHCR preset while holding a core ontology, because the check matched the
+    word UNHCR in a name rather than a preset label."""
+    from app.services.kb import service
+
+    instance = _instance(kb, "named")
+    service.bootstrap_ontology(kb, instance, preset="core")
+    latest = service.latest_ontology(kb, instance.id)
+    assert latest.document.get("preset") == "core"
+
+    # Even if the summary mentions UNHCR, the document decides.
+    latest.change_summary = "Copied from UNHCR Humanitarian Knowledge Base."
+    kb.commit()
+    assert service.instance_preset(kb, instance) == "core"
+
+
+def test_a_version_written_before_presets_were_labelled_is_recognised(kb):
+    """Older instances have no preset key; their vocabulary still decides."""
+    from app.models.sql.kb import KBOntologyVersion
+    from app.services.kb import service
+
+    instance = _instance(kb, "legacy")
+    kb.add(
+        KBOntologyVersion(
+            instance_id=instance.id,
+            version=1,
+            status="published",
+            document={
+                "entity_types": [{"name": "InterventionType"}, {"name": "Country"}],
+                "relationships": [],
+            },
+            change_summary="UNHCR Knowledge Ontology preset seeded with the instance.",
+        )
+    )
+    instance.ontology_version = 1
+    kb.commit()
+    assert service.instance_preset(kb, instance) == "unhcr"
+
+
 def test_reapplying_without_a_name_keeps_the_instance_own_preset(kb):
     """`re-apply preset` on a core instance must not quietly install the UNHCR
     taxonomy just because that is what the code used to default to."""

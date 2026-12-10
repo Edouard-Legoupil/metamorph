@@ -234,7 +234,7 @@ def bootstrap_ontology(
     summary: str
     try:
         loaded = ontology_lib.load_preset(chosen)
-        document = loaded["ontology"]
+        document = {**loaded["ontology"], "preset": chosen}
         summary = (
             f"{document.get('name') or chosen} preset ({chosen}) seeded with the instance "
             f"({document.get('source') or 'authored'})."
@@ -396,7 +396,7 @@ def apply_preset(
         preset = instance_preset(db, instance)
     chosen = ontology_lib.normalise_preset(preset)
     loaded = ontology_lib.load_preset(chosen)
-    document = loaded["ontology"]
+    document = {**loaded["ontology"], "preset": chosen}
 
     version = instance.ontology_version + 1
     row = KBOntologyVersion(
@@ -475,8 +475,25 @@ def instance_preset(db: Session, instance: KBInstance) -> str:
     which is also what its type names most resemble.
     """
     latest = latest_ontology(db, instance.id)
-    summary = (latest.change_summary if latest else "") or ""
-    if ontology_lib.PRESET_UNHCR in summary.lower():
+    if latest is None:
+        return ontology_lib.PRESET_CORE
+
+    # The document records its own preset, which is definitive. Falling back to
+    # the change summary is a heuristic and it was wrong: a duplicate whose
+    # summary said "Copied from UNHCR Humanitarian Knowledge Base" reported the
+    # UNHCR preset while holding a 24-type core ontology, because the word
+    # "UNHCR" appeared in a name rather than in a preset label.
+    document = latest.document or {}
+    declared = document.get("preset")
+    if declared in ontology_lib.PRESETS:
+        return declared
+
+    # Versions written before the preset was recorded carry no label. Identify
+    # them by a type only the UNHCR ontology declares — "InterventionType" is the
+    # clearest marker — rather than by counting types, which would misread a
+    # large custom ontology as UNHCR.
+    names = {t.get("name") for t in document.get("entity_types") or []}
+    if {"InterventionType", "ExComConclusion"} & names:
         return ontology_lib.PRESET_UNHCR
     return ontology_lib.PRESET_CORE
 
@@ -4524,6 +4541,88 @@ def get_page(db: Session, instance_id: str, page_id: str) -> Dict[str, Any]:
             }
     data["sources"] = list(entities.values())
     return data
+
+
+def list_page_sections(db: Session, instance_id: str, page_id: str) -> Dict[str, Any]:
+    """Every section of one card, in template order, with its state.
+
+    A card's sections are the unit a reader, a curator and an agent actually work
+    with, so they get first-class routes rather than being a key inside one large
+    page document. Each entry carries what a screen needs to render it without a
+    second call: the template's guidance, the rendered content, whether a human
+    edited it, whether it is narrative or facts-only, and how many citations it
+    makes.
+
+    Order comes from the card's template when one is still attached; otherwise the
+    stored dictionary order is used, which is the order it was generated in.
+    """
+    row = db.get(KBWikiPage, page_id)
+    if row is None or row.instance_id != instance_id:
+        raise KeyError("Page not found")
+
+    sections = row.sections or {}
+    order: List[str] = []
+    template = db.get(KBCardTemplate, row.template_id) if row.template_id else None
+    if template is not None:
+        for section in template.sections or []:
+            key = section.get("key")
+            if key and key in sections:
+                order.append(key)
+    for key in sections:
+        if key not in order:
+            order.append(key)
+
+    guidance = {
+        s.get("key"): s for s in ((template.sections if template else []) or [])
+    }
+    edited = set(row.user_edited_sections or [])
+
+    out = []
+    for key in order:
+        section = sections.get(key) or {}
+        content = section.get("content") or ""
+        spec = guidance.get(key) or {}
+        out.append(
+            {
+                "key": key,
+                "name": spec.get("name") or section.get("name") or key,
+                "content": content,
+                "word_limit": spec.get("word_limit"),
+                "instructions": spec.get("instructions"),
+                # `mode` is the honesty flag the UI renders: a section that could
+                # not be summarised is `facts` or `empty`, never silently blank.
+                "mode": section.get("mode") or ("narrative" if content else "empty"),
+                "generated": section.get("generated"),
+                "edited_by": section.get("edited_by"),
+                "edited": key in edited,
+                "citations": section.get("citations") or [],
+                "citation_count": len(section.get("citations") or []),
+                "updated_at": section.get("updated_at"),
+            }
+        )
+
+    return {
+        "page": {
+            "id": row.id,
+            "title": row.title,
+            "entity_type": row.entity_type,
+            "card_code": row.card_code,
+            "status": row.status,
+            "version": row.version,
+        },
+        "sections": out,
+    }
+
+
+def get_page_section(
+    db: Session, instance_id: str, page_id: str, section_key: str
+) -> Dict[str, Any]:
+    """One section, with the card it belongs to for context."""
+    listing = list_page_sections(db, instance_id, page_id)
+    for section in listing["sections"]:
+        if section["key"] == section_key:
+            return {"page": listing["page"], "section": section}
+    raise KeyError("Section not found")
 
 
 def regenerate_section(
