@@ -4,12 +4,9 @@ Robots.txt Parser Module (FR-001d, NFR-009)
 Provides functionality to parse and respect robots.txt files.
 Implements respectful scraping as per NFR-009.
 """
-import re
-import requests
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, Optional, Tuple
 from urllib.parse import urljoin
 
-from .url_validator import URLValidationError, extract_domain
 
 # Default user agent for Metamorph crawler
 DEFAULT_USER_AGENT = "MetamorphBot/1.0"
@@ -135,7 +132,7 @@ def parse_robots_txt(content: str, url: str = "") -> Dict[str, Any]:
                 if '/' in result["disallowed_paths"]:
                     result["can_crawl"] = False
         
-    except Exception as e:
+    except Exception:  # noqa: BLE001 - fail-open is the documented policy
         # If parsing fails, default to allowed (fail-open)
         # This respects NFR-009: be respectful but don't break on errors
         pass

@@ -7,18 +7,21 @@ Integrates with Docling, MinerU, and the knowledge graph.
 
 import os
 import tempfile
-import hashlib
 import time
-from typing import Optional, Dict, Any, List
-from pathlib import Path
+from typing import Dict, Any
 from datetime import datetime
 import requests
-import json
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.models.sql.website import IngestionJob, IngestionJobStatus, DiscoveredFile, FileType
+from app.models.sql.website import (
+    DiscoveredFile,
+    FileStatus,
+    FileType,
+    IngestionJob,
+    IngestionJobStatus,
+)
 from app.services.ingestion.ingestion_pipeline import process_document
 from app.services.preview_service import preview_service
 
@@ -244,6 +247,8 @@ class IngestionManager:
             )
             
             # Update discovered file status
+            # FileStatus was used but never imported, so this line raised
+            # NameError on the success path of every ingestion.
             discovered_file.status = FileStatus.INGESTED
             discovered_file.ingestion_completed_at = datetime.now()
             db.commit()

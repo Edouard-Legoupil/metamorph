@@ -1,6 +1,6 @@
+from datetime import datetime
 from typing import List
 from scraper.cache import CacheEntry, RawCache
-from scraper.config import SourceConfig
 import asyncio
 
 
@@ -16,7 +16,7 @@ async def fetch_funding_tracker(fetcher, cache: RawCache) -> List[CacheEntry]:
     from playwright.async_api import async_playwright
 
     url = fetcher._build_playwright_url(fetcher.source_by_id("B17"), 1)
-    api_responses = []
+    _api_responses = []
     async with async_playwright() as p:
         browser = await p.chromium.launch()
         context = await browser.new_context()

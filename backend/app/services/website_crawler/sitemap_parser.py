@@ -6,9 +6,8 @@ Supports both XML sitemaps and sitemap index files.
 """
 import re
 import requests
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List
 from urllib.parse import urljoin, urlparse
-from datetime import datetime
 
 from .url_validator import validate_url, extract_domain
 
@@ -112,8 +111,8 @@ def parse_sitemap_xml(content: str, url: str = "") -> Dict[str, Any]:
                 if lastmod_elem is not None and lastmod_elem.text:
                     pass  # Metadata stored per-URL if needed
                     
-                changefreq_elem = url_elem.find('.//{*}changefreq')
-                priority_elem = url_elem.find('.//{*}priority')
+                _changefreq_elem = url_elem.find('.//{*}changefreq')
+                _priority_elem = url_elem.find('.//{*}priority')
         
     except Exception as e:
         result["parsing_errors"].append(f"Error parsing sitemap: {str(e)}")
@@ -215,7 +214,7 @@ def discover_sitemaps(base_url: str, timeout: int = 10) -> Dict[str, Any]:
     
     try:
         validate_url(base_url)
-        domain = extract_domain(base_url)
+        _domain = extract_domain(base_url)
         
         # Check robots.txt for sitemap references
         robots_result = fetch_robots_txt(base_url, timeout=timeout)

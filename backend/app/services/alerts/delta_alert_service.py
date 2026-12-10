@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, timedelta
-from typing import List, Dict, Optional
+from typing import List, Dict
 
 ALERTS: List[Dict] = []  # in-memory store, swap for DB in prod
 

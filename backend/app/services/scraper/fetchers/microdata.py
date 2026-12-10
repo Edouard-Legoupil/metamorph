@@ -1,6 +1,5 @@
 from typing import List
 from scraper.cache import CacheEntry, RawCache
-from scraper.config import SourceConfig
 import json
 
 

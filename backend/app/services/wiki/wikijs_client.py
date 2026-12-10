@@ -1,6 +1,6 @@
 import os
 import httpx
-from typing import Dict, Any, Optional
+from typing import Dict, Optional
 
 
 class WikiJSClient:

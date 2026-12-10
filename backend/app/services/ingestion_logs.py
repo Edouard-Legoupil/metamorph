@@ -5,17 +5,14 @@ Handles logging, storage, and retrieval of ingestion process logs.
 Supports log downloading, filtering, and analysis for debugging and auditing.
 """
 
-import os
 import json
 import logging
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Tuple
 from datetime import datetime
 from pathlib import Path
 
 from fastapi import HTTPException
-from sqlalchemy.orm import Session
 
-from app.models.sql.website import IngestionJob, IngestionJobStatus
 
 
 class IngestionLog:

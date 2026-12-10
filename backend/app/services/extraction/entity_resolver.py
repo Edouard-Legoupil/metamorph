@@ -1,6 +1,4 @@
-import os
 from typing import List, Dict, Tuple, Optional
-import hashlib
 from functools import lru_cache
 import uuid
 
@@ -30,7 +28,7 @@ def resolve_entity_cached(name: str, label: str) -> Optional[Dict]:
     candidates = glinker_query(name, label)
     if not candidates:
         return None
-    best = max(candidates, key=lambda c: c["confidence"])
+    best = max(candidates, _key=lambda c: c["confidence"])
     return best
 
 
@@ -122,7 +120,7 @@ def search_by_alias(alias: str, label: str) -> List[Dict]:
 
 # --- For cache invalidation (on graph updates or entity merge) ---
 def invalidate_cache_for(name: str, label: str):
-    key = (name, label)
+    _key = (name, label)
     resolve_entity_cached.cache_clear()
 
 

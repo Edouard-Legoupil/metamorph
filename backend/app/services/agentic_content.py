@@ -1,418 +1,487 @@
 """
 Agentic Content Generation Service
 
-Implements intelligent content generation and updating using CrewAI framework.
-Monitors knowledge graph changes and automatically generates/updates wiki articles
-based on knowledge card templates and vector store content.
+A LangGraph pipeline that drafts a knowledge-card document from the vector store
+and the knowledge graph, then revises it.
+
+Why LangGraph and not CrewAI: the Parcimonie team app (``team/app/graphs/
+virtual_team.py``) is orchestrated with ``langgraph.graph.StateGraph``, and two
+agent frameworks in one estate means two ways to express state, two failure
+modes, and two sets of version constraints. The conventions below are copied from
+that module deliberately:
+
+  * state is a ``TypedDict`` and a node returns **only the keys it changes**;
+  * the LLM is called over plain HTTP against an OpenAI-compatible
+    ``/chat/completions`` endpoint (``LLM_BASE_URL``), rather than through a
+    framework-specific client;
+  * the model name and route come from the environment, so this follows the same
+    vLLM/LiteLLM wiring the rest of the host uses.
+
+CrewAI also brought a hard dependency on crewai/langchain plus, through
+``HuggingFaceEmbeddings``, on sentence-transformers and torch — several gigabytes
+for a single ``embed_query`` call. Embeddings now go to the embedding server over
+HTTP (``EMBED_BASE_URL``), which is what the team app does.
 """
 
-import os
-from typing import List, Dict, Any, Optional
-from datetime import datetime
-import json
+from __future__ import annotations
+
 import asyncio
-from crewai import Agent, Task, Crew, Process
-from langchain.llms import OpenAI
-from langchain.embeddings import HuggingFaceEmbeddings
-from app.services.vector_store import vector_store_service
+import logging
+import os
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, TypedDict
+
+import httpx
+from langgraph.graph import END, StateGraph
+
 from app.services.knowledge_graph import knowledge_graph
-from app.services.wiki.block_assembler import assemble_blocks_for_card
-from app.core.config import settings
+from app.services.vector_store import vector_store_service
+
+log = logging.getLogger(__name__)
+
+# Personas, kept as five nodes so /api/v1/agentic/health keeps reporting five
+# agents and the console's status panel does not lose a row.
+NODE_NAMES = ("researcher", "analyst", "writer", "editor", "coordinator")
+
+LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "180"))
+
+
+def _llm_base_url() -> str:
+    return (
+        os.getenv("LLM_BASE_URL")
+        or os.getenv("OPENAI_API_BASE")
+        or "http://127.0.0.1:8001/v1"
+    )
+
+
+def _llm_model() -> str:
+    return (
+        os.getenv("LLM_MODEL")
+        or os.getenv("OPENAI_MODEL_NAME")
+        or "qwen3-30b"
+    )
+
+
+def _embed_base_url() -> str:
+    from app.services.embeddings import embed_base_url as _url
+
+    return _url()
+
+
+def _embed_model() -> str:
+    # Delegated so the pipeline and the ingestion path cannot drift on which
+    # model produced the vectors stored in the same table.
+    from app.services.embeddings import embed_model as _model
+
+    return _model()
+
+
+def _strip_think(text: str) -> str:
+    """Drop a leading reasoning block if the model emitted one.
+
+    qwen3 servers can return ``<think>...</think>`` before the answer. It is not
+    part of the document.
+    """
+    if not text:
+        return ""
+    lowered = text.lower()
+    if "<think" in lowered and "<｜end▁of▁thinking｜>" in lowered:
+        return text.split("<｜end▁of▁thinking｜>", 1)[1].strip()
+    return text.strip()
+
+
+class ContentState(TypedDict, total=False):
+    """Pipeline state.
+
+    No field accumulates, so none carries a reducer: each node returns the keys
+    it replaces and LangGraph merges them. If a transcript is added later, that
+    one field gets ``Annotated[list, add_messages]`` rather than every field
+    getting one pre-emptively.
+    """
+
+    query: str
+    card_template_id: str
+    entity_id: str
+    change: Dict[str, Any]
+    research: str
+    outline: str
+    draft: str
+    content: str
+    sources: Dict[str, Any]
+    model_used: str
+    errors: List[str]
 
 
 class AgenticContentGenerator:
-    """Agentic content generation and updating system"""
-    
+    """LangGraph-backed content generation over the vector store and graph."""
+
     def __init__(self):
         self.kg_service = knowledge_graph
         self.vector_service = vector_store_service
-        self.embedding_model = HuggingFaceEmbeddings(
-            model_name=os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+
+        self.last_checked = datetime.now(timezone.utc)
+        self.monitoring_interval = int(os.getenv("AGENTIC_MONITOR_INTERVAL", "60"))
+        self.monitoring_task: Optional[asyncio.Task] = None
+
+        self.graph = self._build_graph()
+
+    # ------------------------------------------------------------------
+    # Graph construction
+    # ------------------------------------------------------------------
+    def _build_graph(self):
+        graph = StateGraph(ContentState)
+
+        graph.add_node("researcher", self._node_researcher)
+        graph.add_node("analyst", self._node_analyst)
+        graph.add_node("writer", self._node_writer)
+        graph.add_node("editor", self._node_editor)
+        graph.add_node("coordinator", self._node_coordinator)
+
+        graph.set_entry_point("researcher")
+        graph.add_edge("researcher", "analyst")
+        graph.add_edge("analyst", "writer")
+        graph.add_edge("writer", "editor")
+        graph.add_edge("editor", "coordinator")
+        graph.add_edge("coordinator", END)
+
+        return graph.compile()
+
+    # ------------------------------------------------------------------
+    # LLM + embeddings over HTTP
+    # ------------------------------------------------------------------
+    async def _complete(
+        self, system: str, user: str, max_tokens: int = 1200, temperature: float = 0.2
+    ) -> tuple[str, List[str]]:
+        """Call the OpenAI-compatible chat endpoint. Returns (text, errors)."""
+        payload = {
+            "model": _llm_model(),
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            # Skip the reasoning phase. Measured on this host 2026-12-08 against
+            # llm-reasoning (qwen3-30b): a 500-token request returned
+            # completion_tokens_details.reasoning_tokens = 500, content = null and
+            # finish_reason = "length" -- the whole budget was spent thinking and no
+            # answer was ever produced. Every node here is a bounded text
+            # transformation, which is exactly the case the team app disables
+            # thinking for (team/app/graphs/virtual_team.py, quiet=True). A server
+            # whose chat template lacks the switch ignores the field.
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        headers = {"Content-Type": "application/json"}
+        api_key = os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        url = f"{_llm_base_url().rstrip('/')}/chat/completions"
+        try:
+            async with httpx.AsyncClient(timeout=LLM_TIMEOUT) as client:
+                resp = await client.post(url, json=payload, headers=headers)
+                if resp.status_code != 200:
+                    return "", [f"LLM HTTP {resp.status_code}: {resp.text[:300]}"]
+                body = resp.json()
+                choice = (body.get("choices") or [{}])[0] or {}
+                message = choice.get("message") or {}
+                text = message.get("content") or ""
+                return _strip_think(text), []
+        except Exception as exc:  # network error, timeout, bad JSON
+            return "", [f"{type(exc).__name__}: {exc}"]
+
+    async def _embed(self, text: str) -> List[float]:
+        """Embed a query string. Returns [] when the server is unreachable."""
+        from app.services.embeddings import aembed_text
+
+        return await aembed_text(text)
+
+    # ------------------------------------------------------------------
+    # Nodes
+    # ------------------------------------------------------------------
+    async def _node_researcher(self, state: ContentState) -> Dict[str, Any]:
+        """Gather context from the vector store and knowledge graph."""
+        query = state.get("query") or state.get("change", {}).get("name") or ""
+        errors = list(state.get("errors") or [])
+        sources: Dict[str, Any] = {"vector": [], "knowledge_graph": []}
+
+        if query:
+            embedding = await self._embed(query)
+            if embedding:
+                try:
+                    # Runs in a thread: the vector store is synchronous SQL, and
+                    # blocking the event loop here would stall every other node
+                    # sharing this loop.
+                    sources["vector"] = await asyncio.to_thread(
+                        self.vector_service.semantic_search_documents, embedding, 5
+                    )
+                except Exception as exc:
+                    errors.append(f"vector search: {exc}")
+            else:
+                errors.append("vector search skipped: no embedding")
+
+            try:
+                sources["knowledge_graph"] = await asyncio.to_thread(
+                    self.kg_service.search_entities, query, None, 20
+                )
+            except Exception as exc:
+                errors.append(f"graph search: {exc}")
+
+        return {"sources": sources, "errors": errors}
+
+    async def _node_analyst(self, state: ContentState) -> Dict[str, Any]:
+        """Condense the gathered material into a brief."""
+        sources = state.get("sources") or {}
+        vector_hits = sources.get("vector") or []
+        graph_hits = sources.get("knowledge_graph") or []
+
+        material = []
+        for hit in vector_hits[:8]:
+            meta = hit.get("metadata") or {}
+            # Prefer real prose over a label. The vector table stores whatever the
+            # ingester put in metadata, so the text-bearing keys are tried in order
+            # and the title is only a fallback -- passing titles alone left the model
+            # with nothing to summarise, and it said so in the output.
+            text = (
+                hit.get("content_text")
+                or meta.get("abstract")
+                or meta.get("content")
+                or meta.get("summary")
+                or meta.get("description")
+                or meta.get("text")
+                or meta.get("title")
+                or hit.get("document_source")
+                or ""
+            )
+            if text:
+                material.append(f"- {str(text)[:1200]}")
+        for ent in graph_hits[:20]:
+            label = ent.get("entity_type") or ent.get("type") or "Entity"
+            material.append(f"- {label}: {ent.get('name')} ({ent.get('status')})")
+
+        if not material:
+            return {
+                "research": "No indexed material matched the request.",
+                "errors": list(state.get("errors") or []) + ["no source material found"],
+            }
+
+        system = (
+            "You are an analyst. Condense the supplied material into a structured "
+            "brief of at most 200 words. Never invent facts that are not in the "
+            "material. Output the brief only."
         )
-        
-        # Initialize CrewAI agents
-        self._initialize_agents()
-        
-        # Knowledge graph change monitoring
-        self.last_checked = datetime.utcnow()
-        self.monitoring_interval = 60  # seconds
-    
-    def _initialize_agents(self):
-        """Initialize CrewAI agents for content generation"""
-        
-        # Researcher Agent - Gathers information from knowledge graph and vector store
-        self.researcher = Agent(
-            role='Researcher',
-            goal='Gather comprehensive information from knowledge graph and vector store',
-            backstory='''An expert researcher who can query both structured knowledge graphs
-            and semantic vector stores to find relevant information for content generation.''',
-            verbose=True,
-            allow_delegation=False
+        user = f"Request: {state.get('query', '')}\n\nMaterial:\n" + "\n".join(material)
+        brief, errors = await self._complete(system, user, max_tokens=500)
+        return {
+            "research": brief or "\n".join(material)[:2000],
+            "errors": list(state.get("errors") or []) + errors,
+        }
+
+    async def _node_writer(self, state: ContentState) -> Dict[str, Any]:
+        """Draft the document body from the brief."""
+        template = state.get("card_template_id") or "KC-1"
+        system = (
+            "You are a technical writer. Write a well-organised markdown document "
+            f"following knowledge-card template {template}. Use headings, keep "
+            "claims tied to the supplied brief, and never invent facts. Output "
+            "markdown only."
         )
-        
-        # Analyst Agent - Analyzes information and identifies key insights
-        self.analyst = Agent(
-            role='Analyst',
-            goal='Analyze gathered information and identify key insights and patterns',
-            backstory='''A data analysis expert who can process complex information,
-            identify patterns, and extract meaningful insights for content creation.''',
-            verbose=True,
-            allow_delegation=True
+        user = (
+            f"Request: {state.get('query', '')}\n\n"
+            f"Template: {template}\n\nBrief:\n{state.get('research', '')}"
         )
-        
-        # Writer Agent - Generates coherent content based on templates
-        self.writer = Agent(
-            role='Writer',
-            goal='Generate high-quality wiki content based on knowledge card templates',
-            backstory='''A professional writer who can transform structured data and insights
-            into well-written, informative wiki articles following established templates.''',
-            verbose=True,
-            allow_delegation=False
+        draft, errors = await self._complete(system, user, max_tokens=1500)
+        if not draft:
+            # Degraded output beats a failed request: the brief is real material
+            # even when the model route is down, and the caller gets the errors.
+            draft = state.get("research", "")
+        return {
+            "draft": draft,
+            "errors": list(state.get("errors") or []) + errors,
+        }
+
+    async def _node_editor(self, state: ContentState) -> Dict[str, Any]:
+        """Revise the draft for accuracy and structure."""
+        draft = state.get("draft") or ""
+        if not draft:
+            return {"content": "", "errors": list(state.get("errors") or []) + ["empty draft"]}
+
+        system = (
+            "You are an editor. Improve clarity and structure without adding facts "
+            "that are absent from the draft. Return the revised markdown only."
         )
-        
-        # Editor Agent - Reviews and improves generated content
-        self.editor = Agent(
-            role='Editor',
-            goal='Review, refine, and ensure quality of generated content',
-            backstory='''An experienced editor who ensures content meets quality standards,
-            follows best practices, and is properly formatted for wiki publication.''',
-            verbose=True,
-            allow_delegation=False
+        revised, errors = await self._complete(
+            system, f"Brief:\n{state.get('research','')}\n\nDraft:\n{draft}", max_tokens=1500
         )
-        
-        # Coordinator Agent - Manages the content generation workflow
-        self.coordinator = Agent(
-            role='Coordinator',
-            goal='Orchestrate the content generation process and manage agent collaboration',
-            backstory='''A workflow manager who ensures smooth collaboration between agents,
-            manages task delegation, and oversees the entire content generation process.''',
-            verbose=True,
-            allow_delegation=True
-        )
-    
-    def _create_content_generation_crew(self) -> Crew:
-        """Create a crew for content generation tasks"""
-        return Crew(
-            agents=[self.researcher, self.analyst, self.writer, self.editor, self.coordinator],
-            process=Process.sequential,
-            verbose=2,
-            memory=True,
-            embedder=self.embedding_model
-        )
-    
-    async def monitor_knowledge_graph_changes(self):
-        """Continuously monitor knowledge graph for changes"""
+        return {
+            "content": revised or draft,
+            "errors": list(state.get("errors") or []) + errors,
+        }
+
+    async def _node_coordinator(self, state: ContentState) -> Dict[str, Any]:
+        """Final gate: record which route produced the text."""
+        return {"model_used": _llm_model()}
+
+    # ------------------------------------------------------------------
+    # Public API (unchanged shape for the endpoints)
+    # ------------------------------------------------------------------
+    async def generate_content_from_query(
+        self, query: str, card_template_id: str = "KC-1"
+    ) -> Dict[str, Any]:
+        try:
+            result = await self.graph.ainvoke(
+                {"query": query, "card_template_id": card_template_id, "errors": []}
+            )
+            content = result.get("content") or result.get("draft") or ""
+            errors = result.get("errors") or []
+            return {
+                "success": bool(content),
+                "content": content,
+                "sources": result.get("sources") or {"vector": [], "knowledge_graph": []},
+                "model_used": result.get("model_used"),
+                # Surfaced rather than hidden: a generation that fell back to the
+                # brief because the model route failed is still "successful", and
+                # the caller needs to know which it got.
+                "warnings": errors,
+                **({"error": "; ".join(errors)} if not content else {}),
+            }
+        except Exception as exc:  # graph construction or unexpected node failure
+            log.exception("content generation failed")
+            return {"success": False, "error": str(exc)}
+
+    async def generate_new_content_from_change(self, change: Dict[str, Any]) -> Dict[str, Any]:
+        """Generate content for one graph change and persist it as a card.
+
+        Returns the creation result, or ``{"success": False, "error": ...}``. The
+        previous version returned a bare bool and never wrote anything: the card
+        creation call site was missing (``create_knowledge_card`` did not exist on
+        the graph service), so a successful generation produced text that was
+        discarded. The monitor now ends with a real, retrievable card.
+        """
+        from app.services.knowledge_cards import acreate_knowledge_card
+
+        try:
+            result = await self.graph.ainvoke(
+                {
+                    "query": change.get("name") or change.get("entity_id") or "",
+                    "card_template_id": self._select_card_template(
+                        change.get("entity_type")
+                    ),
+                    "entity_id": change.get("entity_id"),
+                    "change": change,
+                    "errors": [],
+                }
+            )
+            content = result.get("content") or result.get("draft") or ""
+            if not content.strip():
+                return {
+                    "success": False,
+                    "error": "generation produced no content",
+                    "warnings": result.get("errors") or [],
+                }
+
+            card = await acreate_knowledge_card(
+                card_type=result.get("card_template_id")
+                or self._select_card_template(change.get("entity_type")),
+                content=content,
+                source_entity=change.get("entity_id"),
+                status="DRAFT",
+                # The monitor drafts from a single graph change; the entity is the
+                # evidence, so its confidence travels onto the card where a curator
+                # sees it in the review queue.
+                confidence=change.get("confidence"),
+                created_by="agentic-monitor",
+            )
+            return {
+                "success": True,
+                "card_id": card["id"],
+                "blocks": len(card.get("blocks") or []),
+                "embedded_sections": card.get("embedded_sections") or [],
+                "embedding_failures": card.get("embedding_failures") or [],
+                "warnings": result.get("errors") or [],
+            }
+        except Exception as exc:
+            log.exception("content generation from change failed")
+            return {"success": False, "error": str(exc)}
+
+    @staticmethod
+    def _select_card_template(entity_type: Optional[str]) -> str:
+        mapping = {
+            "Donor": "KC-1",
+            "Organization": "KC-1",
+            "Region": "KC-2",
+            "PopulationGroup": "KC-2",
+            "Evaluation": "KC-3",
+            "InterventionType": "KC-3",
+            "ImplementingPartner": "KC-4",
+            "Operation": "KC-5",
+            "Crisis": "KC-6",
+            "ConflictEvent": "KC-6",
+        }
+        return mapping.get(entity_type or "", "KC-1")
+
+    async def start_monitoring(self) -> None:
+        """Poll the graph for changes and draft content for each."""
         while True:
             try:
-                # Check for recent changes
-                changes = self._detect_knowledge_changes()
-                
+                changes = await asyncio.to_thread(self.kg_service.get_recent_changes, 24)
                 if changes:
-                    print(f"🔍 Detected {len(changes)} knowledge graph changes")
-                    
-                    # Process each change
+                    log.info("detected %d knowledge-graph changes", len(changes))
                     for change in changes:
-                        await self.process_knowledge_change(change)
-                
-                # Wait for next check
+                        outcome = await self.generate_new_content_from_change(change)
+                        # Logged, not raised: one bad change must not stop the sweep.
+                        if outcome.get("success"):
+                            log.info(
+                                "drafted card %s from change %s (%d block(s), %d embedded)",
+                                outcome.get("card_id"),
+                                change.get("entity_id"),
+                                outcome.get("blocks", 0),
+                                len(outcome.get("embedded_sections") or []),
+                            )
+                        else:
+                            log.warning(
+                                "no card for change %s: %s",
+                                change.get("entity_id"),
+                                outcome.get("error"),
+                            )
+                self.last_checked = datetime.now(timezone.utc)
                 await asyncio.sleep(self.monitoring_interval)
-                
-            except Exception as e:
-                print(f"❌ Error monitoring knowledge graph: {e}")
-                await asyncio.sleep(10)  # Wait before retry
-    
-    def _detect_knowledge_changes(self) -> List[Dict[str, Any]]:
-        """Detect recent changes in the knowledge graph"""
-        try:
-            # Get recent changes (last 24 hours)
-            recent_changes = self.kg_service.get_recent_changes(hours=24)
-            
-            # Filter for significant changes (new entities, updated relationships)
-            significant_changes = []
-            
-            for change in recent_changes:
-                if change['change_type'] in ['ENTITY_CREATED', 'RELATIONSHIP_UPDATED', 'PROPERTY_CHANGED']:
-                    if change['confidence'] > 0.8:  # High confidence changes
-                        significant_changes.append(change)
-            
-            return significant_changes
-            
-        except Exception as e:
-            print(f"❌ Error detecting knowledge changes: {e}")
-            return []
-    
-    async def process_knowledge_change(self, change: Dict[str, Any]):
-        """Process a knowledge graph change and generate/update content"""
-        try:
-            print(f"📝 Processing change: {change['change_type']} - {change['entity_id']}")
-            
-            # Determine if this change affects existing content
-            affected_cards = self._find_affected_knowledge_cards(change)
-            
-            if affected_cards:
-                # Update existing content
-                for card_id in affected_cards:
-                    await self.update_knowledge_card_content(card_id, change)
-            else:
-                # Generate new content
-                await self.generate_new_content_from_change(change)
-                
-        except Exception as e:
-            print(f"❌ Error processing knowledge change: {e}")
-    
-    def _find_affected_knowledge_cards(self, change: Dict[str, Any]) -> List[str]:
-        """Find knowledge cards affected by a knowledge graph change"""
-        try:
-            entity_id = change['entity_id']
-            
-            # Search for knowledge cards that reference this entity
-            cards = self.kg_service.search_related_entities(entity_id)
-            
-            return [card['card_id'] for card in cards if card.get('status') == 'APPROVED']
-            
-        except Exception as e:
-            print(f"❌ Error finding affected knowledge cards: {e}")
-            return []
-    
-    async def update_knowledge_card_content(self, card_id: str, change: Dict[str, Any]):
-        """Update existing knowledge card content based on changes"""
-        try:
-            print(f"🔄 Updating knowledge card {card_id} with new information")
-            
-            # Get current card content
-            current_card = self.kg_service.get_knowledge_card(card_id)
-            
-            # Create content generation crew
-            crew = self._create_content_generation_crew()
-            
-            # Define tasks for updating content
-            research_task = Task(
-                description=f"""Research updates related to {change['entity_id']} 
-                and how they affect knowledge card {card_id}.
-                Focus on: {change['change_description']}""",
-                agent=self.researcher,
-                expected_output='Detailed analysis of how the change affects the knowledge card content'
-            )
-            
-            analysis_task = Task(
-                description="""Analyze the research findings and determine 
-                what sections of the knowledge card need to be updated.
-                Provide specific recommendations for each section.""",
-                agent=self.analyst,
-                expected_output='Section-by-section update recommendations with rationale'
-            )
-            
-            writing_task = Task(
-                description="""Update the knowledge card content based on the analysis.
-                Follow the existing card template and structure.
-                Ensure all updates are clearly marked and maintain consistency.""",
-                agent=self.writer,
-                expected_output='Updated knowledge card content in markdown format'
-            )
-            
-            editing_task = Task(
-                description="""Review the updated content for quality, accuracy, 
-                and completeness. Ensure it follows wiki standards and is 
-                properly formatted.""",
-                agent=self.editor,
-                expected_output='Final reviewed and approved updated content'
-            )
-            
-            # Execute the crew tasks
-            result = crew.kickoff(inputs={'card_id': card_id, 'change': change})
-            
-            # Update the knowledge card in the database
-            updated_content = result.raw_output
-            self.kg_service.update_knowledge_card_content(card_id, updated_content)
-            
-            print(f"✅ Successfully updated knowledge card {card_id}")
-            
-            return True
-            
-        except Exception as e:
-            print(f"❌ Error updating knowledge card content: {e}")
-            return False
-    
-    async def generate_new_content_from_change(self, change: Dict[str, Any]):
-        """Generate new knowledge card content from a knowledge graph change"""
-        try:
-            print(f"✨ Generating new content from change: {change['entity_id']}")
-            
-            # Determine the best knowledge card template for this entity type
-            entity_type = change.get('entity_type', 'unknown')
-            card_template = self._select_card_template(entity_type)
-            
-            if not card_template:
-                print(f"⚠️ No suitable template found for entity type: {entity_type}")
-                return False
-            
-            # Create content generation crew
-            crew = self._create_content_generation_crew()
-            
-            # Define tasks for new content generation
-            research_task = Task(
-                description=f"""Research comprehensive information about {change['entity_id']} 
-                (type: {entity_type}) using both knowledge graph and vector store.
-                Gather all relevant facts, relationships, and context.""",
-                agent=self.researcher,
-                expected_output='Comprehensive research report with structured information'
-            )
-            
-            analysis_task = Task(
-                description="""Analyze the research findings and organize them 
-                according to the knowledge card template structure.
-                Identify key sections and their content requirements.""",
-                agent=self.analyst,
-                expected_output='Structured content outline following the card template'
-            )
-            
-            writing_task = Task(
-                description=f"""Generate complete knowledge card content using template {card_template.card_id}.
-                Follow the template structure exactly and ensure all required sections are included.
-                Write in a clear, professional style suitable for wiki publication.""",
-                agent=self.writer,
-                expected_output='Complete knowledge card content in markdown format'
-            )
-            
-            editing_task = Task(
-                description="""Review the generated content for completeness, accuracy, 
-                and adherence to template requirements. Ensure proper formatting, 
-                citations, and quality standards.""",
-                agent=self.editor,
-                expected_output='Final reviewed content ready for publication'
-            )
-            
-            # Execute the crew tasks
-            result = crew.kickoff(inputs={'change': change, 'template': card_template})
-            
-            # Create new knowledge card
-            new_card_content = result.raw_output
-            new_card_id = self.kg_service.create_knowledge_card(
-                card_type=card_template.card_id,
-                content=new_card_content,
-                source_entity=change['entity_id'],
-                status='DRAFT'  # Start as draft for human review
-            )
-            
-            print(f"✅ Successfully generated new knowledge card {new_card_id}")
-            
-            return True
-            
-        except Exception as e:
-            print(f"❌ Error generating new content: {e}")
-            return False
-    
-    def _select_card_template(self, entity_type: str) -> Optional[Any]:
-        """Select the appropriate knowledge card template for an entity type"""
-        try:
-            # Map entity types to appropriate card templates
-            template_mapping = {
-                'Donor': 'KC-1',
-                'Organization': 'KC-1',
-                'Region': 'KC-2',
-                'PopulationGroup': 'KC-2',
-                'Evaluation': 'KC-3',
-                'InterventionType': 'KC-3',
-                'ImplementingPartner': 'KC-4',
-                'Operation': 'KC-5',
-                'Crisis': 'KC-6',
-                'ConflictEvent': 'KC-6'
-            }
-            
-            template_id = template_mapping.get(entity_type, 'KC-1')  # Default to KC-1
-            
-            # Get the template definition
-            from app.services.wiki.card_templates import (
-                KC1DonorCard, KC2FieldContextCard, KC3OutcomeEvidenceCard,
-                KC4PartnerCapacityCard, KC5TrackRecordCard, KC6CrisisCard
-            )
-            
-            templates = {
-                'KC-1': KC1DonorCard,
-                'KC-2': KC2FieldContextCard,
-                'KC-3': KC3OutcomeEvidenceCard,
-                'KC-4': KC4PartnerCapacityCard,
-                'KC-5': KC5TrackRecordCard,
-                'KC-6': KC6CrisisCard
-            }
-            
-            return templates[template_id]()
-            
-        except Exception as e:
-            print(f"❌ Error selecting card template: {e}")
-            return None
-    
-    async def generate_content_from_query(self, query: str, card_template_id: str = 'KC-1') -> Dict[str, Any]:
-        """Generate content based on a natural language query"""
-        try:
-            print(f"🎯 Generating content from query: {query}")
-            
-            # Step 1: Semantic search in vector store
-            query_embedding = self.embedding_model.embed_query(query)
-            vector_results = self.vector_service.semantic_search_documents(
-                query_embedding=query_embedding,
-                limit=5
-            )
-            
-            # Step 2: Knowledge graph search
-            kg_results = self.kg_service.search_entities(query)
-            
-            # Step 3: Combine results
-            combined_context = {
-                'vector_results': vector_results,
-                'kg_results': kg_results,
-                'query': query
-            }
-            
-            # Create content generation crew
-            crew = self._create_content_generation_crew()
-            
-            # Define content generation task
-            content_task = Task(
-                description=f"""Generate comprehensive content based on the query: '{query}'
-                Use the provided context from both vector store and knowledge graph.
-                Follow knowledge card template {card_template_id} structure.
-                Ensure the content is well-organized, informative, and professionally written.""",
-                agent=self.writer,
-                expected_output='Complete content in markdown format following the specified template'
-            )
-            
-            # Execute the task
-            result = crew.kickoff(inputs=combined_context)
-            
-            return {
-                'success': True,
-                'content': result.raw_output,
-                'sources': {
-                    'vector': vector_results,
-                    'knowledge_graph': kg_results
-                }
-            }
-            
-        except Exception as e:
-            print(f"❌ Error generating content from query: {e}")
-            return {
-                'success': False,
-                'error': str(e)
-            }
-    
-    async def start_monitoring(self):
-        """Start the knowledge graph monitoring process"""
-        print("🚀 Starting agentic content generation monitoring...")
-        await self.monitor_knowledge_graph_changes()
-    
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("monitor cycle failed: %s", exc)
+                await asyncio.sleep(10)
+
     def get_agent_status(self) -> Dict[str, Any]:
-        """Get status of all agents"""
+        """Status of the pipeline nodes.
+
+        Answers from the compiled graph, so it cannot claim a node is ready when
+        the graph failed to build.
+        """
+        nodes = set(getattr(self.graph, "nodes", {}) or {})
+        roles = {
+            "researcher": "Gathers material from the vector store and knowledge graph",
+            "analyst": "Condenses material into a brief",
+            "writer": "Drafts the document from the brief",
+            "editor": "Revises the draft",
+            "coordinator": "Records the final route",
+        }
         return {
-            'agents': {
-                'researcher': {'status': 'ready', 'role': self.researcher.role},
-                'analyst': {'status': 'ready', 'role': self.analyst.role},
-                'writer': {'status': 'ready', 'role': self.writer.role},
-                'editor': {'status': 'ready', 'role': self.editor.role},
-                'coordinator': {'status': 'ready', 'role': self.coordinator.role}
+            "agents": {
+                name: {
+                    "status": "ready" if name in nodes else "unavailable",
+                    "role": roles[name],
+                }
+                for name in NODE_NAMES
             },
-            'monitoring': 'active' if hasattr(self, 'monitoring_task') else 'inactive',
-            'last_checked': self.last_checked.isoformat() if self.last_checked else None
+            "framework": "langgraph",
+            "model": _llm_model(),
+            "llm_base_url": _llm_base_url(),
+            "embedding_model": _embed_model(),
+            "monitoring": "active"
+            if (self.monitoring_task and not self.monitoring_task.done())
+            else "inactive",
+            "last_checked": self.last_checked.isoformat() if self.last_checked else None,
         }
 
 

@@ -1,8 +1,5 @@
 import uuid
-from typing import Dict, Any, List, Optional
-from datetime import datetime, timedelta
-import markdown
-import re
+from typing import Dict, Any, List
 from .card_templates import (
     KC1DonorCard,
     KC2FieldContextCard,

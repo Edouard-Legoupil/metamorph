@@ -9,11 +9,11 @@ This service provides advanced search functionality including:
 """
 
 import math
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Dict, Any, Optional
 from collections import defaultdict
 import re
 from datetime import datetime
-from app.database import get_db
+from app.database import SessionLocal
 from app.models.sql.knowledge_card import KnowledgeCard, WikiBlock
 from app.models.sql.website import Website
 from app.services.vector_store import vector_store_service
@@ -87,7 +87,7 @@ class BM25:
                 continue
             
             # Term frequency in query
-            qf = query_terms.count(term)
+            _qf = query_terms.count(term)
             
             for doc_id, tf in self.term_freq[term].items():
                 # BM25 formula
@@ -200,8 +200,20 @@ class SearchService:
     def _initialize_search_index(self):
         """Initialize the search index with data from the database including metadata."""
         try:
-            db = next(get_db())
-            
+            # with SessionLocal(), not next(get_db()): get_db() is a generator whose
+            # `finally: db.close()` runs only when the generator is exhausted or
+            # closed. next() takes the session and abandons the generator, so the
+            # session was never closed -- measured 2026-12-08 as a connection left
+            # "idle in transaction" from process start, holding a snapshot and
+            # blocking DDL. app.main imports this module, so it happened on boot.
+            with SessionLocal() as db:
+                self._index_from_db(db)
+        except Exception as e:
+            print(f"Error initializing search index: {e}")
+
+    def _index_from_db(self, db) -> None:
+        """Populate the BM25 index from the current database contents."""
+        if True:
             # Index knowledge cards with metadata
             knowledge_cards = db.query(KnowledgeCard).all()
             for card in knowledge_cards:
@@ -263,9 +275,6 @@ class SearchService:
                 }
                 
                 self.bm25.add_document(f"website_{website.id}", website_text, website_metadata)
-                
-        except Exception as e:
-            print(f"Error initializing search index: {e}")
     
     def bm25_search(self, query: str, limit: int = 10, metadata_filters: Optional[Dict[str, Any]] = None, metadata_weights: Optional[Dict[str, float]] = None) -> List[Dict[str, Any]]:
         """Perform BM25 search on indexed content with optional metadata filtering and reranking."""

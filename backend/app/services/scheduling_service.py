@@ -5,26 +5,30 @@ Handles scheduled scraping of websites with incremental updates.
 Supports daily, weekly, monthly schedules with change detection.
 """
 
-import os
-import time
-import hashlib
-import tempfile
 from typing import Optional, Dict, Any, List
-from pathlib import Path
-from datetime import datetime, timedelta
-import requests
-import json
+from datetime import datetime, timedelta, timezone
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
-from apscheduler.triggers.date import DateTrigger
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.models.sql.website import Website, WebsiteStatus, DiscoveredFile, FileStatus, ScrapeSession, ScrapeSessionStatus
+from app.database import SessionLocal
+
+from app.models.sql.website import Website, WebsiteStatus, DiscoveredFile, ScrapeSession, ScrapeSessionStatus
 from app.services.website_crawler.crawler import WebsiteCrawler
-from app.core.config import settings
+
+
+def _now() -> datetime:
+    """Timezone-aware now.
+
+    The schedule columns are DateTime(timezone=True): a value read back from
+    Postgres is tz-aware, while datetime.now() is naive, and subtracting them
+    raises TypeError. Writing aware timestamps makes the comparison valid in
+    both directions.
+    """
+    return datetime.now(timezone.utc)
 
 
 class SchedulingService:
@@ -33,7 +37,11 @@ class SchedulingService:
     def __init__(self):
         self.scheduler = BackgroundScheduler()
         self.scheduler.start()
-        self.crawler = WebsiteCrawler()
+        # No shared crawler instance: WebsiteCrawler is bound to one base_url at
+        # construction, so a single instance cannot serve every site. The crawler
+        # is built per run in _run_scrape_session. Constructing it here without a
+        # URL raised TypeError on import, which took the whole API down because
+        # app.main imports the websites router that imports this module.
         self.max_concurrent_jobs = 3
         self.active_jobs = {}
         self.supported_frequencies = ['daily', 'weekly', 'monthly', 'hourly', 'manual']
@@ -66,7 +74,7 @@ class SchedulingService:
     
     def _calculate_next_scrape_time(self, frequency: str, last_scraped_at: Optional[datetime] = None) -> datetime:
         """Calculate next scrape time based on frequency"""
-        now = datetime.now()
+        now = _now()
         
         if not last_scraped_at:
             # If never scraped, start immediately
@@ -105,12 +113,15 @@ class SchedulingService:
     
     def _create_scrape_session(self, db: Session, website_id: int, is_scheduled: bool = True) -> ScrapeSession:
         """Create a new scrape session record"""
+        # ScrapeSession has no is_scheduled / session_type columns. The kind of run
+        # is recorded in session_name, which does exist, and started_at is left
+        # NULL until the scrape actually begins -- the model's own status enum
+        # already distinguishes PENDING from RUNNING, so stamping a start time at
+        # creation made an unstarted session look like it had begun.
         session = ScrapeSession(
             website_id=website_id,
             status=ScrapeSessionStatus.PENDING,
-            is_scheduled=is_scheduled,
-            started_at=datetime.now(),
-            session_type='SCHEDULED' if is_scheduled else 'MANUAL'
+            session_name='SCHEDULED' if is_scheduled else 'MANUAL',
         )
         db.add(session)
         db.commit()
@@ -153,8 +164,19 @@ class SchedulingService:
             'new_files': new_files
         }
     
-    async def _perform_scheduled_scrape(self, db: Session, website_id: int, session_id: int) -> Dict[str, Any]:
-        """Perform the actual scraping for a scheduled job"""
+    def _perform_scheduled_scrape(self, db: Session, website_id: int, session_id: int) -> Dict[str, Any]:
+        """Run one scrape against a caller-supplied session.
+
+        Synchronous, and takes an explicit session, because it is called two ways:
+        in-request from ``trigger_immediate_scrape`` (where the request's session is
+        correct and closed by the dependency), and from the scheduler through
+        ``_run_scheduled_scrape``, which supplies its own.
+
+        It is deliberately *not* a coroutine. APScheduler's BackgroundScheduler
+        cannot await one: calling an ``async def`` job returned a coroutine object
+        that nobody awaited, so a scheduled scrape did nothing at all and left a
+        "coroutine was never awaited" warning behind.
+        """
         try:
             # Get website
             website = db.query(Website).filter(Website.id == website_id).first()
@@ -176,16 +198,26 @@ class SchedulingService:
                 'same_domain_only': website.same_domain_only
             }
             
-            # Use the website crawler service
-            crawl_result = await self.crawler.crawl_website(
+            # Use the website crawler service. Built here, not in __init__: the
+            # crawler is bound to one site. ``crawl_website`` was never a method on
+            # WebsiteCrawler (it only ever had ``crawl()``), so this call site could
+            # not have run; it now drives the real API and normalises the dataclass
+            # to the dict shape the rest of this method expects.
+            crawler = WebsiteCrawler(
                 website.url,
-                crawl_config,
-                cf_config={
-                    'cfAccessClientId': website.cf_access_client_id,
-                    'cfAccessClientSecret': website.cf_access_client_secret,
-                    'cfTokenUrl': website.cf_token_url
-                } if website.cf_access_client_id else None
+                max_pages=crawl_config['max_pages'],
+                max_depth=crawl_config['max_depth'],
+                respect_robots=crawl_config['respect_robots'],
+                crawl_delay=crawl_config['crawl_delay'],
+                same_domain_only=crawl_config['same_domain_only'],
             )
+            crawl_result_obj = crawler.crawl()
+            crawl_result = {
+                "status": crawl_result_obj.status,
+                "discovered_files": crawl_result_obj.discovered_files,
+                "discovered_urls": crawl_result_obj.discovered_urls,
+                "errors": crawl_result_obj.errors,
+            }
             
             # Detect changes
             change_detection = self._detect_changes(db, website_id, crawl_result.get('discovered_files', []))
@@ -193,15 +225,18 @@ class SchedulingService:
             # Update session with results
             if session:
                 session.status = ScrapeSessionStatus.COMPLETED
-                session.completed_at = datetime.now()
+                session.completed_at = _now()
                 session.files_discovered = len(crawl_result.get('discovered_files', []))
-                session.files_new = change_detection['new_files_count']
-                session.error_message = None
+                # files_selected is the column that exists; "new files" is what this
+                # run selected for ingestion. There is no files_new column, so the
+                # assignment raised AttributeError on every completed scrape.
+                session.files_selected = change_detection['new_files_count']
+                session.errors = None
                 db.commit()
             
             # Update website statistics
             website.total_files_discovered += change_detection['new_files_count']
-            website.last_scraped_at = datetime.now()
+            website.last_scraped_at = _now()
             db.commit()
             
             # Calculate next scrape time
@@ -223,8 +258,8 @@ class SchedulingService:
             session = db.query(ScrapeSession).filter(ScrapeSession.id == session_id).first()
             if session:
                 session.status = ScrapeSessionStatus.FAILED
-                session.error_message = str(e)
-                session.completed_at = datetime.now()
+                session.errors = str(e)
+                session.completed_at = _now()
                 db.commit()
             
             raise HTTPException(
@@ -234,8 +269,47 @@ class SchedulingService:
         
         finally:
             # Remove from active jobs
-            if website_id in self.active_jobs:
-                del self.active_jobs[website_id]
+            self.active_jobs.pop(website_id, None)
+
+    def _run_scheduled_scrape(self, website_id: int, session_id: int) -> Optional[Dict[str, Any]]:
+        """Scheduler entry point: open a session, scrape, close it.
+
+        This is the fix for the locking bug. ``schedule_website`` used to pass the
+        request's ``Session`` into ``add_job(args=[db, ...])``. APScheduler keeps
+        that job object alive indefinitely, so the session was never closed and sat
+        ``idle in transaction`` holding locks on ``websites`` -- measured
+        2026-12-08: two such connections blocked a TRUNCATE for over two minutes,
+        and would equally block a migration or an ALTER TABLE.
+
+        A background job outlives the request that scheduled it, so it must own its
+        connection. The session is opened here and closed by the context manager as
+        soon as the run finishes.
+        """
+        with SessionLocal() as db:
+            try:
+                return self._perform_scheduled_scrape(db, website_id, session_id)
+            except HTTPException as exc:
+                # The session/website rows are already updated to FAILED inside
+                # _perform_scheduled_scrape; there is no request to answer, so the
+                # failure is logged rather than raised into the scheduler thread.
+                import logging
+
+                logging.getLogger(__name__).error(
+                    "scheduled scrape failed for website %s (session %s): %s",
+                    website_id,
+                    session_id,
+                    exc.detail,
+                )
+                return None
+            except Exception:
+                import logging
+
+                logging.getLogger(__name__).exception(
+                    "scheduled scrape crashed for website %s (session %s)",
+                    website_id,
+                    session_id,
+                )
+                return None
     
     def schedule_website(self, db: Session, website_id: int) -> Dict[str, Any]:
         """Schedule a website for regular scraping"""
@@ -266,13 +340,20 @@ class SchedulingService:
         trigger = self._get_interval_trigger(website.scrape_frequency)
         
         self.scheduler.add_job(
-            self._perform_scheduled_scrape,
+            self._run_scheduled_scrape,
             trigger=trigger,
-            args=[db, website_id, session.id],
+            # Ids only. The session and the db handle belong to the request, and
+            # APScheduler outlives it -- see _run_scheduled_scrape.
+            args=[website_id, session.id],
             id=job_id,
             replace_existing=True,
-            max_instances=1
+            max_instances=1,
+            # Honour the calculated first run instead of waiting a whole interval.
+            # An interval trigger's first fire is otherwise now+interval, so a daily
+            # job scheduled "for 00:05" would not scrape for 24 hours.
+            next_run_time=next_scrape_time,
         )
+        self.active_jobs[website_id] = job_id
         
         return {
             'success': True,
@@ -314,6 +395,9 @@ class SchedulingService:
         
         if self.scheduler.get_job(job_id):
             self.scheduler.remove_job(job_id)
+            # active_jobs mirrors the live scheduler; leaving the id behind makes
+            # get_scheduling_stats report a job that no longer exists.
+            self.active_jobs.pop(website_id, None)
             return {'success': True, 'message': 'Schedule cancelled'}
         else:
             return {'success': True, 'message': 'No active schedule found'}
@@ -374,13 +458,22 @@ class SchedulingService:
             Website.scrape_frequency != None
         ).count()
         
-        active_sessions = db.query(ScrapeSession).filter(
-            ScrapeSession.is_scheduled == True,
+        # ScrapeSession has no is_scheduled column. "Scheduled" is a property of the
+        # website (scrape_frequency), not of the session, so the previous filter
+        # referenced an attribute that never existed and answered 500. The join
+        # below expresses the original intent against columns that are real.
+        scheduled_sessions = db.query(ScrapeSession).join(
+            Website, ScrapeSession.website_id == Website.id
+        ).filter(
+            Website.scrape_frequency != 'manual',
+            Website.scrape_frequency.isnot(None),
+        )
+
+        active_sessions = scheduled_sessions.filter(
             ScrapeSession.status.in_([ScrapeSessionStatus.PENDING, ScrapeSessionStatus.RUNNING])
         ).count()
-        
-        completed_sessions = db.query(ScrapeSession).filter(
-            ScrapeSession.is_scheduled == True,
+
+        completed_sessions = scheduled_sessions.filter(
             ScrapeSession.status == ScrapeSessionStatus.COMPLETED
         ).count()
         

@@ -7,7 +7,6 @@ Supports Cloudflare authentication to bypass robots.txt prevention.
 import re
 import time
 import requests
-import json
 from typing import Dict, Any, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlparse, urlunparse
 from collections import deque
@@ -231,7 +230,7 @@ class WebsiteCrawler:
                 # Log error but continue without Cloudflare auth
                 return None
                 
-        except Exception as e:
+        except Exception:  # noqa: BLE001 - Cloudflare auth is optional
             # Log error but continue without Cloudflare auth
             return None
     
@@ -584,7 +583,7 @@ class WebsiteCrawler:
                 if normalized:
                     links.add(normalized)
                     
-        except Exception as e:
+        except Exception:  # noqa: BLE001 - one bad link must not abort the page
             # Log error but continue
             pass
         

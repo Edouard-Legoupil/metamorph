@@ -1,7 +1,6 @@
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Dict, List, Set
-import uuid
 
 CONFIG = {
     "COMMUNITY_TRUST_THRESHOLD": 3,
@@ -67,7 +66,7 @@ class BlockTrust:
     def no_reads_check(self):
         # If no reads in 6 months, flag for review
         # (assuming _reads stores most recent 24h per user)
-        now = datetime.utcnow()
+        _now = datetime.utcnow()
         # Pseudo logic for last read timestamps per user
         # If required, would add actual timestamps here
         if len(self._reads) == 0:  # no reads ever

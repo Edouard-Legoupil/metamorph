@@ -1,6 +1,5 @@
 from .triplet_schema import (
     Triplet,
-    validate_triplet,
     resolve_entity,
     create_pending_entity,
 )

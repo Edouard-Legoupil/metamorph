@@ -47,7 +47,7 @@ def determine_tier(
     if not triplet["subject"].get("id") or not triplet["object"].get("id"):
         return ("🔴 HUMAN_ESCALATION", {"tier": 1, "reason": "new_entity"})
     # 3. Confidence
-    conf = calculate_aggregate_confidence(triplet, entity_resolution_confidence)
+    _conf = calculate_aggregate_confidence(triplet, entity_resolution_confidence)
     triplet_conf = triplet["metadata"].get("extraction_confidence", 0.0)
     if triplet_conf >= 0.95:
         if triplet["subject"].get("id") and triplet["object"].get("id"):

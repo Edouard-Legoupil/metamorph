@@ -1,5 +1,5 @@
 from typing import List
-from scraper.cache import CacheEntry, RawCache
+from scraper.cache import CacheEntry
 from scraper.config import SourceConfig
 from selectolax.parser import HTMLParser
 import asyncio
