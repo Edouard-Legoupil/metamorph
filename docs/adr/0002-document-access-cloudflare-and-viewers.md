@@ -87,3 +87,41 @@ cannot distinguish from a document with no content. Proposal-drafter resolves th
   "Cloudflare Access (deployment credential)" rather than "not configured".
 - The discovery report carries `credential_source`, so a run that finds nothing
   says whether a credential was even in play.
+
+---
+
+## Verification (2026-12-10)
+
+**Live, no credential configured** — `discovery.discover("https://www.unhcr.org/evaluation")`:
+
+```
+seed_status: 403
+block: {"kind": "challenge",
+        "reason": "HTTP 403: Cloudflare bot challenge (cf-mitigated: challenge)",
+        "remedy": "A bot challenge is solved by a browser, not by a credential..."}
+viewer_unwrapped: 0
+```
+
+**Live, viewer resolution** — the stock PDF.js viewer URL
+`https://mozilla.github.io/pdf.js/web/viewer.html?file=compressed.tracemonkey-pldi-09.pdf`
+resolved to `.../web/compressed.tracemonkey-pldi-09.pdf` and fetched as
+`application/pdf`, 1 016 315 bytes, `%PDF-` magic.
+
+**End-to-end credential path, against a simulated Access application** (a local
+server that answers 403 unless both service-token headers are present; no real
+Cloudflare credential exists in this deployment):
+
+| | resolved source | crawl `auth` | block | candidates |
+|---|---|---|---|---|
+| without a credential | `None` | `None` | `access` — "Configure the site's Cloudflare Access service token" | 0 |
+| with `cfAccessClientId` / `cfAccessClientSecret` set | `deployment` | `service token` | `None` | 2 (page + PDF) |
+
+**Site payload against the real database** — with a deployment credential set in
+the environment, every bare reference site reports
+`cloudflare_source=deployment, cloudflare_effective=true` while
+`has_cloudflare_credentials` stays `false` (the site row itself carries no
+secret). Without one, all three report `source=None, effective=false`.
+
+What is *not* proven: the credential against a real Cloudflare Access policy,
+because this deployment has none configured, and any bot challenge, which no
+credential can solve.
