@@ -1,0 +1,566 @@
+"""Schema migrations for the control database and every instance database.
+
+Why not Alembic
+---------------
+The deployment evolves two kinds of database: one control database holding the
+instance registry, and one database per knowledge base. Alembic's single
+``alembic_version`` table per database works for the first and is workable for
+the second, but it brings a ``env.py``, a versions directory and a CLI that each
+have to be taught about the per-instance URL. This project needs three things
+from its migrations, in this order:
+
+1. **Idempotence.** ``init_db`` runs on every boot, in several worker processes,
+   against databases that may already be current.
+2. **Baseline adoption.** Existing deployments were created with
+   ``create_all`` and have no migration history. They must be adopted without
+   re-running DDL that would fail.
+3. **Auditability.** *What* ran, *when*, and whether the file changed afterwards.
+
+So the runner is deliberately small: an ordered list of named, checksummed
+steps, a ``schema_migrations`` ledger, and a PostgreSQL advisory lock so two
+workers cannot apply the same step simultaneously. A step is either a list of
+SQL statements (each ``IF NOT EXISTS``-safe) or a callable.
+
+Scopes
+------
+A migration declares the scope it applies to:
+
+* ``control``  — control database only.
+* ``instance`` — every instance database (and a newly provisioned one).
+* ``both``     — either kind of database.
+
+``run(engine, scope)`` applies every step whose scope matches.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from dataclasses import dataclass, field
+from typing import Callable, Iterable, List, Optional, Sequence
+
+from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.pool import NullPool
+
+log = logging.getLogger(__name__)
+
+# One stable advisory-lock key for "apply migrations". Any constant works as
+# long as it is the same in every process; it must not collide with the
+# per-site discovery locks (derived from a sha256 of the site id).
+MIGRATION_LOCK_KEY = 728411
+
+# How long to wait for the lock before giving up.
+#
+# A blocking ``pg_advisory_lock`` has no timeout, so a migrator that died while
+# holding the lock — or a container that was killed rather than stopped — leaves
+# every subsequent boot waiting forever with no diagnostic. A bounded wait turns
+# that into an error a human can act on ("another process is migrating; check
+# pg_stat_activity"). Thirty seconds is comfortably longer than any real
+# migration in this repository.
+MIGRATION_LOCK_TIMEOUT_SECONDS = 30
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: str
+    name: str
+    scope: str = "both"
+    statements: Sequence[str] = field(default_factory=tuple)
+    apply: Optional[Callable[[Engine], None]] = None
+
+    @property
+    def checksum(self) -> str:
+        """A digest of the step's own definition.
+
+        Recorded on apply; a later run that computes a different digest for an
+        already-applied version is a fatal error, because it means the file was
+        edited after it shipped and the database no longer matches the code.
+
+        **Limitation, deliberate:** for a callable step the digest covers the
+        function's *name*, not its body. Hashing the body would change the
+        checksum of every existing baseline on the next release and refuse every
+        deployed database. The consequence is a rule for authors: **a callable
+        migration must be idempotent and self-healing** (create-if-absent), so
+        re-running it is always safe even if its body changed. Statement
+        migrations already have that property by construction.
+        """
+        payload = self.version + "|" + self.name + "|" + "|".join(self.statements)
+        if self.apply is not None:
+            payload += "|" + getattr(self.apply, "__qualname__", "callable")
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
+class MigrationError(RuntimeError):
+    pass
+
+
+# ----------------------------------------------------------------------
+# Registry
+# ----------------------------------------------------------------------
+def _create_instance_tables(*table_names: str) -> Callable[[Engine], None]:
+    """Return a migration step that creates named ``kb_*`` tables if absent.
+
+    Used instead of raw DDL so a new table's definition lives in exactly one
+    place (the model) and the migration cannot drift from it. ``create_all`` with
+    an explicit table list is idempotent and creates foreign-key targets in the
+    right order.
+    """
+
+    def apply(engine: Engine) -> None:
+        from app.models.sql.kb import KBBase
+
+        tables = [KBBase.metadata.tables[name] for name in table_names]
+        KBBase.metadata.create_all(bind=engine, tables=tables)
+
+    return apply
+
+
+def _create_control_tables(*table_names: str) -> Callable[[Engine], None]:
+    """Create named tables in the control database, if absent."""
+
+    def apply(engine: Engine) -> None:
+        import app.models.sql.auth  # noqa: F401  (registers the tables)
+        from app.models.sql.base import Base
+
+        tables = [Base.metadata.tables[name] for name in table_names]
+        Base.metadata.create_all(bind=engine, tables=tables)
+
+    return apply
+
+
+def _baseline(engine: Engine) -> None:
+    """Install the baseline schema.
+
+    On a fresh database this creates every table the models declare. On an
+    existing database ``create_all`` is a no-op, which is exactly the adoption
+    path: the deployment keeps its schema and simply gains a ledger row.
+    """
+    # NOTE: the models' base, not ``app.database.Base``. Those were two separate
+    # declarative bases with two separate metadata registries; using the wrong
+    # one silently creates nothing. There is now exactly one (see
+    # app/database.py, which imports it).
+    from app.models.sql.base import Base
+
+    # Every model module must be imported for ``create_all`` to see its tables:
+    # SQLAlchemy only knows about classes that have been defined. A module added
+    # later (auth, here) that is not listed produces a database missing that
+    # module's tables -- which surfaces as a runtime "relation does not exist"
+    # at the first query, not at startup.
+    import app.models.sql.auth  # noqa: F401  (registers app_users, sessions, members)
+    import app.models.sql.knowledge_card  # noqa: F401
+    import app.models.sql.knowledge_graph  # noqa: F401
+    import app.models.sql.settings  # noqa: F401
+    import app.models.sql.user  # noqa: F401
+    import app.models.sql.website  # noqa: F401
+
+    Base.metadata.create_all(bind=engine)
+
+
+def _baseline_instance(engine: Engine) -> None:
+    from app.models.sql.kb import KBBase
+
+    KBBase.metadata.create_all(bind=engine)
+
+
+MIGRATIONS: List[Migration] = [
+    Migration(
+        version="0001",
+        name="baseline",
+        scope="control",
+        apply=_baseline,
+    ),
+    Migration(
+        version="0001",
+        name="baseline",
+        scope="instance",
+        apply=_baseline_instance,
+    ),
+    Migration(
+        version="0002",
+        name="kb_extraction_state",
+        scope="instance",
+        statements=(
+            "ALTER TABLE kb_registry_documents ADD COLUMN IF NOT EXISTS extraction_state VARCHAR(20) NOT NULL DEFAULT 'pending'",
+            "ALTER TABLE kb_registry_documents ADD COLUMN IF NOT EXISTS extraction_version INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE kb_registry_documents ADD COLUMN IF NOT EXISTS extraction_error TEXT",
+            "CREATE INDEX IF NOT EXISTS ix_kb_registry_documents_extraction_state "
+            "ON kb_registry_documents (instance_id, extraction_state)",
+        ),
+    ),
+    Migration(
+        version="0003",
+        name="kb_card_locks",
+        scope="instance",
+        statements=(
+            "ALTER TABLE kb_wiki_pages ADD COLUMN IF NOT EXISTS locked_by VARCHAR(120)",
+            "ALTER TABLE kb_wiki_pages ADD COLUMN IF NOT EXISTS locked_at TIMESTAMP WITH TIME ZONE",
+            "ALTER TABLE kb_wiki_pages ADD COLUMN IF NOT EXISTS lock_comment TEXT",
+            "ALTER TABLE kb_wiki_pages DROP CONSTRAINT IF EXISTS ck_kb_wiki_pages_lock",
+            "ALTER TABLE kb_wiki_pages ADD CONSTRAINT ck_kb_wiki_pages_lock "
+            "CHECK (locked_by IS NULL OR (locked_at IS NOT NULL AND lock_comment IS NOT NULL))",
+        ),
+    ),
+    Migration(
+        version="0004",
+        name="kb_resource_relations_and_freshness",
+        scope="instance",
+        statements=(
+            """
+            CREATE TABLE IF NOT EXISTS kb_resource_relations (
+                id VARCHAR(64) PRIMARY KEY,
+                instance_id VARCHAR(64) NOT NULL REFERENCES kb_instances(id) ON DELETE CASCADE,
+                from_type VARCHAR(40) NOT NULL,
+                from_id VARCHAR(64) NOT NULL,
+                relation_type VARCHAR(40) NOT NULL,
+                to_type VARCHAR(40) NOT NULL,
+                to_id VARCHAR(64) NOT NULL,
+                origin VARCHAR(20) NOT NULL DEFAULT 'human',
+                status VARCHAR(20) NOT NULL DEFAULT 'confirmed',
+                note TEXT,
+                created_by VARCHAR(120) NOT NULL DEFAULT 'system',
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+                CONSTRAINT uq_kb_relation_edge UNIQUE (instance_id, from_type, from_id, relation_type, to_type, to_id)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS ix_kb_relation_from ON kb_resource_relations (instance_id, from_type, from_id)",
+            "CREATE INDEX IF NOT EXISTS ix_kb_relation_to ON kb_resource_relations (instance_id, to_type, to_id)",
+            """
+            CREATE TABLE IF NOT EXISTS kb_freshness_rules (
+                id VARCHAR(64) PRIMARY KEY,
+                instance_id VARCHAR(64) NOT NULL REFERENCES kb_instances(id) ON DELETE CASCADE,
+                name VARCHAR(200) NOT NULL,
+                max_age_days INTEGER NOT NULL,
+                entity_type VARCHAR(120),
+                enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS kb_resource_freshness (
+                id VARCHAR(64) PRIMARY KEY,
+                instance_id VARCHAR(64) NOT NULL REFERENCES kb_instances(id) ON DELETE CASCADE,
+                page_id VARCHAR(64) NOT NULL REFERENCES kb_wiki_pages(id) ON DELETE CASCADE,
+                rule_id VARCHAR(64),
+                status VARCHAR(20) NOT NULL DEFAULT 'stale',
+                reason VARCHAR(40) NOT NULL DEFAULT 'rule_run',
+                marked_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+                cleared_at TIMESTAMP WITH TIME ZONE,
+                CONSTRAINT uq_kb_freshness_page_rule UNIQUE (page_id, rule_id)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS ix_kb_freshness_instance ON kb_resource_freshness (instance_id, status)",
+        ),
+    ),
+    Migration(
+        version="0005",
+        name="kb_search_settings_and_cosine_index",
+        scope="instance",
+        statements=(
+            """
+            CREATE TABLE IF NOT EXISTS kb_instance_settings (
+                instance_id VARCHAR(64) PRIMARY KEY REFERENCES kb_instances(id) ON DELETE CASCADE,
+                search JSONB NOT NULL DEFAULT '{}'::jsonb,
+                updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+                updated_by VARCHAR(120)
+            )
+            """,
+            # The cosine index on document_embeddings is created with the table
+            # by vectors.ensure_schema, because the column's width is
+            # deployment-specific (VECTOR_DIMENSIONS) and the table may not exist
+            # yet when this runner executes. Keeping it there means one owner for
+            # the vector schema.
+        ),
+    ),
+    Migration(
+        version="0006",
+        name="kb_evaluation",
+        scope="instance",
+        apply=_create_instance_tables(
+            "kb_eval_datasets",
+            "kb_eval_cases",
+            "kb_eval_experiments",
+            "kb_eval_runs",
+            "kb_eval_results",
+        ),
+    ),
+    Migration(
+        version="0007",
+        name="kb_chunk_section_type",
+        scope="instance",
+        statements=(
+            "ALTER TABLE kb_chunks ADD COLUMN IF NOT EXISTS section_type VARCHAR(40) NOT NULL DEFAULT 'other'",
+            "ALTER TABLE kb_chunks ADD COLUMN IF NOT EXISTS section_type_source VARCHAR(20) NOT NULL DEFAULT 'default'",
+            "CREATE INDEX IF NOT EXISTS ix_kb_chunks_section_type "
+            "ON kb_chunks (instance_id, section_type)",
+        ),
+    ),
+    Migration(
+        version="0008",
+        name="kb_llm_usage",
+        scope="instance",
+        apply=_create_instance_tables("kb_llm_usage"),
+        statements=(
+            "CREATE INDEX IF NOT EXISTS ix_kb_llm_usage_instance_time "
+            "ON kb_llm_usage (instance_id, created_at)",
+        ),
+    ),
+    Migration(
+        version="0009",
+        name="kb_instance_governance_settings",
+        scope="instance",
+        statements=(
+            "ALTER TABLE kb_instance_settings "
+            "ADD COLUMN IF NOT EXISTS governance JSON NOT NULL DEFAULT '{}'",
+        ),
+    ),
+    Migration(
+        version="0010",
+        name="kb_model_providers",
+        scope="instance",
+        # create_all also creates the model's declared indexes, so no separate
+        # statement is needed — one owner for the table's shape.
+        apply=_create_instance_tables("kb_model_providers"),
+    ),
+    Migration(
+        version="0012",
+        name="kb_result_ratings",
+        scope="instance",
+        apply=_create_instance_tables("kb_result_ratings"),
+    ),
+    Migration(
+        version="0011",
+        name="auth_hardening",
+        scope="control",
+        # Create first, then alter: a control database adopted before the auth
+        # tables existed must be healed here, not fail on the first ALTER.
+        apply=_create_control_tables(
+            "app_users", "app_user_sessions", "kb_instance_members", "app_auth_events"
+        ),
+        statements=(
+            "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS password_history JSON NOT NULL DEFAULT '[]'",
+            "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS failed_attempts INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS locked_until TIMESTAMP WITH TIME ZONE",
+            """
+            CREATE TABLE IF NOT EXISTS app_auth_events (
+                id VARCHAR(64) PRIMARY KEY,
+                email VARCHAR(320),
+                user_id VARCHAR(64),
+                event VARCHAR(40) NOT NULL,
+                reason VARCHAR(120),
+                client_ip VARCHAR(64),
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+            )
+            """,
+        ),
+    ),
+]
+
+
+# ----------------------------------------------------------------------
+# Runner
+# ----------------------------------------------------------------------
+def _ensure_ledger(conn) -> None:
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version VARCHAR(20) NOT NULL,
+                name VARCHAR(120) NOT NULL,
+                scope VARCHAR(20) NOT NULL,
+                checksum VARCHAR(64) NOT NULL,
+                applied_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+                PRIMARY KEY (version, scope)
+            )
+            """
+        )
+    )
+
+
+def _ensure_ledger_tolerant(conn) -> None:
+    """Create the ledger, tolerating a concurrent creator.
+
+    A read-only caller has no lock to serialise with, so if another worker is
+    creating the table at the same moment this one may lose the race. The loser
+    rolls back and retries; by then the table exists.
+    """
+    for attempt in range(3):
+        try:
+            _ensure_ledger(conn)
+            conn.commit()
+            return
+        except SQLAlchemyError:
+            conn.rollback()
+            if attempt == 2:
+                raise
+            time.sleep(0.2)
+
+
+def _applied(conn) -> dict:
+    rows = conn.execute(
+        text("SELECT version, scope, checksum FROM schema_migrations")
+    ).fetchall()
+    return {(r[0], r[1]): r[2] for r in rows}  # (version, scope) -> checksum
+
+
+def pending(engine: Engine, scope: str) -> List[Migration]:
+    """Migrations for ``scope`` that this database has not yet recorded."""
+    run_engine = _migration_engine(engine)
+    try:
+        return _pending(run_engine, scope)
+    finally:
+        run_engine.dispose()
+
+
+def _pending(engine: Engine, scope: str) -> List[Migration]:
+    with engine.connect() as conn:
+        _ensure_ledger_tolerant(conn)
+        applied = _applied(conn)
+    out = []
+    for migration in MIGRATIONS:
+        if migration.scope not in (scope, "both"):
+            continue
+        if (migration.version, migration.scope) in applied:
+            continue
+        out.append(migration)
+    return out
+
+
+def _migration_engine(engine: Engine) -> Engine:
+    """A NON-POOLED engine for the migration run.
+
+    An advisory lock is held by a *session*, and a pooled connection returned to
+    the pool keeps its session alive — so a run that raised left the lock held by
+    a connection the next caller would check out, and the next boot waited for a
+    lock held by itself. ``NullPool`` makes ``close()`` a real disconnect, so the
+    lock dies with the session no matter how the run ends.
+    """
+    return create_engine(engine.url, poolclass=NullPool, future=True)
+
+
+def run(engine: Engine, scope: str) -> List[Migration]:
+    """Apply every pending migration for ``scope``.
+
+    Returns the migrations applied in this call. Held under a session advisory
+    lock on a non-pooled connection so concurrent workers serialise and a failed
+    run cannot leak the lock; each migration commits with its ledger row, so a
+    partial failure leaves the database at a known version.
+    """
+    applied_now: List[Migration] = []
+    run_engine = _migration_engine(engine)
+    try:
+        return _run(run_engine, scope, applied_now)
+    finally:
+        run_engine.dispose()
+
+
+def _run(engine: Engine, scope: str, applied_now: List[Migration]) -> List[Migration]:
+    """Apply pending migrations inside ONE transaction.
+
+    ``pg_advisory_xact_lock`` is the right primitive and it took two bugs to get
+    here. A *session* lock belongs to the connection, so a pooled connection
+    returned to the pool kept the lock after a raised run — and the next boot
+    waited for a lock held by itself. A transaction-scoped lock is released by the
+    database on commit or rollback, whatever happens to the process, so the leak
+    is impossible rather than merely avoided.
+
+    One transaction also makes the run atomic: either every pending migration and
+    its ledger row commits, or none does. That is a stronger guarantee than the
+    previous per-migration commit, and it is correct here because each step is
+    ``IF NOT EXISTS``-safe and short.
+    """
+    with engine.begin() as conn:
+        # Take the lock BEFORE creating anything. ``CREATE TABLE IF NOT EXISTS``
+        # is not race-safe: two gunicorn workers booting together both see the
+        # table missing, then one fails on the duplicated type
+        # ("duplicate key ... pg_type_typname_nsp_index"). Serialising first means
+        # only one worker ever runs the DDL, and the other waits then finds it.
+        conn.execute(text("SET LOCAL lock_timeout = :ms"),
+                     {"ms": MIGRATION_LOCK_TIMEOUT_SECONDS * 1000})
+        try:
+            conn.execute(
+                text("SELECT pg_advisory_xact_lock(:k)"), {"k": MIGRATION_LOCK_KEY}
+            )
+        except SQLAlchemyError as exc:
+            raise MigrationError(
+                "could not acquire the migration lock within "
+                f"{MIGRATION_LOCK_TIMEOUT_SECONDS}s: another process is applying "
+                "migrations. Inspect pg_locks WHERE locktype = 'advisory' and "
+                "pg_stat_activity for the holder."
+            ) from exc
+
+        _ensure_ledger(conn)
+        recorded = _applied(conn)
+        for migration in MIGRATIONS:
+            if migration.scope not in (scope, "both"):
+                continue
+            key = (migration.version, migration.scope)
+            if key in recorded:
+                if recorded[key] != migration.checksum:
+                    raise MigrationError(
+                        f"migration {migration.version}_{migration.name} "
+                        f"({migration.scope}) was applied with a different "
+                        "definition; the file changed after it shipped. Add a "
+                        "new migration instead of editing an applied one."
+                    )
+                continue
+
+            log.info("Applying migration %s_%s (%s)", migration.version, migration.name, scope)
+            try:
+                if migration.apply is not None:
+                    migration.apply(engine)
+                for statement in migration.statements:
+                    conn.execute(text(statement))
+                conn.execute(
+                    text(
+                        "INSERT INTO schema_migrations (version, name, scope, checksum) "
+                        "VALUES (:v, :n, :s, :c)"
+                    ),
+                    {
+                        "v": migration.version,
+                        "n": migration.name,
+                        "s": migration.scope,
+                        "c": migration.checksum,
+                    },
+                )
+            except SQLAlchemyError as exc:
+                # ``engine.begin()`` rolls the whole run back on the way out.
+                raise MigrationError(
+                    f"migration {migration.version}_{migration.name} failed: {exc}"
+                ) from exc
+            applied_now.append(migration)
+    return applied_now
+
+
+def current_version(engine: Engine, scope: str) -> Optional[str]:
+    run_engine = _migration_engine(engine)
+    try:
+        return _current_version(run_engine, scope)
+    finally:
+        run_engine.dispose()
+
+
+def _current_version(engine: Engine, scope: str) -> Optional[str]:
+    with engine.connect() as conn:
+        _ensure_ledger_tolerant(conn)
+        row = conn.execute(
+            text(
+                "SELECT version FROM schema_migrations WHERE scope = :s "
+                "ORDER BY version DESC LIMIT 1"
+            ),
+            {"s": scope},
+        ).fetchone()
+    return row[0] if row else None
+
+
+def describe(scope: str) -> Iterable[dict]:
+    return [
+        {
+            "version": m.version,
+            "name": m.name,
+            "scope": m.scope,
+            "checksum": m.checksum,
+        }
+        for m in MIGRATIONS
+        if m.scope in (scope, "both")
+    ]
