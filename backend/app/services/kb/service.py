@@ -1630,6 +1630,13 @@ def discover_site(
     site = db.get(KBReferenceSite, site_id)
     if site is None or site.instance_id != instance.id:
         raise KeyError("Reference site not found")
+    if site.url.startswith("upload:"):
+        # An upload batch has no URL to crawl. Saying so is better than handing
+        # `upload:partner-evaluations` to an HTTP client and reporting a DNS
+        # failure as though the site were unreachable.
+        raise ValueError(
+            "This source holds uploaded files, not a website; there is nothing to crawl"
+        )
 
     report: Dict[str, Any] = {}
     started = time.monotonic()
@@ -1834,12 +1841,24 @@ def list_documents(
     instance_id: str,
     *,
     status: Optional[str] = None,
+    site_id: Optional[str] = None,
     include_content: bool = False,
     limit: int = 200,
 ) -> List[Dict[str, Any]]:
+    """Documents in one instance, optionally filtered.
+
+    ``site_id`` is how a curator answers "what did this source give us?" — asked
+    with an explicit sentinel, because "no filter" and "the null source" are
+    different questions and a missing parameter would answer the second one.
+    """
     query = db.query(KBRegistryDocument).filter(KBRegistryDocument.instance_id == instance_id)
     if status:
         query = query.filter(KBRegistryDocument.status == status)
+    if site_id:
+        if site_id == "none":
+            query = query.filter(KBRegistryDocument.site_id.is_(None))
+        else:
+            query = query.filter(KBRegistryDocument.site_id == site_id)
     rows = query.order_by(KBRegistryDocument.discovered_at.desc()).limit(limit).all()
     return [row.as_dict(include_content=include_content) for row in rows]
 

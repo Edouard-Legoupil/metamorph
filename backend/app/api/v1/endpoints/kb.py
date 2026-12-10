@@ -13,13 +13,14 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 
 from app.core import authz as authz_module
 from app.core.security import get_api_key, get_principal, require_permission
 from app.services.kb import (
     corrections,
+    uploads,
     discovery_jobs,
     eval_seed,
     evaluation,
@@ -627,6 +628,22 @@ def discover_site(
     run row. ``candidates`` in the body is the deterministic path used by the demo
     and tests, which still executes inline because it is instant.
     """
+    # An upload source holds files, not a website. Refusing here rather than in
+    # the worker means the curator gets the reason immediately instead of a run
+    # that fails a minute later.
+    with instance_session(instance_id) as (local, db):
+        site = db.get(service.KBReferenceSite, site_id)
+        if site is None or site.instance_id != local.id:
+            raise HTTPException(status_code=404, detail="Reference site not found")
+        if site.url.startswith("upload:"):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "This source holds uploaded files, not a website; there is "
+                    "nothing to crawl. Upload more files instead."
+                ),
+            )
+
     if payload and payload.candidates:
         with instance_session(instance_id) as (local, db):
             return _call(
@@ -680,13 +697,18 @@ def list_discovery_runs(
 def list_documents(
     instance_id: str,
     status: Optional[str] = None,
+    site_id: Optional[str] = Query(
+        default=None,
+        description="Filter by source. Use 'none' for documents with no source.",
+    ),
     include_content: bool = False,
     api_key: str = Depends(get_api_key),
 ) -> Dict[str, Any]:
     with instance_session(instance_id) as (local, db):
         return {
             "documents": service.list_documents(
-                db, local.id, status=status, include_content=include_content
+                db, local.id, status=status, site_id=site_id,
+                include_content=include_content,
             )
         }
 
@@ -705,6 +727,56 @@ def bulk_document_decision(
             payload.document_ids,
             payload.decision,
             reason=payload.reason,
+            actor=api_key,
+        )
+
+
+@router.post("/instances/{instance_id}/documents/upload", status_code=201)
+def upload_documents(
+    instance_id: str,
+    files: List[UploadFile] = File(...),
+    source_name: Optional[str] = Form(default=None),
+    source_id: Optional[str] = Form(default=None),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Register uploaded files (or a zip of them) as candidates.
+
+    The alternative to declaring a source, for documents a curator already holds.
+    Files become candidates in one upload source, so the per-source filter shows
+    them beside crawled documents and they are reviewed the same way.
+
+    A zip is an untrusted archive: members are bounded in count and size, junk
+    entries are skipped, and nothing is written to disk — only the extracted text
+    is kept. A file whose text cannot be read is reported by name rather than
+    entering the registry empty.
+    """
+    payload: List[tuple[str, bytes]] = []
+    for upload in files:
+        # Read with a hard ceiling rather than trusting Content-Length. Starlette
+        # spools to disk above a threshold, so this is bounded by the request
+        # body limit the server enforces, and re-checked here.
+        data = upload.file.read(uploads.MAX_FILE_BYTES + 1)
+        if len(data) > uploads.MAX_FILE_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"{upload.filename} is larger than the "
+                    f"{uploads.MAX_FILE_BYTES // (1024 * 1024)} MB per-file limit"
+                ),
+            )
+        payload.append((upload.filename or "file", data))
+
+    if not payload:
+        raise HTTPException(status_code=400, detail="No files were supplied")
+
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            uploads.import_uploads,
+            db,
+            local,
+            payload,
+            source_name=source_name,
+            source_id=source_id,
             actor=api_key,
         )
 
