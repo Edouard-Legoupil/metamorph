@@ -1,25 +1,31 @@
 include .env
 
 up:
-	docker compose up --build
+	podman compose up --build
 
 down:
-	docker compose down
+	podman compose down
 
 logs:
-	docker compose logs -f
+	podman compose logs -f
 
 migrate:
-	cd backend && alembic upgrade head
+	podman compose exec backend python -m app.db.migrate upgrade
+
+migrate-status:
+	podman compose exec backend python -m app.db.migrate status
+
+migrate-list:
+	podman compose exec backend python -m app.db.migrate list
 
 shell-backend:
-	docker compose exec backend bash
+	podman compose exec backend bash
 
 shell-frontend:
-	docker compose exec frontend bash
+	podman compose exec frontend bash
 
 ps:
-	docker compose ps
+	podman compose ps
 
 restart:
-	docker compose restart
+	podman compose restart

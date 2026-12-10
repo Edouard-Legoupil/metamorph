@@ -218,3 +218,16 @@ originals/*
 metamoprh.zip
 .specify/sp
 .vibe/*
+
+# Local database dumps (scripts/backup_metamorph_db.sh)
+backups/
+
+# Per-instance MCP spec files are generated at runtime (port + database name).
+instances/*.env
+instances/*.tmp
+
+# Environment backups carry live credentials; a .bak must never be committed.
+.env.bak-*
+# Byte-identical duplicate of unhcr-knowledge-ontology.ttl (kept only as an
+# accidental export). The .ttl is the source of truth.
+docs/ontology/*.ttl.txt
