@@ -57,3 +57,25 @@ def test_invalid_yaml_is_reported(tmp_path, monkeypatch):
     p.write_text("sources: [unclosed", encoding="utf-8")
     monkeypatch.setenv("METAMORPH_SOURCE_REGISTRY", str(p))
     assert "invalid YAML" in registry.load()["_error"]
+
+
+def test_the_image_layout_does_not_crash_on_a_shallow_module_path():
+    """``/app/wiki/registry.py`` has only two parents.
+
+    Indexing ``parents[3]`` unconditionally raised ``IndexError`` at import, so
+    the container failed to start — a crash, not a missing registry. This pins
+    the guard without needing to build an image.
+    """
+    candidates = registry._candidates_for("/app/wiki/registry.py")
+    assert candidates, "a shallow path must still yield candidates"
+    assert any(str(c).endswith("registry/sources.yaml") for c in candidates)
+
+
+def test_the_checkout_layout_finds_the_repository_registry():
+    """``<repo>/mcp/wiki/registry.py`` — the layout CI runs."""
+    candidates = registry._candidates_for(
+        "/home/runner/work/metamorph/metamorph/mcp/wiki/registry.py"
+    )
+    assert "/home/runner/work/metamorph/metamorph/registry/sources.yaml" in [
+        str(c) for c in candidates
+    ]

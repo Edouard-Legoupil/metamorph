@@ -32,12 +32,26 @@ import yaml
 # test that points ``METAMORPH_SOURCE_REGISTRY`` at a temporary file, or an
 # operator who mounts a registry after start-up, must not be pinned to whatever
 # existed at import time.
-_CANDIDATES = (
-    Path(__file__).resolve().parents[1] / "registry" / "sources.yaml",
-    Path(__file__).resolve().parents[2] / "registry" / "sources.yaml",
-    Path(__file__).resolve().parents[3] / "registry" / "sources.yaml",
-    Path("/app/registry/sources.yaml"),
-)
+def _candidates_for(module_file: str) -> tuple:
+    """Registry paths to try, nearest parent first.
+
+    The parent index must be guarded: in the image the module is
+    ``/app/wiki/registry.py``, which has only two parents, so indexing
+    ``parents[3]`` raises ``IndexError`` at import time — a crash on start-up,
+    not a missing file. Taking this over a fixed tuple is what a test can pin.
+    """
+    base = Path(module_file).resolve()
+    found = []
+    for level in (1, 2, 3):
+        try:
+            found.append(base.parents[level] / "registry" / "sources.yaml")
+        except IndexError:
+            continue
+    found.append(Path("/app/registry/sources.yaml"))
+    return tuple(found)
+
+
+_CANDIDATES = _candidates_for(__file__)
 DEFAULT_PATH = _CANDIDATES[0]
 
 
