@@ -1,0 +1,75 @@
+# ADR-0002 — Reaching a protected document: service tokens, viewers, and block classification
+
+**Status:** accepted
+**Date:** 2026-12-10
+**Context:** proposing-drafter (`proposal_drafter/backend/utils/scraper.py`) reads
+UNHCR reports that sit behind Cloudflare. Metamorph has two scraping paths — the
+knowledge-base discovery crawler and the legacy website crawler — and they
+disagreed about how to authenticate.
+
+---
+
+## Decision
+
+1. **One implementation of the Cloudflare Access credential**:
+   `app/services/document_access.py`. Both crawlers call it.
+
+2. **A service token is presented as two headers**, `CF-Access-Client-Id` and
+   `CF-Access-Client-Secret`, on every request. No token exchange is involved in
+   that mechanism.
+
+3. **An OAuth2 bearer is minted only when the operator supplies a `token_url`.**
+   The endpoint belongs to the deployment's own Access domain
+   (`https://<team>.cloudflareaccess.com/...`), so there is no correct default and
+   none is invented.
+
+4. **A PDF.js viewer URL resolves to the document it displays**, before fetching.
+   The `file` parameter is decoded; an absolute value is used as-is; a relative
+   one resolves against the viewer page's own directory, which is how a browser
+   resolves it.
+
+5. **A block is classified, and the remedy follows from the classification**:
+   `challenge` (bot management — a browser, not a credential), `access` (a service
+   token), `throttled` (slow down). The crawler retries with a credential only for
+   `access`.
+
+---
+
+## Why
+
+Measured 2026-12-10: `curl https://www.unhcr.org/evaluation` returns
+
+```
+HTTP/2 403
+cf-mitigated: challenge
+server: cloudflare
+```
+
+A service token does **not** satisfy that. The previous discovery message —
+"the site is protected. Configure Cloudflare Access credentials" — sends an
+operator to fix something that cannot fix this, and the failure looks like an
+empty site rather than a refused one.
+
+The legacy crawler had a second, separate defect: it minted a bearer from a
+hardcoded global URL (`https://www.cloudflare.com/cdn-cgi/access/cfaccess`) and
+sent only `Authorization: Bearer`, so a *working* service token was never
+presented at all. Two paths, two wrong answers.
+
+The viewer problem is the same shape: `/media/123/pdf.js/web/viewer.html?file=/a.pdf`
+is a shell. Fetching it yields a toolbar and no report text, which the pipeline
+cannot distinguish from a document with no content. Proposal-drafter resolves the
+`file` parameter for this reason; Metamorph now does the same, in one place.
+
+## Consequences
+
+- A site behind an Access policy works once its service token is configured on
+  the reference site (both `kb_reference_sites` and `websites` already carry the
+  columns; only the application changed).
+- A site behind bot management still fails, but the run report says why and what
+  would help. That is a deliberate non-goal: solving a challenge needs a browser
+  and an arrangement with the publisher, not a crawler setting.
+- A viewer link and a direct link to the same report deduplicate to one document,
+  because both resolve to the same URL before entering the queue.
+- `CloudflareConfig.token_url` defaults to empty. Deployments that set it keep the
+  exchange, and the bearer is added *alongside* the service token rather than
+  instead of it.

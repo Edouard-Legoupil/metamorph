@@ -123,6 +123,71 @@ def test_cloudflare_headers_only_when_configured():
     assert empty == {}
 
 
+def test_both_crawlers_send_the_same_cloudflare_credential():
+    """One mechanism, two callers: the legacy website crawler must present the
+    service token exactly as the knowledge-base discovery path does."""
+    from app.services.website_crawler.crawler import CloudflareConfig, WebsiteCrawler
+
+    discovery_headers, _note = discovery.cloudflare_headers("id", "secret", None)
+    crawler = WebsiteCrawler(
+        base_url="https://example.org",
+        cloudflare=CloudflareConfig(
+            enabled=True, cf_access_client_id="id", cf_access_client_secret="secret"
+        ),
+    )
+    assert crawler._cloudflare_request_headers() == discovery_headers
+
+
+# ----------------------------------------------------------------------
+# PDF.js viewer pages
+# ----------------------------------------------------------------------
+def test_a_pdfjs_viewer_link_is_collected_as_its_document():
+    """www.unhcr.org serves reports through a viewer page. Collecting the viewer
+    gives the crawler an HTML shell with no report text in it."""
+    from app.services.kb import discovery as disc
+
+    html = (
+        '<html><body><a href="https://www.unhcr.org/media/1/pdf.js/web/viewer.html'
+        '?file=/sites/default/files/2024-05/report.pdf">Report</a></body></html>'
+    )
+    documents, pages, _ = disc.extract_targets(
+        html,
+        "https://www.unhcr.org/evaluation",
+        "https://www.unhcr.org/evaluation",
+        [],
+    )
+    assert documents == ["https://www.unhcr.org/sites/default/files/2024-05/report.pdf"]
+    assert pages == []
+
+
+def test_a_viewer_link_is_deduplicated_against_the_document_it_shows():
+    """The same report linked through the viewer and directly is one document."""
+    from app.services.kb import discovery as disc
+
+    html = (
+        '<html><body>'
+        '<a href="https://www.unhcr.org/media/1/pdf.js/web/viewer.html?file=/a.pdf">viewer</a>'
+        '<a href="https://www.unhcr.org/a.pdf">direct</a>'
+        '</body></html>'
+    )
+    documents, _pages, _ = disc.extract_targets(
+        html, "https://www.unhcr.org/x", "https://www.unhcr.org/x", []
+    )
+    assert documents == ["https://www.unhcr.org/a.pdf"]
+
+
+def test_a_download_endpoint_is_still_collected_unchanged():
+    """The `/download?file=` shape is a download endpoint, not a viewer: the
+    resolution must not rewrite it."""
+    from app.services.kb import discovery as disc
+
+    html = '<html><body><a href="/download?file=report.pdf">x</a></body></html>'
+    documents, _pages, _ = disc.extract_targets(
+        html, "https://site.example/i", "https://site.example/i", []
+    )
+    assert documents == ["https://site.example/download?file=report.pdf"]
+
+
 # ----------------------------------------------------------------------
 # Evidence assignment
 # ----------------------------------------------------------------------

@@ -40,7 +40,7 @@ from urllib.parse import urldefrag, urljoin, urlparse
 
 import httpx
 
-from app.services import net_guard
+from app.services import document_access, net_guard
 
 log = logging.getLogger(__name__)
 
@@ -101,48 +101,19 @@ def cloudflare_headers(
 ) -> Tuple[Dict[str, str], Optional[str]]:
     """Headers for a protected site, and a note describing what was used.
 
-    Two mechanisms exist and this deployment sees both:
-
-    * a **service token**, sent as ``CF-Access-Client-Id`` /
-      ``CF-Access-Client-Secret``;
-    * an **OAuth2 client-credentials token** minted at ``cf_token_url`` and sent as
-      ``Authorization: Bearer``, which is what the legacy crawler used.
-
-    Sending both when both are configured is harmless and means one misconfigured
-    mechanism does not make a site look empty.
+    The mechanism lives in ``services/document_access.py`` so the legacy website
+    crawler and this path cannot drift: a service token is presented as
+    ``CF-Access-Client-Id`` / ``CF-Access-Client-Secret``, and a bearer is minted
+    only when the operator configured a token URL for their own Access domain.
     """
-    headers: Dict[str, str] = {}
-    note: Optional[str] = None
-    if client_id and client_secret:
-        headers["CF-Access-Client-Id"] = client_id
-        headers["CF-Access-Client-Secret"] = client_secret
-        note = "service token"
+    def post(url: str, data: Any = None, headers: Any = None):
+        return net_guard.GuardedClient(
+            headers={"User-Agent": USER_AGENT}, timeout=10.0
+        ).post(url, data=data, headers=headers)
 
-    if client_id and client_secret and token_url:
-        try:
-            response = net_guard.GuardedClient(
-                headers={"User-Agent": USER_AGENT}, timeout=10.0
-            ).post(
-                token_url,
-                data={
-                    "grant_type": "client_credentials",
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                    "audience": client_id,
-                },
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            )
-            if response.status_code == 200:
-                token = (response.json() or {}).get("access_token")
-                if token:
-                    headers["Authorization"] = f"Bearer {token}"
-                    note = "service token + bearer"
-            else:
-                log.info("Cloudflare token endpoint returned %s; using service token only", response.status_code)
-        except Exception as exc:
-            log.info("Cloudflare token request failed (%s); using service token only", exc)
-
-    return headers, note
+    return document_access.access_headers(
+        client_id, client_secret, token_url, post=post, timeout=10.0
+    )
 
 
 # ----------------------------------------------------------------------
@@ -690,6 +661,11 @@ def extract_targets(
         if not raw or raw.startswith(("#", "mailto:", "tel:", "javascript:", "data:")):
             return
         absolute = urldefrag(urljoin(base_url, raw))[0]
+        # A PDF.js viewer page is a shell around a document: collect the document,
+        # not the shell. Fetching the viewer yields its toolbar and no report text,
+        # which is indistinguishable from a document with no content. The
+        # resolution is shared with the legacy crawler.
+        absolute = document_access.resolve_document_url(absolute)
         if absolute in seen:
             return
         lower = absolute.lower()
@@ -954,6 +930,9 @@ def discover(
     document_hosts = list(scope.get("document_hosts") or [])
     allow_offsite_documents = bool(scope.get("allow_offsite_documents", True))
 
+    requested_seed = site_url
+    site_url = document_access.resolve_document_url(site_url)
+
     base_headers, auth_note = cloudflare_headers(client_id, client_secret, token_url)
     base_headers["User-Agent"] = USER_AGENT
 
@@ -968,11 +947,17 @@ def discover(
         "robots_denied": 0,
         "offsite_redirects": 0,
         "offsite_documents_skipped": 0,
+        # A viewer URL resolves once at the seed and once per fetch; the counter
+        # tells an operator that the site served shells rather than documents.
+        "viewer_unwrapped": 1 if requested_seed != site_url else 0,
         "depth": depth_limit,
         "errors": [],
         "started_at": _now_iso(),
     }
     candidates: List[Dict[str, Any]] = []
+
+    if requested_seed != site_url:
+        report["seed_viewer_url"] = requested_seed
 
     robots = load_robots(site_url, base_headers)
     report["robots"] = {
@@ -1008,14 +993,17 @@ def discover(
         return {"candidates": [], "report": report}
 
     report["seed_status"] = seed_response.status_code
-    if seed_response.status_code in (401, 403):
+    seed_block = document_access.classify_block(
+        seed_response.status_code, seed_response.headers, seed_response.text
+    )
+    if seed_block:
         report["blocked"] += 1
-        report["errors"].append(
-            f"seed returned HTTP {seed_response.status_code}: the site is protected. "
-            "Configure Cloudflare Access credentials for this reference site."
-        )
+        report["block"] = seed_block
+        report["errors"].append(f"seed: {seed_block['reason']}. {seed_block['remedy']}")
     if seed_response.status_code >= 400:
-        report["errors"].append(f"seed returned HTTP {seed_response.status_code}")
+        if not seed_block:
+            # A classified block already says why; the bare status would be noise.
+            report["errors"].append(f"seed returned HTTP {seed_response.status_code}")
         report["finished_at"] = _now_iso()
         return {"candidates": [], "report": report}
 
@@ -1034,7 +1022,7 @@ def discover(
     document_queue: List[str] = []
 
     def queue_page(url: str, depth: int) -> None:
-        clean = urldefrag(url)[0]
+        clean = document_access.resolve_document_url(urldefrag(url)[0])
         if clean in seen_urls or clean in queued_pages:
             return
         if not _same_scope(site_url, clean, patterns):
@@ -1046,7 +1034,7 @@ def discover(
         page_frontier.append((clean, depth))
 
     def queue_document(url: str) -> None:
-        clean = urldefrag(url)[0]
+        clean = document_access.resolve_document_url(urldefrag(url)[0])
         if clean in seen_urls or clean in queued_documents:
             return
         if not allowed_by_robots(robots, clean):
@@ -1147,6 +1135,11 @@ def discover(
     deadline = time.monotonic() + (deadline_seconds or TIME_BUDGET)
 
     def fetch(url: str, depth: int, expect_document: bool) -> Optional[Dict[str, Any]]:
+        requested = url
+        resolved = document_access.resolve_document_url(url)
+        if resolved != url:
+            report["viewer_unwrapped"] = (report.get("viewer_unwrapped") or 0) + 1
+            url = resolved
         response = None
         for attempt in range(RATE_LIMIT_RETRIES + 1):
             if time.monotonic() >= deadline:
@@ -1198,14 +1191,17 @@ def discover(
 
         meta = extract_metadata(response, final_url)
         if looks_like_login(response, meta):
-            return {"__login": True, "__url": url}
+            block = document_access.classify_block(
+                response.status_code, response.headers, response.text
+            )
+            return {"__login": True, "__url": url, "__block": block}
 
         body = meta.get("content_text") or ""
         is_html = (meta.get("content_type") or "").startswith("text/html")
         return {
             "__html": response.text if is_html else "",
             "url": final_url,
-            "requested_url": url,
+            "requested_url": requested,
             "depth": depth,
             "title": meta.get("title") or url.rsplit("/", 1)[-1],
             "canonical_url": meta.get("canonical") or url,
@@ -1251,6 +1247,11 @@ def discover(
                 continue
             if "__login" in result:
                 report["blocked"] += 1
+                block = result.get("__block")
+                if block:
+                    report["errors"].append(
+                        f"{result['__url']}: {block['reason']}. {block['remedy']}"
+                    )
                 continue
             if "__offsite" in result:
                 report["offsite_redirects"] = (report.get("offsite_redirects") or 0) + 1
