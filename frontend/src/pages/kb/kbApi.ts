@@ -1,4 +1,4 @@
-import { apiFetch } from "../../utils/api";
+import { apiFetch, resolveApiUrl } from "../../utils/api";
 
 export const KB_BASE = "/api/v1/kb";
 
@@ -55,6 +55,54 @@ export async function kbDelete<T = any>(path: string): Promise<T> {
  */
 export async function kbUpload<T = any>(path: string, form: FormData): Promise<T> {
   return parse<T>(await apiFetch(`${KB_BASE}${path}`, { method: "POST", body: form }));
+}
+
+/**
+ * Upload with transfer progress.
+ *
+ * `fetch` cannot report how much of a request body has been sent, and a large
+ * archive takes minutes — during which a spinner is indistinguishable from a
+ * hang. `XMLHttpRequest` exposes `upload.onprogress`, which is the only honest
+ * way to show a percentage for the part the browser actually controls.
+ */
+export function kbUploadWithProgress<T = any>(
+  path: string,
+  form: FormData,
+  onProgress?: (sentBytes: number, totalBytes: number) => void
+): Promise<T> {
+  const apiKey =
+    typeof window !== "undefined" ? window.localStorage.getItem("API_KEY") : null;
+  return new Promise<T>((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open("POST", resolveApiUrl(`${KB_BASE}${path}`), true);
+    request.withCredentials = true;
+    if (apiKey) request.setRequestHeader("X-API-Key", apiKey);
+    // Deliberately no Content-Type: the browser must add the multipart boundary.
+
+    request.upload.onprogress = (event) => {
+      if (event.lengthComputable && onProgress) onProgress(event.loaded, event.total);
+    };
+    request.onload = () => {
+      let parsed: any = null;
+      try {
+        parsed = request.responseText ? JSON.parse(request.responseText) : null;
+      } catch {
+        parsed = null;
+      }
+      if (request.status >= 200 && request.status < 300) {
+        resolve((parsed ?? {}) as T);
+        return;
+      }
+      const detail =
+        (parsed && (parsed.detail || parsed.message || parsed.code)) ||
+        `Upload failed with status ${request.status}`;
+      reject(new Error(typeof detail === "string" ? detail : JSON.stringify(detail)));
+    };
+    request.onerror = () =>
+      reject(new Error("The upload was interrupted before it reached the server."));
+    request.ontimeout = () => reject(new Error("The upload timed out."));
+    request.send(form);
+  });
 }
 
 export function statusTone(status: string): string {

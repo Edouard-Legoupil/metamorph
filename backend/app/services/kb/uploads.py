@@ -37,7 +37,7 @@ import logging
 import os
 import re
 import zipfile
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from sqlalchemy.orm import Session
 
@@ -51,9 +51,29 @@ UPLOAD_SCHEME = "upload:"
 
 # An archive is untrusted. These bounds are generous for a real document bundle
 # and small enough that a zip bomb fails instead of exhausting the worker.
-MAX_MEMBERS = int(os.getenv("KB_UPLOAD_MAX_MEMBERS", "500"))
-MAX_TOTAL_BYTES = int(os.getenv("KB_UPLOAD_MAX_TOTAL_BYTES", str(400 * 1024 * 1024)))
-MAX_FILE_BYTES = int(os.getenv("KB_UPLOAD_MAX_FILE_BYTES", str(60 * 1024 * 1024)))
+# An archive is untrusted. These bounds are generous enough for a real document
+# bundle — "a large collection of documents" is the stated use case — and still
+# small enough that a zip bomb fails instead of exhausting the worker.
+#
+# They are deliberately configurable, because the right ceiling is a property of
+# the deployment's disk and of who is allowed to upload, not of the code. They are
+# also *published* (GET …/upload-limits) so the UI can state the limit before
+# someone spends ten minutes uploading something that will be refused.
+MAX_MEMBERS = int(os.getenv("KB_UPLOAD_MAX_MEMBERS", "5000"))
+MAX_TOTAL_BYTES = int(os.getenv("KB_UPLOAD_MAX_TOTAL_BYTES", str(8 * 1024 * 1024 * 1024)))
+MAX_FILE_BYTES = int(os.getenv("KB_UPLOAD_MAX_FILE_BYTES", str(2 * 1024 * 1024 * 1024)))
+# One request may carry several files; their combined size is capped too.
+MAX_REQUEST_BYTES = MAX_TOTAL_BYTES
+
+
+def limits() -> Dict[str, Any]:
+    """What this deployment accepts, for the UI to state up front."""
+    return {
+        "max_file_bytes": MAX_FILE_BYTES,
+        "max_total_bytes": MAX_TOTAL_BYTES,
+        "max_members": MAX_MEMBERS,
+        "max_request_bytes": MAX_REQUEST_BYTES,
+    }
 
 # Members that are never documents. macOS resource forks and Office lock files
 # are the usual noise in a bundle someone zipped on a desktop.
@@ -235,6 +255,7 @@ def import_uploads(
     source_name: Optional[str] = None,
     source_id: Optional[str] = None,
     actor: str = "system",
+    on_progress: Optional[Callable[[str, int, int], None]] = None,
 ) -> Dict[str, Any]:
     """Turn uploaded files into candidate documents against one upload source.
 
@@ -261,7 +282,10 @@ def import_uploads(
     problems: List[str] = []
     archive_summary: Dict[str, Any] = {}
 
-    for filename, content in files:
+    queue = list(files)
+    for file_index, (filename, content) in enumerate(queue, start=1):
+        if on_progress:
+            on_progress(f"reading {_safe_name(filename)}", file_index - 1, len(queue))
         members, member_problems, summary = _members(filename, content or b"")
         problems.extend(member_problems)
         if summary:

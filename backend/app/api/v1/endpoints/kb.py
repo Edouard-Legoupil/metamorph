@@ -11,14 +11,16 @@ sibling of ``instance`` produced an undefined access on a fresh instance.
 
 from __future__ import annotations
 
+import os
+
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
 
 from app.core import authz as authz_module
 from app.core.security import get_api_key, get_principal, require_permission
-from app.services.kb import design_assistant
+from app.services.kb import design_assistant, jobs
 from app.services.kb import ontology as ontology_lib
 from app.services.kb import (
     corrections,
@@ -891,54 +893,172 @@ def bulk_document_decision(
         )
 
 
-@router.post("/instances/{instance_id}/documents/upload", status_code=201)
-def upload_documents(
+@router.get("/instances/{instance_id}/documents/upload-limits")
+def upload_limits(
     instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """What this deployment accepts, so the UI can say so before an upload starts.
+
+    Stated up front rather than discovered by failing: a 5 GB archive took twelve
+    minutes to reach a server that would have refused it, and the refusal arrived
+    as a 502 with no explanation.
+    """
+    return {"limits": uploads.limits()}
+
+
+@router.post("/instances/{instance_id}/documents/upload", status_code=202)
+async def upload_documents(
+    instance_id: str,
+    request: Request,
     files: List[UploadFile] = File(...),
     source_name: Optional[str] = Form(default=None),
     source_id: Optional[str] = Form(default=None),
     api_key: str = Depends(get_api_key),
 ) -> Dict[str, Any]:
-    """Register uploaded files (or a zip of them) as candidates.
+    """Register uploaded files (or a zip of them) as candidates, as a job.
 
-    The alternative to declaring a source, for documents a curator already holds.
-    Files become candidates in one upload source, so the per-source filter shows
-    them beside crawled documents and they are reviewed the same way.
+    The transfer itself happens on this request — that is the only way a browser
+    makes one — but everything after it (expanding an archive, extracting text,
+    hashing, inserting) runs in the background with a job row for progress. A
+    5 GB archive over a slow link outlives any request timeout, and expanding one
+    in the request thread is what killed the worker before.
 
-    A zip is an untrusted archive: members are bounded in count and size, junk
-    entries are skipped, and nothing is written to disk — only the extracted text
-    is kept. A file whose text cannot be read is reported by name rather than
-    entering the registry empty.
+    Files are streamed to a temp directory, never into memory: a 5 GB bytes object
+    is 5 GB resident, and expanding it in place doubles that.
+
+    The declared size is checked **before** the body is read, so an upload that
+    cannot succeed is refused immediately with the limit named, rather than after
+    the transfer.
     """
-    payload: List[tuple[str, bytes]] = []
-    for upload in files:
-        # Read with a hard ceiling rather than trusting Content-Length. Starlette
-        # spools to disk above a threshold, so this is bounded by the request
-        # body limit the server enforces, and re-checked here.
-        data = upload.file.read(uploads.MAX_FILE_BYTES + 1)
-        if len(data) > uploads.MAX_FILE_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail=(
-                    f"{upload.filename} is larger than the "
-                    f"{uploads.MAX_FILE_BYTES // (1024 * 1024)} MB per-file limit"
-                ),
-            )
-        payload.append((upload.filename or "file", data))
-
-    if not payload:
-        raise HTTPException(status_code=400, detail="No files were supplied")
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > uploads.MAX_REQUEST_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"This upload is {int(declared) / (1024 ** 3):.2f} GB, over the "
+                f"{uploads.MAX_REQUEST_BYTES / (1024 ** 3):.2f} GB limit for one request. "
+                "Split the archive and upload it in parts, or raise "
+                "KB_UPLOAD_MAX_TOTAL_BYTES on the server."
+            ),
+        )
 
     with instance_session(instance_id) as (local, db):
-        return _call(
-            uploads.import_uploads,
+        if source_id:
+            target = db.get(service.KBReferenceSite, source_id)
+            if target is None or target.instance_id != local.id:
+                raise HTTPException(status_code=404, detail="Reference site not found")
+            if not uploads.is_upload_site(target):
+                raise HTTPException(
+                    status_code=400,
+                    detail="That source is a website; uploads need an upload source",
+                )
+
+        job = jobs.create(
             db,
-            local,
-            payload,
-            source_name=source_name,
-            source_id=source_id,
+            local.id,
+            kind=jobs.KIND_UPLOAD,
+            total=len(files),
+            stage="receiving files",
+            detail={"source_name": source_name, "file_count": len(files)},
             actor=api_key,
         )
+        job_id = job.id
+        actor = api_key
+        local_id = local.id
+
+    staging = jobs.staging_dir(local_id, job_id)
+    received: List[tuple[str, str]] = []
+    total_bytes = 0
+    try:
+        for upload in files:
+            name = os.path.basename(upload.filename or "file")
+            target_path = os.path.join(staging, name)
+            size = 0
+            with open(target_path, "wb") as handle:
+                while True:
+                    # 1 MB at a time: bounded memory whatever the file size.
+                    chunk = await upload.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    total_bytes += len(chunk)
+                    if total_bytes > uploads.MAX_REQUEST_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=(
+                                f"Upload exceeded the "
+                                f"{uploads.MAX_REQUEST_BYTES / (1024 ** 3):.2f} GB limit. "
+                                "Split the archive and upload it in parts."
+                            ),
+                        )
+                    handle.write(chunk)
+            received.append((name, target_path))
+    except HTTPException as exc:
+        jobs.clear_staging(local_id, job_id)
+        raise exc
+    except Exception as exc:  # noqa: BLE001 - a broken socket must not 500 silently
+        jobs.clear_staging(local_id, job_id)
+        raise HTTPException(
+            status_code=413,
+            detail=f"The upload did not complete: {type(exc).__name__}: {exc}"[:300],
+        ) from exc
+
+    def work(db, job: str) -> Dict[str, Any]:
+        staged = []
+        for name, path in received:
+            with open(path, "rb") as handle:
+                staged.append((name, handle.read()))
+        result = uploads.import_uploads(
+            db,
+            db.get(service.KBInstance, local_id),
+            staged,
+            source_name=source_name,
+            source_id=source_id,
+            actor=actor,
+            on_progress=lambda stage, done, total: jobs.progress(
+                local_id, job, stage=stage, done=done, total=total
+            ),
+        )
+        jobs.clear_staging(local_id, job)
+        return {
+            "imported": result["imported"],
+            "duplicates": result["duplicates"],
+            "unreadable": result["unreadable"],
+            "problems": result["problems"],
+            "site": result["site"],
+            "bytes_received": total_bytes,
+        }
+
+    jobs.submit(local_id, job_id, work)
+    return {
+        "job_id": job_id,
+        "status": "queued",
+        "files": [name for name, _path in received],
+        "bytes_received": total_bytes,
+        "poll": f"/instances/{instance_id}/jobs/{job_id}",
+    }
+
+
+@router.get("/instances/{instance_id}/jobs/{job_id}")
+def get_job(
+    instance_id: str,
+    job_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Progress of one long operation: upload import, or a pipeline run."""
+    with instance_session(instance_id) as (local, db):
+        return {"job": jobs.get(db, local.id, job_id)}
+
+
+@router.get("/instances/{instance_id}/jobs")
+def list_jobs(
+    instance_id: str,
+    limit: int = Query(20, ge=1, le=100),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        return {"jobs": jobs.recent(db, local.id, limit=limit)}
 
 
 @router.get("/instances/{instance_id}/documents/{document_id}/sources")
@@ -1627,12 +1747,48 @@ def index(
 @router.post("/instances/{instance_id}/pipeline")
 def run_pipeline(
     instance_id: str,
+    background: bool = Query(
+        False, description="Return a job id immediately instead of waiting"
+    ),
     api_key: str = Depends(get_api_key),
 ) -> Dict[str, Any]:
+    """Ingest → index → suggest → auto-accept.
+
+    On a real corpus this is minutes, which is longer than the web server will hold
+    a request — so `?background=true` returns a job id to poll instead. The
+    synchronous form is kept for scripts and tests that want the result inline.
+    """
+    if not background:
+        with instance_session(instance_id) as (local, db):
+            result = service.run_pipeline(db, local, actor=api_key)
+            result["journey"] = service.journey(db, local.id)
+            return result
+
     with instance_session(instance_id) as (local, db):
-        result = service.run_pipeline(db, local, actor=api_key)
-        result["journey"] = service.journey(db, local.id)
-        return result
+        job = jobs.create(
+            db, local.id, kind=jobs.KIND_PIPELINE, stage="queued", actor=api_key
+        )
+        job_id = job.id
+        local_id = local.id
+
+    def work(db, job: str) -> Dict[str, Any]:
+        instance = db.get(service.KBInstance, local_id)
+        result = service.run_pipeline(
+            db,
+            instance,
+            actor=api_key,
+            on_progress=lambda stage, done, total: jobs.progress(
+                local_id, job, stage=stage, done=done, total=total
+            ),
+        )
+        return {
+            "ingested": (result.get("ingestion") or {}).get("ingested", 0),
+            "indexed": (result.get("indexing") or {}).get("indexed", 0),
+            "suggestions": len(result.get("suggestions_created") or []),
+        }
+
+    jobs.submit(local_id, job_id, work)
+    return {"job_id": job_id, "status": "queued", "poll": f"/instances/{instance_id}/jobs/{job_id}"}
 
 
 @router.get("/instances/{instance_id}/graph")

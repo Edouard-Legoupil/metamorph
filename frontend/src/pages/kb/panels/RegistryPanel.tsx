@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { kbDelete, kbGet, kbPatch, kbPost, kbUpload, statusTone, shortHash, formatDate } from "../kbApi";
+import { kbDelete, kbGet, kbPatch, kbPost, kbUploadWithProgress, statusTone, shortHash, formatDate } from "../kbApi";
 import { initialDirection, sortRows, typeLabel, type SortKey } from "../candidates";
 import type { KBInstance } from "../WorkspacePage";
 
@@ -22,6 +22,20 @@ interface Site {
   status: string;
   last_discovered_at: string | null;
   scope: any;
+}
+
+/** Bytes as a short human size; used for upload progress and the limit hint. */
+function formatBytes(value: number | null | undefined): string {
+  if (value == null) return "—";
+  if (value < 1024) return `${value} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let size = value / 1024;
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit += 1;
+  }
+  return `${size < 10 ? size.toFixed(1) : Math.round(size)} ${units[unit]}`;
 }
 
 interface Document {
@@ -102,6 +116,11 @@ export default function RegistryPanel({
     files: null,
     source: "",
   });
+  // Two-phase progress: bytes sent by the browser, then the server job's stage.
+  const [uploadProgress, setUploadProgress] = useState<
+    | { sent: number; total: number; phase: "sending" | "processing"; stage?: string; done?: number; total_items?: number }
+    | null
+  >(null);
   const [selected, setSelected] = useState<string[]>([]);
   // Which column the candidate table is ordered by. Default is newest-first,
   // which is what a curator opening a fresh crawl wants to look at.
@@ -130,6 +149,12 @@ export default function RegistryPanel({
   const [openRunLog, setOpenRunLog] = useState<string | null>(null);
   const [lastCandidates, setLastCandidates] = useState<number | null>(null);
   const [activeRun, setActiveRun] = useState<string | null>(null);
+  const [uploadLimits, setUploadLimits] = useState<{ max_total_bytes: number; max_file_bytes: number } | null>(null);
+  const [pipelineProgress, setPipelineProgress] = useState<{
+    stage: string;
+    done?: number;
+    total?: number;
+  } | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -140,6 +165,14 @@ export default function RegistryPanel({
         kbGet<{ runs: DiscoveryRun[] }>(`/instances/${instance.id}/discovery-runs?limit=50`),
       ]);
       setSites(siteData.sites);
+      // State the upload limit before someone spends minutes uploading
+      // something that would be refused. Fetched with the rest rather than on
+      // demand so the hint is there when the form opens.
+      kbGet<{ limits: { max_total_bytes: number; max_file_bytes: number } }>(
+        `/instances/${instance.id}/documents/upload-limits`
+      )
+        .then((data) => setUploadLimits(data.limits))
+        .catch(() => setUploadLimits(null));
       setDocuments(docData.documents);
       setRuns(runData.runs);
       setError(null);
@@ -259,25 +292,131 @@ export default function RegistryPanel({
    * vanishing, because a curator who uploaded forty files and got thirty-six has
    * no way to know which four are missing.
    */
+  /**
+   * Ingest → index → suggest, as a job.
+   *
+   * This is minutes on a real corpus, which is longer than the server will hold
+   * a request — the same reason the upload became a job. Polling a stage means
+   * the screen says "indexed 12 of 40" rather than showing a spinner that is
+   * indistinguishable from a hung request.
+   */
+  const runPipeline = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    setPipelineProgress({ stage: "starting" });
+    try {
+      const started = await kbPost<{ job_id: string }>(
+        `/instances/${instance.id}/pipeline?background=true`,
+        {}
+      );
+      const job = await pollJob(started.job_id, (update) =>
+        setPipelineProgress({
+          stage: update.stage || "working",
+          done: update.done,
+          total: update.total,
+        })
+      );
+      const detail = job?.detail || {};
+      setNotice(
+        `Pipeline finished: ${detail.ingested ?? 0} ingested, ${detail.indexed ?? 0} indexed, ` +
+          `${detail.suggestions ?? 0} suggestion(s) created.`
+      );
+      await load();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setPipelineProgress(null);
+      setBusy(false);
+    }
+  };
+
+  /**
+   * Upload files, with two different kinds of progress.
+   *
+   * The transfer is measured by the browser (bytes sent of bytes total) — the
+   * only progress it can honestly report, and it matters because a multi-gigabyte
+   * archive over a slow link takes minutes. Everything after the transfer —
+   * expanding the archive, extracting text, hashing — happens in a background job
+   * on the server, so it is polled from `jobs`, and a spinner alone would be
+   * indistinguishable from a hang.
+   */
   const uploadDocuments = async () => {
     if (!uploadForm.files || uploadForm.files.length === 0) {
       setError("Choose at least one file to upload.");
       return;
     }
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    setUploadProgress({ sent: 0, total: 0, phase: "sending" });
     const form = new FormData();
     Array.from(uploadForm.files).forEach((file) => form.append("files", file));
     if (uploadForm.source.trim()) form.append("source_name", uploadForm.source.trim());
-    await run(async () => {
-      const result = await kbUpload<any>(`/instances/${instance.id}/documents/upload`, form);
-      setUploadForm({ files: null, source: uploadForm.source });
+    try {
+      const started = await kbUploadWithProgress<{
+        job_id: string;
+        files: string[];
+        bytes_received: number;
+      }>(`/instances/${instance.id}/documents/upload`, form, (sent, total) =>
+        setUploadProgress({ sent, total, phase: "sending" })
+      );
+      setUploadProgress({ sent: started.bytes_received, total: started.bytes_received, phase: "processing" });
+
+      const finished = await pollJob(started.job_id, (job) =>
+        setUploadProgress({
+          sent: started.bytes_received,
+          total: started.bytes_received,
+          phase: "processing",
+          stage: job.stage || "processing",
+          done: job.done,
+          total_items: job.total,
+        })
+      );
+
+      const detail = finished?.detail || {};
       const parts = [
-        `${result.imported} candidate(s) added from ${result.site?.name || "upload"}`,
-        result.duplicates ? `${result.duplicates} duplicate(s) skipped` : "",
-        result.unreadable?.length ? `${result.unreadable.length} unreadable` : "",
-        result.problems?.length ? `${result.problems.length} problem(s)` : "",
+        `${detail.imported ?? 0} candidate(s) added from ${detail.site?.name || "upload"}`,
+        detail.duplicates ? `${detail.duplicates} duplicate(s) skipped` : "",
+        detail.unreadable?.length ? `${detail.unreadable.length} unreadable` : "",
+        detail.problems?.length ? `${detail.problems.length} problem(s)` : "",
       ].filter(Boolean);
-      return parts.join(", ") + ".";
-    });
+      setNotice(parts.join(", ") + ".");
+      setUploadForm({ files: null, source: uploadForm.source });
+      await load();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setUploadProgress(null);
+      setBusy(false);
+    }
+  };
+
+  /**
+   * Poll a job until it finishes.
+   *
+   * Gives up after `timeoutMs` and says so rather than polling forever: a job
+   * whose worker died is marked failed at startup, but a browser left open on a
+   * closed tab should not spin indefinitely either.
+   */
+  const pollJob = async (
+    jobId: string,
+    onTick?: (job: any) => void,
+    { intervalMs = 1500, timeoutMs = 30 * 60 * 1000 } = {}
+  ): Promise<any> => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const { job } = await kbGet<{ job: any }>(`/instances/${instance.id}/jobs/${jobId}`);
+      onTick?.(job);
+      if (job.status === "complete") return job;
+      if (job.status === "failed") throw new Error(job.error || "The job failed.");
+      if (Date.now() > deadline) {
+        throw new Error(
+          "This is taking longer than expected. The job continues on the server — reload to check on it."
+        );
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, intervalMs));
+    }
   };
 
   /**
@@ -655,6 +794,49 @@ export default function RegistryPanel({
               <i className="fa-solid fa-arrow-up-from-bracket" aria-hidden="true" /> Upload{" "}
               {uploadForm.files?.length ? `${uploadForm.files.length} file(s)` : "files"}
             </button>
+            <span className="ds-field__hint" style={{ marginLeft: "var(--space-2)" }}>
+              {uploadLimits
+                ? `up to ${formatBytes(uploadLimits.max_total_bytes)} per upload, ${formatBytes(uploadLimits.max_file_bytes)} per file`
+                : ""}
+            </span>
+
+            {uploadProgress && (
+              <div role="status" aria-live="polite" style={{ marginTop: "var(--space-2)" }}>
+                {(() => {
+                  // Phase one is bytes on the wire; phase two is the server job,
+                  // whose total is documents, not bytes. Labelling which is which
+                  // matters — a bar that jumps from "100% sent" back to "0 of 40
+                  // files" reads as a restart unless it says so.
+                  const sending = uploadProgress.phase === "sending";
+                  const percent = sending
+                    ? uploadProgress.total
+                      ? Math.min(100, Math.round((uploadProgress.sent / uploadProgress.total) * 100))
+                      : 0
+                    : uploadProgress.total_items
+                    ? Math.min(100, Math.round(((uploadProgress.done ?? 0) / uploadProgress.total_items) * 100))
+                    : null;
+                  return (
+                    <>
+                      <progress
+                        value={percent ?? 0}
+                        max={100}
+                        style={{ width: "100%", height: "0.6rem" }}
+                        aria-label={sending ? "Upload progress" : "Processing progress"}
+                      />
+                      <span className="ds-field__hint">
+                        {sending
+                          ? `Sending ${formatBytes(uploadProgress.sent)} of ${formatBytes(uploadProgress.total)}`
+                          : `${uploadProgress.stage || "processing"}${
+                              uploadProgress.total_items
+                                ? ` — ${uploadProgress.done ?? 0} of ${uploadProgress.total_items}`
+                                : ""
+                            }`}
+                      </span>
+                    </>
+                  );
+                })()}
+              </div>
+            )}
           </section>
 
           <section className="ds-card">
@@ -1066,15 +1248,10 @@ export default function RegistryPanel({
                 <button
                   type="button"
                   className="ds-btn ds-btn--brand ds-btn--sm"
-                  onClick={() =>
-                    run(async () => {
-                      const result = await kbPost<any>(`/instances/${instance.id}/pipeline`, {});
-                      return `Pipeline finished: ${result.ingestion?.ingested ?? 0} ingested, ${result.indexing?.indexed ?? 0} indexed, ${result.suggestions_created?.length ?? 0} suggestion(s) created.`;
-                    })
-                  }
+                  onClick={runPipeline}
                   disabled={busy}
                 >
-                  Run ingestion + indexing
+                  {pipelineProgress ? "Running…" : "Run ingestion + indexing"}
                 </button>
               </>
             )}
@@ -1102,6 +1279,27 @@ export default function RegistryPanel({
             </select>
           </div>
         </div>
+
+        {pipelineProgress && (
+          <div role="status" aria-live="polite" style={{ marginTop: "var(--space-3)" }}>
+            <progress
+              value={
+                pipelineProgress.total
+                  ? Math.min(100, Math.round(((pipelineProgress.done ?? 0) / pipelineProgress.total) * 100))
+                  : 0
+              }
+              max={100}
+              style={{ width: "100%", height: "0.6rem" }}
+              aria-label="Pipeline progress"
+            />
+            <span className="ds-field__hint">
+              {pipelineProgress.stage}
+              {pipelineProgress.total
+                ? ` — ${pipelineProgress.done ?? 0} of ${pipelineProgress.total}`
+                : ""}
+            </span>
+          </div>
+        )}
 
         <div className="ds-tabs" style={{ marginTop: "var(--space-3)" }}>
           {STATUS_FILTERS.map((status) => {

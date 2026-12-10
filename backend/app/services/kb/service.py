@@ -36,7 +36,7 @@ import re
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
@@ -5349,12 +5349,55 @@ def audit_trail(db: Session, instance_id: str, *, limit: int = 100) -> List[Dict
     return [row.as_dict() for row in rows]
 
 
-def run_pipeline(db: Session, instance: KBInstance, *, actor: str = ACTOR_DEFAULT) -> Dict[str, Any]:
-    """The automatic part of the journey: ingest → index → suggest → auto-accept."""
+def run_pipeline(
+    db: Session,
+    instance: KBInstance,
+    *,
+    actor: str = ACTOR_DEFAULT,
+    on_progress: Optional[Callable[[str, int, int], None]] = None,
+) -> Dict[str, Any]:
+    """The automatic part of the journey: ingest → index → suggest → auto-accept.
+
+    Four stages over however many documents are waiting, which is minutes on a
+    real corpus — so it is run as a job and this reports progress as it goes. Each
+    stage names itself and its position, because "working…" for six minutes tells
+    a person nothing they can act on.
+    """
+    def report(stage: str, done: int, total: int) -> None:
+        if on_progress:
+            on_progress(stage, done, total)
+
+    pending = (
+        db.query(KBRegistryDocument)
+        .filter(
+            KBRegistryDocument.instance_id == instance.id,
+            KBRegistryDocument.status == "validated",
+        )
+        .count()
+    )
+    unindexed = (
+        db.query(KBRegistryDocument)
+        .filter(
+            KBRegistryDocument.instance_id == instance.id,
+            KBRegistryDocument.status == "ingested",
+        )
+        .count()
+    )
+    total = pending + unindexed + 2  # plus suggestions and auto-accept
+    report("starting", 0, total)
+
     ingestion = ingest_validated(db, instance, actor=actor)
+    report(f"ingested {ingestion.get('ingested', 0)}", pending, total)
+
     indexing = index_ingested(db, instance, actor=actor)
+    report(f"indexed {indexing.get('indexed', 0)}", pending + unindexed, total)
+
     suggestions = generate_suggestions(db, instance, actor=actor)
+    report(f"{len(suggestions)} suggestion(s)", pending + unindexed + 1, total)
+
     auto = auto_accept(db, instance, actor=actor)
+    report("finished", total, total)
+
     return {
         "ingestion": ingestion,
         "indexing": indexing,
