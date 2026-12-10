@@ -112,10 +112,19 @@ export default function RegistryPanel({
   // Which source the table is restricted to. "" is every source; "none" is the
   // documents with no source at all, which is a different question.
   const [siteFilter, setSiteFilter] = useState<string>("");
-  const [uploadForm, setUploadForm] = useState<{ files: FileList | null; source: string }>({
-    files: null,
+  // The chosen files are stored as a **copy**, not as `e.target.files`.
+  //
+  // `e.target.files` is a live FileList owned by the input element: holding a
+  // reference to it in state is not the same as holding the files. Any re-render
+  // that touches the input, or anything that clears the selection, empties the
+  // list the state still points at — and the upload button, which reads
+  // `files.length`, then shows as disabled with the filename visible in the field.
+  // That is exactly the report: "the upload button is greyed and nothing happens".
+  const [uploadForm, setUploadForm] = useState<{ files: File[]; source: string }>({
+    files: [],
     source: "",
   });
+  const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   // Two-phase progress: bytes sent by the browser, then the server job's stage.
   const [uploadProgress, setUploadProgress] = useState<
     | { sent: number; total: number; phase: "sending" | "processing"; stage?: string; done?: number; total_items?: number }
@@ -342,8 +351,16 @@ export default function RegistryPanel({
    * indistinguishable from a hang.
    */
   const uploadDocuments = async () => {
-    if (!uploadForm.files || uploadForm.files.length === 0) {
-      setError("Choose at least one file to upload.");
+    // State first, the input second. If the selection somehow did not reach
+    // state, the input still knows what is in it — so a click can never do
+    // nothing at all.
+    const chosen =
+      uploadForm.files.length > 0
+        ? uploadForm.files
+        : Array.from(fileInputRef.current?.files ?? []);
+    if (chosen.length === 0) {
+      setError("Choose at least one file first — the file field above is still empty.");
+      fileInputRef.current?.focus();
       return;
     }
     setError(null);
@@ -351,7 +368,7 @@ export default function RegistryPanel({
     setBusy(true);
     setUploadProgress({ sent: 0, total: 0, phase: "sending" });
     const form = new FormData();
-    Array.from(uploadForm.files).forEach((file) => form.append("files", file));
+    chosen.forEach((file) => form.append("files", file));
     if (uploadForm.source.trim()) form.append("source_name", uploadForm.source.trim());
     try {
       const started = await kbUploadWithProgress<{
@@ -382,7 +399,8 @@ export default function RegistryPanel({
         detail.problems?.length ? `${detail.problems.length} problem(s)` : "",
       ].filter(Boolean);
       setNotice(parts.join(", ") + ".");
-      setUploadForm({ files: null, source: uploadForm.source });
+      setUploadForm({ files: [], source: uploadForm.source });
+      if (fileInputRef.current) fileInputRef.current.value = "";
       await load();
     } catch (err: any) {
       setError(err.message);
@@ -759,15 +777,49 @@ export default function RegistryPanel({
               <div className="ds-field">
                 <label>Files or a zip</label>
                 <input
+                  ref={fileInputRef}
                   type="file"
                   multiple
-                  onChange={(e) => setUploadForm({ ...uploadForm, files: e.target.files })}
+                  onChange={(e) =>
+                    setUploadForm({
+                      ...uploadForm,
+                      files: Array.from(e.target.files ?? []),
+                    })
+                  }
                   accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.txt,.md,.json,.xml,.html,.htm,.rtf,.epub,.ods,.zip"
                 />
                 <span className="ds-field__hint">
                   A zip is expanded and each document becomes its own candidate. macOS junk and
                   unsupported files are skipped and reported.
                 </span>
+                {/* Show the selection. Without this, "nothing happened" is
+                    indistinguishable from "the file was not accepted". */}
+                {uploadForm.files.length === 0 ? (
+                  <span className="ds-field__hint" data-testid="upload-selection">
+                    No file chosen yet.
+                  </span>
+                ) : (
+                  <div className="ds-field__hint" data-testid="upload-selection">
+                    <strong>{uploadForm.files.length} file(s) ready:</strong>
+                    <ul style={{ margin: "2px 0 0", paddingLeft: "1.1rem" }}>
+                      {uploadForm.files.map((file, index) => (
+                        <li key={`${file.name}-${index}`}>
+                          {file.name} <span>({formatBytes(file.size)})</span>
+                        </li>
+                      ))}
+                    </ul>
+                    <button
+                      type="button"
+                      className="ds-btn ds-btn--ghost ds-btn--sm"
+                      onClick={() => {
+                        setUploadForm({ ...uploadForm, files: [] });
+                        if (fileInputRef.current) fileInputRef.current.value = "";
+                      }}
+                    >
+                      Clear selection
+                    </button>
+                  </div>
+                )}
               </div>
               <div className="ds-field">
                 <label>
@@ -789,10 +841,13 @@ export default function RegistryPanel({
               className="ds-btn ds-btn--secondary"
               style={{ marginTop: "var(--space-2)" }}
               onClick={uploadDocuments}
-              disabled={busy || !uploadForm.files || uploadForm.files.length === 0}
+              // Enabled unless something is already running. A button that
+              // greys itself out for "no file chosen" gives no reason and cannot
+              // be clicked to ask — pressing it now says what is missing.
+              disabled={busy}
             >
               <i className="fa-solid fa-arrow-up-from-bracket" aria-hidden="true" /> Upload{" "}
-              {uploadForm.files?.length ? `${uploadForm.files.length} file(s)` : "files"}
+              {uploadForm.files.length ? `${uploadForm.files.length} file(s)` : "files"}
             </button>
             <span className="ds-field__hint" style={{ marginLeft: "var(--space-2)" }}>
               {uploadLimits

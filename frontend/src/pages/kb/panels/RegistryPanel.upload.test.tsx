@@ -1,0 +1,173 @@
+/**
+ * The upload control must become usable when a file is chosen.
+ *
+ * Regression: the button stayed greyed after selecting a file, so the only way to
+ * upload was the API. The cause is the shape of what is stored: `e.target.files`
+ * is a **live** `FileList` owned by the input element, and holding a reference to
+ * it in state is not the same as holding the files. Once anything re-renders the
+ * input — or the browser clears the selection — the list the state points at is
+ * empty, and the button's `disabled` test reads "no files chosen" while the
+ * filename sits visibly in the field.
+ *
+ * These tests mount the real panel with the API mocked, because the bug is in the
+ * wiring between the input and the button, not in a pure function.
+ */
+
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import React from "react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const kbGet = vi.fn();
+const kbPost = vi.fn();
+const kbPatch = vi.fn();
+const kbDelete = vi.fn();
+const kbUploadWithProgress = vi.fn();
+
+vi.mock("../kbApi", () => ({
+  kbGet: (...args: any[]) => kbGet(...args),
+  kbPost: (...args: any[]) => kbPost(...args),
+  kbPatch: (...args: any[]) => kbPatch(...args),
+  kbDelete: (...args: any[]) => kbDelete(...args),
+  kbUploadWithProgress: (...args: any[]) => kbUploadWithProgress(...args),
+  statusTone: () => "",
+  shortHash: (value: string) => value,
+  formatDate: (value: string) => value,
+}));
+
+import RegistryPanel from "./RegistryPanel";
+
+const instance = {
+  id: "kbi_test",
+  name: "Test KB",
+  slug: "test-kb",
+  status: "active",
+} as any;
+
+function mockApi() {
+  kbGet.mockImplementation((path: string) => {
+    if (path.endsWith("/sites")) return Promise.resolve({ sites: [] });
+    if (path.endsWith("/documents")) return Promise.resolve({ documents: [] });
+    if (path.includes("/discovery-runs")) return Promise.resolve({ runs: [] });
+    if (path.endsWith("/upload-limits"))
+      return Promise.resolve({
+        limits: { max_total_bytes: 8 * 1024 ** 3, max_file_bytes: 2 * 1024 ** 3 },
+      });
+    return Promise.resolve({});
+  });
+}
+
+async function renderSites() {
+  mockApi();
+  await act(async () => {
+    render(<RegistryPanel instance={instance} onChanged={async () => {}} view="sites" />);
+  });
+}
+
+function uploadButton(): HTMLButtonElement {
+  return screen.getByRole("button", { name: /upload/i }) as HTMLButtonElement;
+}
+
+describe("the upload control", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("is clickable before a file is chosen, and says what is missing", async () => {
+    /* A button that greys itself out for "no file chosen" gives no reason and
+       cannot be clicked to ask. The report was "greyed and nothing happens":
+       both halves of that are worse than an error message. */
+    await renderSites();
+    expect(uploadButton().disabled).toBe(false);
+
+    await act(async () => {
+      fireEvent.click(uploadButton());
+    });
+    expect(screen.getByText(/Choose at least one file first/i)).toBeTruthy();
+    expect(kbUploadWithProgress).not.toHaveBeenCalled();
+  });
+
+  it("says plainly that no file is chosen yet", async () => {
+    await renderSites();
+    expect(screen.getByTestId("upload-selection").textContent).toMatch(/No file chosen/i);
+  });
+
+  it("becomes enabled once a file is chosen", async () => {
+    await renderSites();
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const file = new File(["hello"], "report.pdf", { type: "application/pdf" });
+
+    await act(async () => {
+      fireEvent.change(input, { target: { files: [file] } });
+    });
+
+    expect(uploadButton().disabled).toBe(false);
+  });
+
+  it("lists the files that are queued, so 'nothing happened' is visible", async () => {
+    await renderSites();
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    await act(async () => {
+      fireEvent.change(input, {
+        target: { files: [new File(["a"], "a.pdf"), new File(["b"], "b.pdf")] },
+      });
+    });
+    expect(uploadButton().textContent).toMatch(/2 file/);
+    const selection = screen.getByTestId("upload-selection");
+    expect(selection.textContent).toMatch(/a\.pdf/);
+    expect(selection.textContent).toMatch(/b\.pdf/);
+  });
+
+  it("keeps the selection when the input re-renders", async () => {
+    /* The live-FileList failure: a copy of the list survives a re-render, a
+       reference to the input's own list does not. Typing in the source-name
+       field is the simplest thing that re-renders the card. */
+    await renderSites();
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    await act(async () => {
+      fireEvent.change(input, { target: { files: [new File(["a"], "a.pdf")] } });
+    });
+    expect(uploadButton().disabled).toBe(false);
+
+    const sourceName = screen.getByPlaceholderText(/Partner evaluations/i);
+    await act(async () => {
+      fireEvent.change(sourceName, { target: { value: "Batch one" } });
+    });
+
+    expect(uploadButton().disabled).toBe(false);
+    expect(uploadButton().textContent).toMatch(/1 file/);
+  });
+
+  it("uploads the chosen files when pressed", async () => {
+    await renderSites();
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    await act(async () => {
+      fireEvent.change(input, { target: { files: [new File(["a"], "a.pdf")] } });
+    });
+
+    kbUploadWithProgress.mockResolvedValue({
+      job_id: "kbj_1",
+      files: ["a.pdf"],
+      bytes_received: 1,
+    });
+    kbGet.mockImplementation((path: string) => {
+      if (path.includes("/jobs/")) {
+        return Promise.resolve({
+          job: { status: "complete", stage: "finished", detail: { imported: 1 } },
+        });
+      }
+      if (path.endsWith("/sites")) return Promise.resolve({ sites: [] });
+      if (path.endsWith("/documents")) return Promise.resolve({ documents: [] });
+      if (path.includes("/discovery-runs")) return Promise.resolve({ runs: [] });
+      return Promise.resolve({});
+    });
+
+    await act(async () => {
+      fireEvent.click(uploadButton());
+    });
+
+    expect(kbUploadWithProgress).toHaveBeenCalledTimes(1);
+    const [, form] = kbUploadWithProgress.mock.calls[0];
+    expect(form).toBeInstanceOf(FormData);
+    expect((form as FormData).getAll("files").length).toBe(1);
+  });
+});
