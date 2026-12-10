@@ -13,6 +13,11 @@ interface InstanceRow {
   auto_accept_threshold: number;
   database_name: string | null;
   mcp_url: string | null;
+  // One address per knowledge base: /<slug>/api/v1, /<slug>/mcp, /<slug>/redoc
+  // (`slug` is declared above.)
+  // On-disk size of the instance database, from PostgreSQL. Null while the
+  // database is still provisioning.
+  disk_size_bytes: number | null;
   created_at: string;
   counts: {
     sites: number;
@@ -24,7 +29,27 @@ interface InstanceRow {
   };
 }
 
-type CreateMode = "core" | "unhcr" | "demo";
+type CreateMode = "core" | "demo";
+
+/** Bytes as a short human size. Null means "not provisioned yet", not zero. */
+function formatBytes(value: number | null | undefined): string {
+  if (value == null) return "—";
+  if (value < 1024) return `${value} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let size = value / 1024;
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit += 1;
+  }
+  // One decimal below 10, none above: "3.4 MB" is useful, "148.2 MB" is noise.
+  return `${size < 10 ? size.toFixed(1) : Math.round(size)} ${units[unit]}`;
+}
+
+/** Absolute URL for anything on this origin, so a copied link is usable. */
+function absolute(path: string): string {
+  return typeof window === "undefined" ? path : `${window.location.origin}${path}`;
+}
 
 export default function KBInstancesPage() {
   const navigate = useNavigate();
@@ -36,6 +61,9 @@ export default function KBInstancesPage() {
   const [description, setDescription] = useState("");
   const [mode, setMode] = useState<CreateMode>("core");
   const [busy, setBusy] = useState(false);
+  // A one-line confirmation: duplicating and copy-link both need to say what
+  // happened, and neither is worth a modal.
+  const [notice, setNotice] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
 
   const load = async () => {
@@ -85,6 +113,35 @@ export default function KBInstancesPage() {
       setError(err.message);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const duplicate = async (row: InstanceRow) => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const created = await kbPost<{ instance: InstanceRow }>(`/instances/${row.id}/duplicate`, {
+        name: `${row.name} (copy)`,
+      });
+      await load();
+      setNotice(`Created ${created.instance.name} — same ontology, templates and sources.`);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyLink = async (path: string) => {
+    const url = absolute(path);
+    try {
+      await navigator.clipboard.writeText(url);
+      setNotice(`Link copied: ${url}`);
+    } catch {
+      // Clipboard access needs a secure context; say the URL rather than
+      // pretending the copy worked.
+      setNotice(`Copy this link: ${url}`);
     }
   };
 
@@ -184,13 +241,6 @@ export default function KBInstancesPage() {
                   "broad enough to extract.",
               },
               {
-                key: "unhcr",
-                title: "UNHCR ontology preset",
-                body:
-                  "The full authored HKO ontology (80+ types) and its six knowledge-card templates, " +
-                  "for a deployment that is UNHCR.",
-              },
-              {
                 key: "demo",
                 title: "Full demonstration",
                 body:
@@ -216,6 +266,15 @@ export default function KBInstancesPage() {
             </button>
           </div>
         </form>
+      )}
+
+      {notice && (
+        <p className="ds-field__hint" role="status" style={{ marginBottom: "var(--space-3)" }}>
+          {notice}{" "}
+          <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => setNotice(null)}>
+            Dismiss
+          </button>
+        </p>
       )}
 
       {loading ? (
@@ -259,10 +318,25 @@ export default function KBInstancesPage() {
                 <span className="ds-badge">{row.counts.entities} entities</span>
                 <span className="ds-badge">{row.counts.pages} cards</span>
                 <span className="ds-badge">{row.counts.pending_suggestions} pending</span>
+                <span
+                  className="ds-badge"
+                  title="On-disk size of this knowledge base's own database, indexes included"
+                >
+                  <i className="fa-solid fa-hard-drive" aria-hidden="true" /> {formatBytes(row.disk_size_bytes)}
+                </span>
               </div>
+
+              {/* One address per knowledge base. The API and the MCP server are
+                  both reachable under this slug, on the same origin, so a link
+                  can be handed to a person or an agent without a port number. */}
+              <p className="ds-field__hint" style={{ marginTop: 0 }}>
+                <a href={`/${row.slug}/redoc`} target="_blank" rel="noreferrer">
+                  <i className="fa-solid fa-book" aria-hidden="true" /> API documentation
+                </a>{" "}
+                · <code>/{row.slug}/api/v1</code> · <code>/{row.slug}/mcp</code>
+              </p>
               <p className="ds-field__hint" style={{ marginTop: 0 }}>
                 Database <code>{row.database_name || "provisioning…"}</code>
-                {row.mcp_url ? <> · MCP <code>{row.mcp_url}</code></> : null}
               </p>
               <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap" }}>
                 <Link to={`/kb/${row.id}`} className="ds-btn ds-btn--primary ds-btn--sm">
@@ -275,6 +349,22 @@ export default function KBInstancesPage() {
                   aria-expanded={editingId === row.id}
                 >
                   {editingId === row.id ? "Close editor" : "Edit details"}
+                </button>
+                <button
+                  type="button"
+                  className="ds-btn ds-btn--secondary ds-btn--sm"
+                  onClick={() => duplicate(row)}
+                  disabled={busy}
+                  title="Same ontology, card templates and sources; no documents or cards"
+                >
+                  Duplicate
+                </button>
+                <button
+                  type="button"
+                  className="ds-btn ds-btn--ghost ds-btn--sm"
+                  onClick={() => copyLink(`/kb/${row.id}`)}
+                >
+                  Copy link
                 </button>
                 <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => archive(row)}>
                   {row.status === "archived" ? "Restore" : "Archive"}

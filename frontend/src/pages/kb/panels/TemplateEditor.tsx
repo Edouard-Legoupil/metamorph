@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import DesignAssistantPanel from "./DesignAssistantPanel";
 import { kbPatch, kbPost } from "../kbApi";
 import type { KBInstance } from "../WorkspacePage";
 
@@ -203,6 +204,7 @@ export default function TemplateEditor({
   const canSave = Boolean(report?.valid) && (!impact.length || acknowledged);
 
   return (
+    <>
     <section className="ds-card" aria-label={`Edit ${template.name}`}>
       <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)", justifyContent: "space-between", alignItems: "flex-start" }}>
         <div>
@@ -490,6 +492,12 @@ export default function TemplateEditor({
         )}
       </div>
     </section>
+      <DesignAssistantPanel
+        instance={instance}
+        kind="template"
+        document={{ entity_type: entityType, name, description, sections }}
+      />
+    </>
   );
 }
 

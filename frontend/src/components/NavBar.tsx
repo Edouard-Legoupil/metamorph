@@ -55,6 +55,17 @@ export default function NavBar() {
 
   const isActive = (to: string) => loc.pathname === to || loc.pathname.startsWith(to + "/");
 
+  // The switcher is a control for "which knowledge base am I looking at", so it
+  // belongs only where one is implied. On the landing page (/kb) nothing is
+  // selected yet — offering a selector there asks a question before the premise
+  // exists — and /admin is platform-level, not per knowledge base.
+  const showsInstanceContext =
+    loc.pathname === "/curate" ||
+    loc.pathname === "/cards" ||
+    loc.pathname.startsWith("/cards/") ||
+    loc.pathname === "/search" ||
+    (loc.pathname.startsWith("/kb/") && loc.pathname !== "/kb/");
+
   return (
     <header className="ds-nav">
       <div className="ds-nav__bar">
@@ -80,7 +91,7 @@ export default function NavBar() {
         </nav>
 
         <div className="ds-nav__actions">
-          <InstanceSwitcher />
+          {showsInstanceContext && <InstanceSwitcher />}
           <div className="ds-nav__settings">
             <LanguageToggle />
             <ThemeToggle />

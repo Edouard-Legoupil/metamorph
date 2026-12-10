@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { kbGet, kbPost, kbPut, statusTone } from "../kbApi";
+import DesignAssistantPanel from "./DesignAssistantPanel";
 import type { KBInstance } from "../WorkspacePage";
 
 interface Population {
@@ -495,6 +496,10 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
           </div>
         </section>
       )}
+
+      {/* Reviews the draft in the editor, not the published version: advice is
+          useful while writing, and arrives too late after publishing. */}
+      <DesignAssistantPanel instance={instance} kind="ontology" document={doc} disabled={busy} />
     </div>
   );
 }
