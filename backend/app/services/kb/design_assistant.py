@@ -276,8 +276,8 @@ def check_template(document: Dict[str, Any], ontology: Optional[Dict[str, Any]] 
 # Model commentary
 # ----------------------------------------------------------------------
 _ONTOLOGY_PROMPT = """You are reviewing a knowledge-graph ontology before it is used to
-extract facts from a humanitarian document corpus. You are not rewriting it; you
-are giving a colleague a short, specific critique they can act on.
+extract facts from a document corpus. You are not rewriting it; you are giving a
+colleague a short, specific critique they can act on.
 
 Answer in at most 300 words, as JSON:
 {"verdict": "solid" | "workable" | "needs-work",

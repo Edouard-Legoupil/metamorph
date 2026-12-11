@@ -81,7 +81,7 @@
 
 <https://metamorph.example.org/ontology/core> a owl:Ontology ;
   rdfs:label       "Metamorph Core Knowledge Ontology" ;
-  rdfs:comment     "A small, general-purpose starter vocabulary for humanitarian and development knowledge bases: agents, places, activities, information resources, indicators and context." ;
+  rdfs:comment     "A small, general-purpose starter vocabulary for any document corpus: agents, places, activities, information resources, indicators and context." ;
   owl:versionInfo  "1.0" ;
   dc:license       "CC BY 4.0" ;
   dcterms:description "Deliberately minimal. Twenty-three classes, five of them abstract, twelve object properties and a small SKOS layer. Extend per deployment rather than importing a domain taxonomy." .
@@ -230,7 +230,7 @@
 
 :Situation a owl:Class ;
   rdfs:label   "Situation" ;
-  rdfs:comment "A described state of affairs in a place and period: a displacement crisis, an emergency, an operation's context." .
+  rdfs:comment "A described state of affairs in a place and period: an emergency, a market shift, an operational context, a crisis." .
 
 :Event a owl:Class ;
   rdfs:label   "Event" ;
@@ -565,7 +565,7 @@
   rdfs:domain  :Situation ;
   rdfs:range   xsd:string ;
   rdfs:label   "Situation type" ;
-  rdfs:comment "Displacement, emergency, protracted crisis, recovery." .
+  rdfs:comment "Emergency, protracted crisis, recovery, displacement, market change — drawn from the SituationScheme below." .
 
 :period a owl:DatatypeProperty ;
   rdfs:domain  :Situation ;
@@ -642,7 +642,7 @@
 
 :SectorScheme a skos:ConceptScheme ;
   rdfs:label       "Sector" ;
-  rdfs:comment     "Common humanitarian and development sectors. Aligned with the IATI sector vocabulary and the cluster system, without importing either." .
+  rdfs:comment     "Common sectors in aid and development work. Aligned with the IATI sector vocabulary and the cluster system, without importing either. Replace or extend it for another domain." .
 
 :WASH a skos:Concept ;
   skos:inScheme :SectorScheme ;

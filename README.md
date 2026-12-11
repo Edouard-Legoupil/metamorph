@@ -1,7 +1,7 @@
-# Metamorph — Humanitarian Knowledge Pipeline
+# Metamorph — Knowledge Base Factory for Agents and Humans Alike
 
-A document-to-knowledge intelligence system for UN and international humanitarian
-organisations.
+A document-to-knowledge intelligence system for any organisation with a document
+corpus and a decision to make from it.
 
 ![System blueprint](docs/blueprint.png)
 
@@ -10,6 +10,36 @@ base, and exposes it to both people and agents. It ingests the documents an
 organisation already has, extracts ontology-bound facts into a knowledge graph,
 classifies each document against strategic frameworks, and lets curators turn
 that into knowledge cards with per-claim citations.
+
+> **Developed in a humanitarian context; not limited to one.**
+>
+> Metamorph was built for and with humanitarian organisations, and that is where
+> its defaults were tested: the demo corpus, the worked examples and the vocabulary
+> in the starter ontology all come from that setting.
+>
+> Nothing in the system depends on it. The code has no humanitarian branch: the
+> extraction and narrative prompts name no domain, and the schema has no
+> humanitarian-only column or entity type. A knowledge base is defined by **the
+> ontology you give it and the framework you score against** — both yours to
+> author, and the starter vocabulary is deliberately general (agents, places,
+> activities, documents, policy, indicators, context).
+>
+> Two things still lean humanitarian, and they are content rather than
+> architecture: the starter ontology's **sector list** (water, health, education,
+> protection…, aligned to the IATI vocabulary) and the **demo corpus**. Both are
+> editable or replaceable, and a domain that does not fit them should change them
+> rather than work around them.
+>
+> The same pipeline serves a research institute tracking its publications, a
+> law firm mapping case law to practice areas, a consultancy curating its bid
+> evidence, a public body answering parliamentary questions, or a company
+> organising its technical documentation. What changes is the ontology, the card
+> templates and the framework; what stays is the method: ingest, extract against a
+> closed vocabulary, score against a framework, curate with provenance.
+>
+> Where a default is humanitarian, it is a **default, not a constraint** — say so
+> if you find one that is not configurable, because that is a bug rather than a
+> design decision.
 
 ---
 
@@ -262,16 +292,24 @@ with the publisher.
 
 ## What this is for
 
-Humanitarian organisations produce and consume enormous volumes of documents —
-policy frameworks, field assessments, evaluation reports, situation reports,
-funding agreements, SOPs. That knowledge exists, but it is buried, siloed, and
-inaccessible at the moment it matters most: when a proposal deadline approaches,
-when a new staff member needs the context, when a programme team needs to know
-what the evidence says about an intervention.
+Every organisation with a serious document corpus runs into the same wall. Policy
+frameworks, programme assessments, evaluation reports, legal opinions, technical
+manuals, funding agreements, SOPs — the material is voluminous, and it is buried,
+siloed, and inaccessible at the moment it matters most: when a proposal deadline
+approaches, when a new staff member needs the context, when a team needs to know
+what the evidence says before committing to a course of action.
 
 This project changes that. It turns a passive document library into a living,
 queryable knowledge base — and connects that knowledge base to the generation of
 higher-quality project proposals.
+
+The worked examples in this README are humanitarian, and the demo corpus is a real
+humanitarian library, because that is the setting the project was built in and
+tested against. Everything below describes the *method*; substitute your own
+ontology, card templates and framework and it applies just as well to a research
+institute tracking its publications, a law firm mapping case law to practice
+areas, a consultancy curating its bid evidence, or a public body answering
+parliamentary questions.
 
 ### The pipeline, in three stages
 
@@ -288,11 +326,15 @@ surfaced rather than silently overwritten, and delta alerts tell curators when n
 data affects an existing card.
 
 **Human-curated knowledge cards.** The primary output is a wiki of knowledge
-entities organised through six card templates — the single curated layer between
-the graph and any downstream use. The graph pre-populates drafts; human judgement
+entities organised through card templates — the single curated layer between the
+graph and any downstream use. The graph pre-populates drafts; human judgement
 provides interpretation, synthesis and sign-off.
 
-### The six card types
+### The six card types in the worked example
+
+Card templates are authored, not fixed: a preset supplies a starting set, and a
+knowledge base may add, edit or drop templates. The humanitarian preset used
+throughout this README supplies six.
 
 | Card | Answers |
 |---|---|

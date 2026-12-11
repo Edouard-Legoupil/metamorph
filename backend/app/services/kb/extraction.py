@@ -11,9 +11,9 @@ text" and "we have facts".
 
 Design constraints
 ------------------
-* **Rules first.** Extraction must work with no model server. A humanitarian
-  deployment with no GPU still has to produce a usable graph, so the
-  deterministic passes below are the default (``KB_EXTRACTION_MODE=rules``).
+* **Rules first.** Extraction must work with no model server. A deployment with
+  no GPU still has to produce a usable graph, so the deterministic passes below
+  are the default (``KB_EXTRACTION_MODE=rules``).
 * **Ontology-bound.** Only entity types, properties and relationships declared
   by the instance's ontology may become facts. Anything else is reported as an
   *unmapped signal* so the existing refinement loop can propose an ontology
@@ -702,7 +702,10 @@ def _llm_extract(
         for r in index.relations
     ][:120]
     prompt = (
-        "You extract facts from a humanitarian document into a fixed ontology.\n"
+        # "a document", not "a humanitarian document": the domain is defined by
+        # the ontology supplied below, and a prompt that names one domain quietly
+        # biases extraction in a system meant to serve any organisation.
+        "You extract facts from a document into a fixed ontology.\n"
         "Return JSON only, with this shape:\n"
         '{"entities":[{"name":str,"entity_type":str}],'
         '"triples":[{"subject":str,"subject_type":str,"predicate":str,'

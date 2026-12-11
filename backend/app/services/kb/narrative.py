@@ -519,7 +519,7 @@ def gather(
 # ----------------------------------------------------------------------
 # Generation
 # ----------------------------------------------------------------------
-SYSTEM_PROMPT = """You are a senior humanitarian knowledge curator writing one section of a knowledge card.
+SYSTEM_PROMPT = """You are a senior knowledge curator writing one section of a knowledge card.
 
 Absolute rules:
 - Use ONLY the numbered evidence provided. Do not add facts, figures, dates, names or context from your own knowledge.
