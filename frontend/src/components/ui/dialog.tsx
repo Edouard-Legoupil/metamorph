@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { createPortal } from 'react-dom';
 
 /**
  * Accessible modal with real open state. The previous stub ignored the `open`
@@ -7,6 +8,13 @@ import * as React from 'react';
  *   <Dialog open={x} onOpenChange={setX}> ... <DialogContent> ...
  * so honour both controlled and uncontrolled use, close on Escape and on
  * backdrop click, and render content only while open.
+ *
+ * The content is portalled to `document.body`. A `position: fixed` element is
+ * positioned against its nearest *containing block*, and an ancestor with
+ * `container-type` is one — `.kb-workspace__content` sets `container-type:
+ * inline-size` for its container queries, which trapped the overlay inside the
+ * 17,000px-tall workspace column and put the modal ~8,500px below the fold.
+ * Portalling makes the dialog independent of wherever it is mounted.
  */
 
 interface DialogCtx {
@@ -78,7 +86,8 @@ export const DialogContent = React.forwardRef<HTMLDivElement, React.HTMLAttribut
     }, [ctx]);
 
     if (!ctx?.open) return null;
-    return (
+    if (typeof document === "undefined") return null;
+    return createPortal(
       <div
         className="ds-overlay"
         role="presentation"
@@ -89,7 +98,8 @@ export const DialogContent = React.forwardRef<HTMLDivElement, React.HTMLAttribut
         <div ref={ref} className={`ds-modal ${className}`} role="dialog" aria-modal="true" {...props}>
           {children}
         </div>
-      </div>
+      </div>,
+      document.body
     );
   }
 );

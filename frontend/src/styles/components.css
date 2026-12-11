@@ -203,6 +203,9 @@
 @media (max-width: 639px) {
   .ds-modal { max-height: 85vh; border-bottom: none; }
 }
+/* A details modal holds tables and evidence; the default 32rem reading width
+   would force horizontal scrolling inside it. */
+.ds-modal--wide { max-width: 56rem; }
 
 @keyframes ds-fade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes ds-slide { from { transform: translateY(1rem); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
