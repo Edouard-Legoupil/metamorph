@@ -23,6 +23,15 @@ os.environ.setdefault("RATE_LIMIT_ENABLED", "false")
 # Tests that exercise ingestion write into the working directory; keep those
 # artefacts inside a temp tree so a run never litters the checkout.
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+# Uploads now retain the original file on disk, so any test that imports one needs
+# a writable directory. The deployment mounts /app/uploads; a test process has no
+# reason to be able to write there, and a failure to do so surfaces as a per-file
+# problem (correctly) that would fail tests for an unrelated reason.
+import tempfile as _tempfile  # noqa: E402
+
+os.environ.setdefault(
+    "KB_ORIGINALS_DIR", _tempfile.mkdtemp(prefix="kb-test-originals-")
+)
 
 
 # ----------------------------------------------------------------------

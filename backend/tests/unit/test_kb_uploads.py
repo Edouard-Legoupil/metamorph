@@ -20,8 +20,14 @@ from app.services.kb import uploads
 
 
 @pytest.fixture()
-def kb(tmp_path):
+def kb(tmp_path, monkeypatch):
     from app.models.sql.kb import KBBase, KBInstance
+
+    # Originals are kept on disk now, so every import needs somewhere to put them.
+    # A deployment that cannot write there reports it per file (see
+    # `store_original`), which is the right behaviour and would otherwise make
+    # these tests fail for a reason that has nothing to do with what they test.
+    monkeypatch.setenv("KB_ORIGINALS_DIR", str(tmp_path / "originals"))
 
     engine = create_engine(f"sqlite+pysqlite:///{tmp_path / 'kb.db'}")
     KBBase.metadata.create_all(engine)
