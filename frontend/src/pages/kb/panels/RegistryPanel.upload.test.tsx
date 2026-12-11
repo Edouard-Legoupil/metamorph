@@ -45,8 +45,11 @@ const instance = {
 
 function mockApi() {
   kbGet.mockImplementation((path: string) => {
-    if (path.endsWith("/sites")) return Promise.resolve({ sites: [] });
-    if (path.endsWith("/documents")) return Promise.resolve({ documents: [] });
+    // Match the pathname, not the whole URL: the document list is paged and
+    // sorted, so it arrives with a query string.
+    const pathname = path.split("?")[0];
+    if (pathname.endsWith("/sites")) return Promise.resolve({ sites: [], totals: null });
+    if (pathname.endsWith("/documents")) return Promise.resolve({ documents: [], total: 0 });
     if (path.includes("/discovery-runs")) return Promise.resolve({ runs: [] });
     if (path.endsWith("/upload-limits"))
       return Promise.resolve({
@@ -202,13 +205,14 @@ describe("the upload control", () => {
       bytes_received: 1,
     });
     kbGet.mockImplementation((path: string) => {
+      const pathname = path.split("?")[0];
       if (path.includes("/jobs/")) {
         return Promise.resolve({
           job: { status: "complete", stage: "finished", detail: { imported: 1 } },
         });
       }
-      if (path.endsWith("/sites")) return Promise.resolve({ sites: [] });
-      if (path.endsWith("/documents")) return Promise.resolve({ documents: [] });
+      if (pathname.endsWith("/sites")) return Promise.resolve({ sites: [], totals: null });
+      if (pathname.endsWith("/documents")) return Promise.resolve({ documents: [], total: 0 });
       if (path.includes("/discovery-runs")) return Promise.resolve({ runs: [] });
       return Promise.resolve({});
     });

@@ -186,15 +186,63 @@ export default function RegistryPanel({
     total?: number;
   } | null>(null);
 
+  // Paging and server-side ordering. The list used to be fetched once, capped at
+  // 200 server-side, and filtered and sorted in the browser — so a queue of 1494
+  // candidates rendered 200 rows and looked complete, and a column sort reordered
+  // only those 200. Both are now the server's job, and the header states how many
+  // of how many are on screen.
+  const PAGE_SIZE = 100;
+  const [page, setPage] = useState(0);
+  const [documentTotal, setDocumentTotal] = useState(0);
+  const [corpus, setCorpus] = useState<{
+    documents: number;
+    ingested: number;
+    candidate: number;
+    linked_documents: number;
+    unlinked_documents: number;
+    documents_in_multiple_references: number;
+    by_status: Record<string, number>;
+  } | null>(null);
+
+  const documentQuery = (overrides: { page?: number } = {}) => {
+    const params = new URLSearchParams({
+      limit: String(PAGE_SIZE),
+      offset: String((overrides.page ?? page) * PAGE_SIZE),
+      sort: sort.key,
+      direction: sort.dir,
+    });
+    const effectiveStatus = statusFilter === "all" ? "" : statusFilter;
+    if (effectiveStatus) params.set("status", effectiveStatus);
+    if (siteFilter) params.set("site_id", siteFilter);
+    return params.toString();
+  };
+
+  const loadDocuments = async (overrides: { page?: number } = {}) => {
+    const data = await kbGet<{
+      documents: Document[];
+      total: number;
+      offset: number;
+      limited?: boolean;
+    }>(`/instances/${instance.id}/documents?${documentQuery(overrides)}`);
+    // A payload without `documents` (an older server, a proxy returning `{}`)
+    // must render an empty table, not crash the whole workspace on
+    // `documents.length`.
+    setDocuments(data.documents ?? []);
+    setDocumentTotal(data.total ?? (data.documents?.length ?? 0));
+  };
+
   const load = async () => {
     setLoading(true);
     try {
       const [siteData, docData, runData] = await Promise.all([
-        kbGet<{ sites: Site[] }>(`/instances/${instance.id}/sites`),
-        kbGet<{ documents: Document[] }>(`/instances/${instance.id}/documents`),
+        kbGet<{ sites: Site[]; totals: typeof corpus }>(`/instances/${instance.id}/sites`),
+        kbGet<{ documents: Document[]; total: number }>(
+          `/instances/${instance.id}/documents?${documentQuery()}`
+        ),
         kbGet<{ runs: DiscoveryRun[] }>(`/instances/${instance.id}/discovery-runs?limit=50`),
       ]);
       setSites(siteData.sites);
+      setCorpus(siteData.totals ?? null);
       // State the upload limit before someone spends minutes uploading
       // something that would be refused. Fetched with the rest rather than on
       // demand so the hint is there when the form opens.
@@ -203,7 +251,8 @@ export default function RegistryPanel({
       )
         .then((data) => setUploadLimits(data.limits))
         .catch(() => setUploadLimits(null));
-      setDocuments(docData.documents);
+      setDocuments(docData.documents ?? []);
+      setDocumentTotal(docData.total ?? (docData.documents?.length ?? 0));
       setRuns(runData.runs);
       setError(null);
     } catch (err: any) {
@@ -221,6 +270,14 @@ export default function RegistryPanel({
     setStatusFilter(view === "candidates" ? "candidate" : "all");
   }, [view]);
 
+  // Filters, ordering and paging are all server-side now, so each change refetches
+  // the page rather than re-filtering an already-truncated list in the browser.
+  // `filtered` below is the returned page; it no longer stands in for the corpus.
+  useEffect(() => {
+    loadDocuments().catch((err: any) => setError(err.message));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [instance.id, statusFilter, siteFilter, sort.key, sort.dir, page]);
+
   // The kind is authoritative from the API; the fallback keeps an older payload
   // (or a test fixture) working rather than silently filing every reference
   // under "website".
@@ -232,33 +289,27 @@ export default function RegistryPanel({
   );
   const referenceCounts = useMemo(() => {
     const total = { documents: 0, ingested: 0 };
-    sites.forEach((site) => {
+    // The visible kind only. Summing every reference while the heading says
+    // "these N references" produced a total that matched neither the tab nor the
+    // corpus — the arithmetic the user was right to distrust.
+    references.forEach((site) => {
       total.documents += site.counts?.documents ?? 0;
       total.ingested += site.counts?.ingested ?? 0;
     });
     return total;
-  }, [sites]);
+  }, [references]);
 
-  const filtered = useMemo(
-    () =>
-      sortRows(
-        documents
-          .filter((doc) => statusFilter === "all" || doc.status === statusFilter)
-          .filter((doc) =>
-            siteFilter === ""
-              ? true
-              : siteFilter === "none"
-              ? !doc.site_id
-              : doc.site_id === siteFilter
-          ),
-        sort.key,
-        sort.dir
-      ),
-    [documents, statusFilter, siteFilter, sort]
-  );
+  // The server has already filtered, ordered and paged this list; re-filtering
+  // it here would re-apply the same predicates to one page and, worse, re-sort
+  // the page as if it were the whole set.
+  const filtered = documents;
+  const pageStart = page * PAGE_SIZE;
+  const pageEnd = pageStart + filtered.length;
 
-  // Select-all operates on what is on screen, not on the whole registry: a
-  // curator who filtered to "candidate" and pressed select-all means those.
+  // Select-all operates on the page, and says so. A separate action selects every
+  // document matching the filter, because "reject all" after filtering to 1494
+  // candidates is a statement about 1494 documents, not about the hundred that
+  // happen to be visible.
   const selectable = useMemo(
     () => filtered.filter((doc) => doc.status === "candidate").map((doc) => doc.id),
     [filtered]
@@ -266,12 +317,36 @@ export default function RegistryPanel({
   const allSelected = selectable.length > 0 && selectable.every((id) => selected.includes(id));
   const someSelected = selectable.some((id) => selected.includes(id)) && !allSelected;
 
-  const toggleSort = (key: SortKey) =>
+  const selectEveryMatching = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const params = new URLSearchParams();
+      const effectiveStatus = statusFilter === "all" ? "" : statusFilter;
+      if (effectiveStatus) params.set("status", effectiveStatus);
+      if (siteFilter) params.set("site_id", siteFilter);
+      const data = await kbGet<{ ids: string[]; total: number }>(
+        `/instances/${instance.id}/documents/ids?${params.toString()}`
+      );
+      setSelected(data.ids);
+      setNotice(
+        `Selected all ${data.total} bound document(s) matching the filter — across every page, not just this one.`
+      );
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleSort = (key: SortKey) => {
+    setPage(0);
     setSort((prev) =>
       prev.key === key
         ? { key, dir: prev.dir === "asc" ? "desc" : "asc" }
         : { key, dir: initialDirection(key) }
     );
+  };
 
   const toggleAll = () =>
     setSelected((prev) => {
@@ -1053,8 +1128,26 @@ export default function RegistryPanel({
                   : "Each dump is a group of uploaded files. Add more files to a dump by uploading again with the same source name. Removing a reference keeps its documents."}
               </p>
               <p className="ds-field__hint" style={{ marginBottom: 0 }}>
-                {referenceCounts.documents} document(s) across {sites.length} reference(s), of which{" "}
-                {referenceCounts.ingested} ingested into the knowledge base.
+                {corpus ? (
+                  <>
+                    The knowledge base holds <strong>{corpus.documents}</strong> document(s) —{" "}
+                    {corpus.by_status?.candidate ?? 0} candidate, {corpus.ingested} ingested.{" "}
+                    These {references.length} reference(s) account for{" "}
+                    <strong>{referenceCounts.documents}</strong> document link(s)
+                    {corpus.unlinked_documents > 0
+                      ? `, and ${corpus.unlinked_documents} document(s) belong to no reference`
+                      : ""}
+                    .
+                    {corpus.documents_in_multiple_references > 0
+                      ? ` A document can belong to several references, so the per-reference counts add up to more than the corpus: ${corpus.documents_in_multiple_references} document(s) are linked from more than one.`
+                      : ""}
+                  </>
+                ) : (
+                  <>
+                    {referenceCounts.documents} document link(s) across {sites.length}{" "}
+                    reference(s).
+                  </>
+                )}
               </p>
             </div>
             {references.length === 0 ? (
@@ -1566,10 +1659,21 @@ export default function RegistryPanel({
 
         <div className="ds-tabs" style={{ marginTop: "var(--space-3)" }}>
           {STATUS_FILTERS.map((status) => {
-            const count = status === "all" ? documents.length : documents.filter((d) => d.status === status).length;
+            // Only the active tab has an exact count, because only its documents
+            // were fetched. The others show the corpus total from /sites/totals
+            // when the filter is "all", and nothing when it is not — a number
+            // computed from one page would be wrong in a way that looks precise.
+            const corpusCount =
+              corpus && siteFilter === ""
+                ? status === "all"
+                  ? corpus.documents
+                  : corpus.by_status?.[status]
+                : undefined;
+            const count =
+              statusFilter === status ? documentTotal : corpusCount;
             return (
-              <button key={status} type="button" className="ds-tab" aria-selected={statusFilter === status} onClick={() => setStatusFilter(status)}>
-                {status} <span className="ds-badge">{count}</span>
+              <button key={status} type="button" className="ds-tab" aria-selected={statusFilter === status} onClick={() => { setPage(0); setStatusFilter(status); }}>
+                {status} <span className="ds-badge">{count ?? "–"}</span>
               </button>
             );
           })}
@@ -1577,14 +1681,14 @@ export default function RegistryPanel({
 
         {siteFilter !== "" && (
           <p className="ds-field__hint" style={{ marginTop: "var(--space-2)" }}>
-            Showing{" "}
+            Filtered to{" "}
             <strong>
               {siteFilter === "none"
                 ? "documents with no source"
                 : sites.find((s) => s.id === siteFilter)?.name || "one source"}
             </strong>{" "}
-            — {filtered.length} of {documents.length}.{" "}
-            <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => setSiteFilter("")}>
+            — {documentTotal} document(s).{" "}
+            <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => { setPage(0); setSiteFilter(""); }}>
               Clear
             </button>
           </p>
@@ -1877,6 +1981,62 @@ export default function RegistryPanel({
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {/* Page position and controls. The old table had no footer because it had
+            no pages: it silently showed the first 200 rows of whatever matched.
+            The count is stated as "X–Y of Z" so a page can never be mistaken for
+            the whole set. */}
+        {documentTotal > 0 && (
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              gap: "var(--space-2)",
+              alignItems: "center",
+              marginTop: "var(--space-3)",
+            }}
+          >
+            <span className="ds-field__hint" style={{ margin: 0 }}>
+              Showing {pageStart + 1}–{pageEnd} of <strong>{documentTotal}</strong>{" "}
+              document(s)
+              {documentTotal > filtered.length ? ` · ${PAGE_SIZE} per page` : ""}
+            </span>
+            {documentTotal > PAGE_SIZE && (
+              <>
+                <button
+                  type="button"
+                  className="ds-btn ds-btn--secondary ds-btn--sm"
+                  disabled={page === 0 || loading}
+                  onClick={() => setPage((prev) => Math.max(0, prev - 1))}
+                >
+                  Previous
+                </button>
+                <span className="ds-field__hint" style={{ margin: 0 }}>
+                  Page {page + 1} of {Math.max(1, Math.ceil(documentTotal / PAGE_SIZE))}
+                </span>
+                <button
+                  type="button"
+                  className="ds-btn ds-btn--secondary ds-btn--sm"
+                  disabled={pageEnd >= documentTotal || loading}
+                  onClick={() => setPage((prev) => prev + 1)}
+                >
+                  Next
+                </button>
+              </>
+            )}
+            {view === "candidates" && documentTotal > filtered.length && (
+              <button
+                type="button"
+                className="ds-btn ds-btn--ghost ds-btn--sm"
+                onClick={selectEveryMatching}
+                disabled={busy}
+                title="Select every document matching the current filter, across all pages"
+              >
+                Select all {documentTotal} matching
+              </button>
+            )}
           </div>
         )}
       </section>
