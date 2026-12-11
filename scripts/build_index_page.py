@@ -254,6 +254,19 @@ section:first-of-type { border-top: 0; }
 }
 .theme input:focus-visible + .switch { outline: 2px solid var(--color-focus-ring); outline-offset: 2px; }
 
+/* An icon-only control: a 44px target, so it is as easy to hit as the button
+   beside it, with a visible border that matches the theme switch's weight. */
+.icon-link {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 2.75rem; height: 2.75rem;
+  border: var(--border-width) solid var(--color-border-strong);
+  color: var(--color-text-secondary); background: var(--color-bg);
+  text-decoration: none;
+  transition: color var(--dur-hover) var(--ease-out), border-color var(--dur-hover) var(--ease-out);
+}
+.icon-link:hover { color: var(--color-text-primary); border-color: var(--color-text-primary); }
+.icon-link svg { width: 1.15rem; height: 1.15rem; display: block; }
+
 /* ---- hero -------------------------------------------------------------- */
 .hero { padding-block: clamp(var(--space-6), 7vw, var(--space-8)) clamp(var(--space-5), 5vw, var(--space-7)); }
 .lede { font-size: var(--text-lead); color: var(--color-text-secondary); max-width: 52ch; margin-bottom: var(--space-5); text-wrap: pretty; }
@@ -978,15 +991,22 @@ BODY = """
       <p class="eyebrow">Get started</p>
       <div class="grid grid--2">
         <div>
-          <h2>One command on a host with PostgreSQL</h2>
+          <h2>Clone it, then one command on a host with PostgreSQL</h2>
           <p class="measure">
             The stack is deliberately small: the backend image builds the front end and
             serves it, and reads PostgreSQL and a model endpoint from the host. No
             Redis, Celery, object store, wiki engine or reverse proxy to operate.
           </p>
-          <pre><code>./start_c.sh              # build and start
+          <pre><code>git clone https://github.com/Edouard-Legoupil/metamorph.git
+cd metamorph
+cp .env.example .env      # set DATABASE_URL, MCP_API_KEY, SECRET_KEY
+./start_c.sh              # build and start
 ./start_c.sh --skip-build # reuse images
 ./start_c.sh --help</code></pre>
+          <p class="note">
+            Source, issues and releases:
+            <a href="https://github.com/Edouard-Legoupil/metamorph">github.com/Edouard-Legoupil/metamorph</a>
+          </p>
           <p class="note">
             API and interface on <code>127.0.0.1:8000</code> · health at
             <code>/health</code> · OpenAPI at <code>/docs</code>. Without a model
@@ -1043,6 +1063,14 @@ BODY = """
           <li><a href="ontology/">Ontology</a></li>
           <li><a href="plans/">Alignment plans</a></li>
           <li><a href="guide/IMPLEMENTATION_BACKLOG.html">What is built</a></li>
+        </ul>
+      </div>
+      <div>
+        <h3>Source</h3>
+        <ul>
+          <li><a href="https://github.com/Edouard-Legoupil/metamorph">Repository on GitHub</a></li>
+          <li><a href="https://github.com/Edouard-Legoupil/metamorph#readme">README</a></li>
+          <li><a href="https://github.com/Edouard-Legoupil/metamorph/blob/main/docs/guide/get-started.md">Get started</a></li>
         </ul>
       </div>
       <div>
@@ -1139,6 +1167,15 @@ __CSS__
         <a href="#agents">Agents</a>
       </nav>
       <div class="theme">
+        <!-- The repository sits beside the theme switch: both are "where do I go
+             next" controls rather than navigation. The icon carries its own
+             accessible name, so the link is not an unlabelled glyph. -->
+        <a class="icon-link" href="https://github.com/Edouard-Legoupil/metamorph"
+           aria-label="Metamorph on GitHub" title="Source code on GitHub">
+          <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="currentColor">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
+          </svg>
+        </a>
         <label for="theme" class="switch"><span aria-hidden="true">◐</span> Toggle dark theme</label>
       </div>
     </div>
