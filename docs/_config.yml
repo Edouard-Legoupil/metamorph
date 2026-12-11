@@ -1,0 +1,32 @@
+# GitHub Pages configuration for the documentation site.
+#
+# The site is hand-authored HTML (`index.html`) plus Markdown that GitHub renders
+# natively. Jekyll is used only to turn those Markdown files into pages and to
+# rewrite `.md` links to `.html`, which is what makes the navigation work.
+#
+# Why this file exists at all: Jekyll failed the build with
+#
+#     Error: Invalid scheme format: 'Prompt 0.0'
+#
+# because the specification prompts were named `Prompt 0.0: Project Setup.md`.
+# Jekyll treats the part before the colon as a URI scheme when it derives a page
+# URL, and `Prompt 0.0` is not a valid scheme. The files are now URL-safe slugs
+# (see `prompt/README.md` for the mapping); this file records the settings the
+# site actually needs so the next surprise has a place to be fixed.
+
+title: Metamorph
+description: >-
+  A humanitarian knowledge pipeline: document ingestion, ontology-bound
+  extraction, framework evidence mapping, and human-curated knowledge cards.
+
+# `_site` is Jekyll's own output directory; listing it prevents a rebuild from
+# trying to read the previous build.
+exclude:
+  - _site
+  # Turtle sources are data, not pages. Copied verbatim if not listed, which is
+  # harmless, but excluding keeps the generated site to documents.
+  - "**/*.ttl"
+
+# No `defaults` block: `jekyll-default-layout` (enabled by GitHub Pages) already
+# gives every page the theme's layout, and restating it here would only create a
+# second place for that decision.
