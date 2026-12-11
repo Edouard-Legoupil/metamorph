@@ -1,8 +1,8 @@
 # GitHub Pages configuration for the documentation site.
 #
 # The site is hand-authored HTML (`index.html`) plus Markdown that GitHub renders
-# natively. Jekyll is used only to turn those Markdown files into pages and to
-# rewrite `.md` links to `.html`, which is what makes the navigation work.
+# natively. Jekyll turns those Markdown files into pages and rewrites `.md` links
+# to `.html`, which is what makes the navigation work.
 #
 # Why this file exists at all: Jekyll failed the build with
 #
@@ -16,15 +16,18 @@
 
 title: Metamorph
 description: >-
-  A humanitarian knowledge pipeline: document ingestion, ontology-bound
-  extraction, framework evidence mapping, and human-curated knowledge cards.
+  A knowledge base factory for agents and humans alike: document ingestion,
+  ontology-bound extraction, framework evidence mapping, and human-curated
+  knowledge cards.
 
 # `_site` is Jekyll's own output directory; listing it prevents a rebuild from
 # trying to read the previous build.
 exclude:
   - _site
-  # Turtle sources are data, not pages. Copied verbatim if not listed, which is
-  # harmless, but excluding keeps the generated site to documents.
+  # The landing page inlines its screenshots as data URIs, so these are build
+  # inputs rather than pages: publishing them would duplicate ~370 KB.
+  - images/
+  # Turtle sources are data, not pages.
   - "**/*.ttl"
 
 # No `defaults` block: `jekyll-default-layout` (enabled by GitHub Pages) already
