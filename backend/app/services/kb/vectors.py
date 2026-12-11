@@ -40,8 +40,8 @@ def ensure_schema(engine: Engine) -> None:
                 CREATE TABLE IF NOT EXISTS document_embeddings (
                     id SERIAL PRIMARY KEY,
                     document_id VARCHAR(255) NOT NULL,
-                    document_type VARCHAR(50),
-                    document_source VARCHAR(255),
+                    document_type VARCHAR(255),
+                    document_source VARCHAR(1000),
                     embedding vector({dims}) NOT NULL,
                     metadata JSONB,
                     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
@@ -49,6 +49,27 @@ def ensure_schema(engine: Engine) -> None:
                     UNIQUE(document_id)
                 )
                 """
+            )
+        )
+        # Heal tables created before these widths were corrected. `document_type`
+        # held a MIME type in VARCHAR(50), which is narrower than the Office Open
+        # XML types an upload produces --
+        # `application/vnd.openxmlformats-officedocument.wordprocessingml.document`
+        # is 71 characters -- so every DOCX and XLSX chunk failed to embed.
+        # `document_source` held a canonical URL in VARCHAR(255) when the registry
+        # allows 1000. Widening a varchar is a catalogue-only change in
+        # PostgreSQL, so this is cheap, it rewrites no rows, and re-running it is
+        # a no-op.
+        conn.execute(
+            text(
+                "ALTER TABLE document_embeddings "
+                "ALTER COLUMN document_type TYPE VARCHAR(255)"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE document_embeddings "
+                "ALTER COLUMN document_source TYPE VARCHAR(1000)"
             )
         )
         conn.execute(

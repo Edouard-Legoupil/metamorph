@@ -39,6 +39,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from sqlalchemy import func, or_, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.sql.kb import (
@@ -1683,6 +1684,68 @@ def document_sources(
     return out
 
 
+def _find_by_content_hash(
+    db: Session, instance_id: str, digest: str
+) -> Optional[KBRegistryDocument]:
+    """The document already holding these bytes, if any.
+
+    A named seam rather than an inline query because this check cannot be the
+    whole duplicate story -- a concurrent writer can pass it for the same bytes
+    at the same time, and an archive can carry one file twice -- and the test
+    that covers the resulting unique-constraint violation has to be able to make
+    this check miss on demand.
+    """
+    return (
+        db.query(KBRegistryDocument)
+        .filter(
+            KBRegistryDocument.instance_id == instance_id,
+            KBRegistryDocument.content_hash == digest,
+        )
+        .first()
+    )
+
+
+def _surrender_to_existing(
+    db: Session,
+    instance: KBInstance,
+    existing: KBRegistryDocument,
+    site: Optional[KBReferenceSite],
+    candidate: Dict[str, Any],
+    actor: str,
+    *,
+    commit: bool,
+) -> KBRegistryDocument:
+    """Record the new source for an already-known document and return it.
+
+    The bytes are already registered, so no second document row and no second
+    set of embeddings. But the *source* is new information: without this row a
+    second site that found the same PDF looks as though its crawl found nothing.
+    Shared by the up-front duplicate check and by the unique-constraint recovery,
+    so both paths leave the same trace.
+    """
+    _source, linked = record_document_source(
+        db, instance, existing, site, url=candidate.get("url")
+    )
+    _audit(
+        db,
+        instance.id,
+        "duplicate_candidate_suppressed",
+        actor=actor,
+        target_type="document",
+        target_id=existing.id,
+        detail={
+            "url": candidate.get("url"),
+            "site_id": site.id if site else None,
+            # Distinguished so the log answers "did this crawl add anything?"
+            # rather than showing one undifferentiated duplicate event.
+            "source_linked": linked,
+        },
+    )
+    if commit:
+        db.commit()
+    return existing
+
+
 def upsert_candidate(
     db: Session,
     instance: KBInstance,
@@ -1703,40 +1766,11 @@ def upsert_candidate(
     )
     canonical = (candidate.get("canonical_url") or candidate.get("url") or "").strip()
 
-    existing = (
-        db.query(KBRegistryDocument)
-        .filter(
-            KBRegistryDocument.instance_id == instance.id,
-            KBRegistryDocument.content_hash == digest,
-        )
-        .first()
-    )
+    existing = _find_by_content_hash(db, instance.id, digest)
     if existing is not None:
-        # The bytes are already registered, so no second document row and no
-        # second set of embeddings. But the *source* is new information: without
-        # this row a second site that found the same PDF looks as though its
-        # crawl found nothing.
-        _source, linked = record_document_source(
-            db, instance, existing, site, url=candidate.get("url")
+        return _surrender_to_existing(
+            db, instance, existing, site, candidate, actor, commit=commit
         )
-        _audit(
-            db,
-            instance.id,
-            "duplicate_candidate_suppressed",
-            actor=actor,
-            target_type="document",
-            target_id=existing.id,
-            detail={
-                "url": candidate.get("url"),
-                "site_id": site.id if site else None,
-                # Distinguished so the log answers "did this crawl add anything?"
-                # rather than showing one undifferentiated duplicate event.
-                "source_linked": linked,
-            },
-        )
-        if commit:
-            db.commit()
-        return existing
 
     # Same canonical URL, changed bytes: this is a new version of a known
     # document, not a new document. Keep one registry entry, append a version,
@@ -1827,8 +1861,30 @@ def upsert_candidate(
         doc.rejection_reason = candidate.get("rejection_reason")
     if doc.status in {"validated", "ingested"}:
         doc.validated_at = now()
-    db.add(doc)
-    db.flush()
+    # The SELECT above cannot be the whole duplicate story: two writers can pass
+    # it for the same bytes at the same time, and an archive can carry the same
+    # file twice, in which case the second member's SELECT runs before the first
+    # member's row is visible. The unique constraint is the real invariant, so a
+    # violation means "that document already exists", not "this import failed".
+    # The savepoint keeps the failed INSERT from aborting the caller's
+    # transaction -- the same failure mode that turned an embedding error into a
+    # discarded document.
+    try:
+        with db.begin_nested():
+            db.add(doc)
+            db.flush()
+    except IntegrityError:
+        # The savepoint rollback usually removes the failed pending object on its
+        # own; expunge it only when it survived, or expunge raises
+        # InvalidRequestError and hides the duplicate it was meant to resolve.
+        if doc in db:
+            db.expunge(doc)
+        existing = _find_by_content_hash(db, instance.id, digest)
+        if existing is None:  # not the duplicate we assumed; do not hide it
+            raise
+        return _surrender_to_existing(
+            db, instance, existing, site, candidate, actor, commit=commit
+        )
     record_document_source(db, instance, doc, site, url=candidate.get("url"))
     db.add(
         KBDocumentVersion(
@@ -2596,33 +2652,45 @@ def ingest_document(
         embed_config = {}
     chunk_rows: List[KBChunk] = []
     embedded = 0
+    embedding_errors: List[str] = []
     for index, spec in enumerate(specs):
         chunk = spec.text
         vector_ref = f"{instance.id}:{doc.id}:{index}"
         try:
-            status = vectors.store_embedding(
-                db,
-                document_id=vector_ref,
-                content=chunk,
-                document_type=doc.content_type or "kb-document",
-                document_source=doc.canonical_url,
-                embed_config=embed_config,
-                metadata={
-                    "instance_id": instance.id,
-                    "document_id": doc.id,
-                    "content_hash": doc.content_hash,
-                    "canonical_url": doc.canonical_url,
-                    "site_id": doc.site_id,
-                    "title": doc.title,
-                    "publication_date": iso(doc.publication_date),
-                    "chunk_index": index,
-                    "ontology_version": instance.ontology_version,
-                    "token_count": spec.token_count,
-                    "footnotes_inlined": spec.footnotes_inlined,
-                },
-            )
+            # One savepoint per chunk. In PostgreSQL a failed statement aborts the
+            # whole transaction: the exception can be caught, but every later
+            # statement then fails with "current transaction is aborted". Without
+            # this, one over-long value failed a chunk's embedding, poisoned the
+            # session, failed the flush that inserts the chunk rows, and surfaced
+            # as a PendingRollbackError that discarded an otherwise good document.
+            # The savepoint confines the damage to the chunk that caused it.
+            with db.begin_nested():
+                status = vectors.store_embedding(
+                    db,
+                    document_id=vector_ref,
+                    content=chunk,
+                    document_type=doc.content_type or "kb-document",
+                    document_source=doc.canonical_url,
+                    embed_config=embed_config,
+                    metadata={
+                        "instance_id": instance.id,
+                        "document_id": doc.id,
+                        "content_hash": doc.content_hash,
+                        "canonical_url": doc.canonical_url,
+                        "site_id": doc.site_id,
+                        "title": doc.title,
+                        "publication_date": iso(doc.publication_date),
+                        "chunk_index": index,
+                        "ontology_version": instance.ontology_version,
+                        "token_count": spec.token_count,
+                        "footnotes_inlined": spec.footnotes_inlined,
+                    },
+                )
         except Exception as exc:
             status = "failed"
+            reason = f"{type(exc).__name__}: {exc}"[:300]
+            if len(embedding_errors) < 5:
+                embedding_errors.append(reason)
             log.warning("Embedding store failed for %s: %s", vector_ref, exc)
         if status == "embedded":
             embedded += 1
@@ -2667,6 +2735,9 @@ def ingest_document(
         **(doc.crawl_metadata or {}),
         "chunks": len(chunks),
         "embedded": embedded,
+        # Why the rest did not embed, so a degraded document is diagnosable from
+        # the document itself rather than only from the service log.
+        "embedding_errors": embedding_errors,
         "chunk_tokens": sum(spec.token_count for spec in specs),
         "footnotes_inlined": inlined,
         "footnote_stats": chunking.footnote_stats(text),
@@ -2721,32 +2792,47 @@ def ingest_document(
 
 
 def ingest_validated(db: Session, instance: KBInstance, *, actor: str = ACTOR_DEFAULT) -> Dict[str, Any]:
+    instance_id = instance.id
     docs = (
         db.query(KBRegistryDocument)
         .filter(
-            KBRegistryDocument.instance_id == instance.id,
+            KBRegistryDocument.instance_id == instance_id,
             KBRegistryDocument.status == "validated",
         )
         .all()
     )
     results = []
     for doc in docs:
+        doc_id = doc.id
         try:
             results.append(ingest_document(db, instance, doc, actor=actor))
         except Exception as exc:
-            doc.status = "failed"
-            doc.crawl_metadata = {**(doc.crawl_metadata or {}), "error": str(exc)}
-            _audit(
-                db,
-                instance.id,
-                "ingestion_failed",
-                actor=actor,
-                target_type="document",
-                target_id=doc.id,
-                detail={"reason": str(exc)[:300]},
-            )
+            # A failed statement aborts the transaction in PostgreSQL. Marking the
+            # document failed and auditing that are themselves writes, so the
+            # session must be rolled back first: without this they raised
+            # PendingRollbackError and one uningestable document failed the whole
+            # batch, which is how a single DOCX took down a 900-document run.
+            db.rollback()
+            failed = db.get(KBRegistryDocument, doc_id)
+            if failed is not None:
+                failed.status = "failed"
+                failed.crawl_metadata = {
+                    **(failed.crawl_metadata or {}),
+                    "error": str(exc)[:1000],
+                }
+                _audit(
+                    db,
+                    instance_id,
+                    "ingestion_failed",
+                    actor=actor,
+                    target_type="document",
+                    target_id=doc_id,
+                    detail={"reason": str(exc)[:300]},
+                )
             db.commit()
-            results.append({"document_id": doc.id, "status": "failed", "error": str(exc)})
+            results.append(
+                {"document_id": doc_id, "status": "failed", "error": str(exc)[:1000]}
+            )
     return {"ingested": len([r for r in results if r.get("status") == "ingested"]), "results": results}
 
 

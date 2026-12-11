@@ -431,6 +431,39 @@ MIGRATIONS: List[Migration] = [
         scope="instance",
         apply=_create_instance_tables("kb_jobs"),
     ),
+    Migration(
+        version="0019",
+        name="widen_vector_embedding_columns",
+        scope="instance",
+        statements=(
+            # `document_embeddings` is created by `vectors.ensure_schema`, but a
+            # deployment that already holds a knowledge base never re-provisions
+            # it, so correcting the CREATE TABLE alone would leave every
+            # existing database wrong. Guarded because a fresh instance database
+            # may not have the table yet; `vectors.ensure_schema` creates it with
+            # the corrected widths.
+            #
+            # The defect this closes: `document_type` was VARCHAR(50) while the
+            # caller passes the document's MIME type, and the Office Open XML
+            # types are longer than that -- a DOCX is 71 characters. Every DOCX
+            # and XLSX chunk therefore failed to embed with
+            # `value too long for type character varying(50)`, which also aborted
+            # the surrounding transaction and took the whole document down with
+            # it. `document_source` was VARCHAR(255) against a canonical URL the
+            # registry allows to reach 1000.
+            """
+            DO $$
+            BEGIN
+                IF to_regclass('document_embeddings') IS NOT NULL THEN
+                    ALTER TABLE document_embeddings
+                        ALTER COLUMN document_type TYPE VARCHAR(255);
+                    ALTER TABLE document_embeddings
+                        ALTER COLUMN document_source TYPE VARCHAR(1000);
+                END IF;
+            END $$;
+            """,
+        ),
+    ),
 ]
 
 
