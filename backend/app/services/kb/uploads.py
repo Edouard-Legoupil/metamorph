@@ -407,21 +407,35 @@ def import_uploads(
                         "uploaded_by": actor,
                     },
                 }
-                digest = content_hash(text)
-                already = (
-                    db.query(KBRegistryDocument.id)
-                    .filter(
-                        KBRegistryDocument.instance_id == instance.id,
-                        KBRegistryDocument.content_hash == digest,
-                    )
-                    .first()
-                    is not None
-                )
-                doc = upsert_candidate(db, instance, site, payload, actor=actor, commit=False)
-                if already:
-                    duplicates += 1
-                else:
-                    created.append(doc)
+                # One document's failure must not discard the others. A 2000-file
+                # archive whose forty-first member has an unrepresentable
+                # character used to roll the whole import back — nothing recorded,
+                # and the curator saw a failed job with no documents.
+                #
+                # A savepoint does that: the failing document is rolled back
+                # alone, is reported by name, and the rest commit.
+                try:
+                    with db.begin_nested():
+                        digest = content_hash(text)
+                        already = (
+                            db.query(KBRegistryDocument.id)
+                            .filter(
+                                KBRegistryDocument.instance_id == instance.id,
+                                KBRegistryDocument.content_hash == digest,
+                            )
+                            .first()
+                            is not None
+                        )
+                        doc = upsert_candidate(
+                            db, instance, site, payload, actor=actor, commit=False
+                        )
+                    if already:
+                        duplicates += 1
+                    else:
+                        created.append(doc)
+                except Exception as exc:  # noqa: BLE001 - one file, not the batch
+                    problems.append(f"{shown}: could not be saved ({type(exc).__name__})")
+                    log.warning("upload member %s failed: %s", shown, exc)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 

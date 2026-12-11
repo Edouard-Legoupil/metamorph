@@ -1054,18 +1054,23 @@ async def upload_documents(
         # Paths, not bytes: an archive opened by path streams member by member,
         # while the same archive passed as bytes is resident in full before any
         # extraction begins.
-        result = uploads.import_uploads(
-            db,
-            db.get(service.KBInstance, local_id),
-            [(name, path) for name, path in received],
-            source_name=source_name,
-            source_id=source_id,
-            actor=actor,
-            on_progress=lambda stage, done, total: jobs.progress(
-                local_id, job, stage=stage, done=done, total=total
-            ),
-        )
-        jobs.clear_staging(local_id, job_id)
+        try:
+            result = uploads.import_uploads(
+                db,
+                db.get(service.KBInstance, local_id),
+                [(name, path) for name, path in received],
+                source_name=source_name,
+                source_id=source_id,
+                actor=actor,
+                on_progress=lambda stage, done, total: jobs.progress(
+                    local_id, job, stage=stage, done=done, total=total
+                ),
+            )
+        finally:
+            # In a `finally`, not only on success. A failed import used to leave
+            # the archive on disk: five gigabytes of a curator's upload sitting in
+            # /tmp, once per failed attempt.
+            jobs.clear_staging(local_id, job_id)
         return {
             "imported": result["imported"],
             "duplicates": result["duplicates"],

@@ -186,6 +186,32 @@ archive that the total allowed. They are now separate —
 for a document inside it — and the UI checks the selection before transferring
 anything.
 
+### An upload completes, but no source appears
+
+Check the job first — `GET …/jobs/{id}` carries the reason:
+
+```json
+{ "status": "failed",
+  "error": "ValueError: A string literal cannot contain NUL (0x00) characters." }
+```
+
+That was a real failure: PDF text extraction emitted a NUL (a malformed glyph),
+PostgreSQL refuses NUL in a `text` column, and because the import committed once
+at the end, **every** document rolled back and the source was never created.
+
+Two changes fixed it, and both are worth knowing when reading a future failure:
+
+- text is **sanitised at the persistence boundary** (`sanitise_text`), removing
+  NUL and the non-whitespace control characters. The document is kept; only the
+  unrepresentable character goes — a corpus that silently drops a 200-page report
+  over one bad glyph is worse than one that stores it minus the glyph;
+- each document is written inside a **savepoint**, so a document that still cannot
+  be stored costs that document and not the batch. It is reported by name in the
+  job's `problems`, and the rest commit — including the source.
+
+If a job is `failed`, the staging directory is now cleared in a `finally`; before
+that, each failed attempt left the archive in `/tmp` (five gigabytes per attempt).
+
 ### An upload is slow: measure it before changing anything
 
 The upload response now reports the transfer of *this* request:

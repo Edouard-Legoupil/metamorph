@@ -121,6 +121,34 @@ def content_hash(text: str) -> str:
     return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
 
 
+# Characters PostgreSQL cannot store in a text column, and characters that break
+# downstream JSON: NUL is rejected outright, and the C0 controls other than the
+# whitespace ones are never meaningful in extracted document text. PDF text
+# extraction produces them routinely — a malformed glyph, a broken font mapping —
+# and a single NUL used to fail an entire upload, because PostgreSQL raises
+# `A string literal cannot contain NUL (0x00) characters` at INSERT time.
+_NUL_AND_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def sanitise_text(value: Optional[str]) -> str:
+    """Text that PostgreSQL will accept, with the invalid characters removed.
+
+    Applied at the persistence boundary rather than in the extractor, because
+    every write path — crawl, upload, manual edit, re-ingest — goes through the
+    same few functions and only some of them touch an extractor. Removing the
+    characters rather than rejecting the document is deliberate: the rest of the
+    text is real evidence, and a corpus that silently drops a 200-page report
+    because one glyph was malformed is worse than one that stores it with that
+    glyph gone.
+    """
+    if not value:
+        return ""
+    # Surrogates survive `str` but not UTF-8 encoding; they arrive from lenient
+    # PDF decoders.
+    cleaned = value.encode("utf-8", "ignore").decode("utf-8", "ignore")
+    return _NUL_AND_CONTROLS.sub("", cleaned)
+
+
 def slugify(value: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", (value or "").lower()).strip("-")
     return slug or f"kb-{uuid.uuid4().hex[:6]}"
@@ -1478,7 +1506,9 @@ def edit_document_content(
     if doc is None or doc.instance_id != instance.id:
         raise KeyError("Document not found")
 
-    text = (content_text or "").strip()
+    # Sanitise before hashing: the hash is the document's identity, and it must
+    # describe the text that is actually stored.
+    text = sanitise_text(content_text).strip()
     if not text:
         raise ValueError("Document content cannot be empty")
 
@@ -1502,7 +1532,7 @@ def edit_document_content(
     doc.version = (doc.version or 1) + 1
     doc.content_hash = new_hash
     doc.content_text = text
-    doc.title = new_title
+    doc.title = sanitise_text(new_title) or doc.title
 
     # Explicit map rather than a chain of conditionals: a status added later
     # must be given a policy deliberately, not inherit the previous one.
@@ -1664,7 +1694,10 @@ def upsert_candidate(
 ) -> KBRegistryDocument:
     # The crawler supplies a hash of the fetched text; only a caller with no
     # content at all falls back to hashing the URL, and that caller is a test.
-    text = candidate.get("content_text") or ""
+    # Sanitised before hashing, so a re-crawl of the same document produces the
+    # same digest whether or not the extractor emitted a stray control character
+    # this time.
+    text = sanitise_text(candidate.get("content_text"))
     digest = candidate.get("content_hash") or content_hash(
         text or candidate.get("snippet") or candidate.get("url") or ""
     )
@@ -1775,9 +1808,9 @@ def upsert_candidate(
         site_id=site.id if site else None,
         canonical_url=canonical,
         content_hash=digest,
-        title=candidate.get("title") or candidate.get("url") or "Untitled document",
+        title=sanitise_text(candidate.get("title")) or candidate.get("url") or "Untitled document",
         content_type=candidate.get("content_type") or "text/html",
-        snippet=candidate.get("snippet"),
+        snippet=sanitise_text(candidate.get("snippet")) or None,
         publication_date=parse_date(candidate.get("publication_date")),
         status=candidate.get("status") or "candidate",
         content_text=text or None,
@@ -1931,7 +1964,21 @@ def discover_site(
             .first()
         )
         previous_version = before.version if before else None
-        doc = upsert_candidate(db, instance, site, candidate, actor=actor, commit=False)
+        # A savepoint per candidate, for the same reason as in uploads: one
+        # document PostgreSQL cannot store must not discard the rest of a crawl.
+        # The registry writes text extracted from arbitrary PDFs, and a single
+        # unrepresentable character used to fail the whole run.
+        try:
+            with db.begin_nested():
+                doc = upsert_candidate(
+                    db, instance, site, candidate, actor=actor, commit=False
+                )
+        except Exception as exc:  # noqa: BLE001 - one document, not the crawl
+            skipped = (report.get("skipped_unstorable") or [])
+            skipped.append({"url": canonical, "reason": type(exc).__name__})
+            report["skipped_unstorable"] = skipped
+            log.warning("candidate %s could not be stored: %s", canonical, exc)
+            continue
         if previous_version is None:
             created += 1
         elif doc.version != previous_version:
