@@ -32,8 +32,17 @@ MAX_FOOTNOTE_CHARS = 600
 
 # Inline citation markers a document might use for a footnote reference.
 _MARKER_RE = re.compile(r"(?:\^(\d{1,3})|\[(\d{1,3})\]|\((\d{1,3})\))")
-# A footnote definition line: "12. Text…", "[12] Text…", "^12 Text…".
-_DEFINITION_RE = re.compile(r"^\s*(?:\[?(\d{1,3})\]?[.)]?\s+|\^(\d{1,3})\s+)(\S.*)$")
+# A footnote definition line: "12. Text…", "12) Text…", "[12] Text…", "^12 Text…".
+#
+# The punctuation is not optional in the bare-number form, and that is the whole
+# point of the pattern. `\d{1,3}` followed by whitespace matches far too much
+# ordinary text: a table row ("1 Contingency Plan …"), a budget line, a year at
+# the start of a title. Accepting those as footnote definitions deleted the
+# document -- 53 PDFs in one corpus were marked ingested with zero chunks because
+# a single line beginning "1 Contingency Plan" was taken for footnote 1.
+_DEFINITION_RE = re.compile(
+    r"^\s*(?:\[(\d{1,3})\]\s+|\^(\d{1,3})\s+|(\d{1,3})[.)]\s+)(\S.*)$"
+)
 _SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
 
 
@@ -98,8 +107,8 @@ def extract_footnotes(text: str) -> Tuple[Dict[str, str], str]:
     for line in (text or "").splitlines():
         match = _DEFINITION_RE.match(line)
         if match:
-            number = match.group(1) or match.group(2)
-            content = (match.group(3) or "").strip()
+            number = match.group(1) or match.group(2) or match.group(3)
+            content = (match.group(4) or "").strip()
             # Only treat it as a footnote if it looks like prose, not a numbered
             # heading ("1. Introduction" stays in the body).
             if number and content and len(content) > 20:
@@ -256,6 +265,19 @@ def chunk_text(
     body = text
     if inline_footnotes:
         definitions, body = extract_footnotes(text)
+        # A heuristic that guessed wrong must not delete the document. If the
+        # lines it called definitions account for essentially all of the text, it
+        # mistook numbered prose for footnotes -- which produced documents marked
+        # `ingested` with zero chunks, invisible to search and to the graph.
+        # Keeping the original costs a duplicate footnote at worst; trusting a
+        # bad parse costs the whole document.
+        #
+        # The threshold is deliberately catastrophic rather than "most": a short
+        # document where the footnote really is a large share of the text is
+        # normal, and stripping its body would break inlining for exactly the
+        # documents that need it.
+        if not body.strip() or len(body.strip()) < 0.05 * len(text.strip()):
+            definitions, body = {}, text
 
     pieces: List[str] = []
     # Tracks whether a piece absorbed a block below the substance floor, so the

@@ -121,3 +121,35 @@ def test_each_heading_starts_its_own_chunk():
     assert any(t.startswith("# Executive Summary") for t in joined)
     assert any(t.startswith("## Key Findings") for t in joined)
     assert any(t.startswith("## Recommendations") for t in joined)
+
+
+def test_a_numbered_table_row_is_not_a_footnote_definition():
+    """`1 Contingency Plan …` is prose, not footnote 1.
+
+    The plain-number form used to accept a number followed only by whitespace, so
+    a table row, a budget line or a year-prefixed title became a "footnote
+    definition" and was cut from the body. In one corpus this emptied 53 PDFs
+    outright -- each was then marked ingested with zero chunks, invisible to
+    search and to the graph.
+    """
+    text = (
+        "1 Contingency Plan (C P) [COUNTRY Operation] Risk Covered: floods. "
+        "Situation: displaced households receiving assistance within 72 hours.\n"
+    )
+    definitions, body = chunking.extract_footnotes(text)
+    assert definitions == {}
+    assert "Contingency Plan" in body
+
+
+def test_a_misparsed_footnote_does_not_delete_the_document():
+    """Whatever the heuristic decides, a document must still yield chunks.
+
+    A PDF whose text extracted to one long line beginning "1 " matched as a
+    footnote definition, so the body became empty and the document was recorded
+    as ingested with zero chunks. Nothing is searchable in that state, and no
+    error is reported.
+    """
+    text = "1 " + ("A contingency plan covering floods, shelter and water. " * 40)
+    specs = chunking.chunk_text(text)
+    assert specs, "the document must not disappear"
+    assert sum(len(spec.text) for spec in specs) > 0
