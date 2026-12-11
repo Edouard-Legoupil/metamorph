@@ -32,7 +32,13 @@ aiohttp
 # File and doc processing
 boto3
 Pillow  # for image/thumbnail handling if you support attachments
-PyPDF2  # for PDF text extraction
+PyPDF2  # legacy PDF text extraction (kept: some callers still open a reader)
+# PDF -> Markdown. MIT-licensed, needs no model download, and exposes per-character
+# font size, which is the only structural signal a text-layer PDF carries. Chosen
+# over Docling (cannot run in this image: its table model needs libGL and downloads
+# models at first use) and over PyMuPDF (AGPL — a licence obligation this project
+# should not acquire for a text extractor).
+pdfminer.six
 python-docx  # for Word document processing
 openpyxl  # for Excel spreadsheet processing
 python-pptx  # for PowerPoint presentation processing

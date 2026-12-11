@@ -247,84 +247,50 @@ def ocr_pdf(content: bytes, max_pages: int = OCR_MAX_PAGES) -> Tuple[str, Option
         return text[:MAX_TEXT_CHARS], f"OCR ({len(pages)} page(s))"
 
 
-def extract_binary_text(content: bytes, content_type: str, url: str) -> Tuple[str, Optional[str]]:
-    """Text of a non-HTML document, and a note when it could not be read.
+def extract_binary_markdown(
+    content: bytes, content_type: str, url: str
+) -> Tuple[str, str, Optional[str]]:
+    """Markdown of a non-HTML document, the parser that produced it, and a note.
 
     Without this a discovered PDF is a title with no body: it enters the registry,
-    then fails ingestion with "no content". The libraries are the ones already in
-    requirements (PyPDF2, python-docx, openpyxl); each import is guarded so one
-    missing package degrades that format rather than the whole crawl.
+    then fails ingestion with "no content".
+
+    The body is **Markdown, not flattened text**. It used to be the latter: every
+    run of whitespace was collapsed, newlines included, so a 91-page PDF became
+    one paragraph and the parts of the pipeline written against structure —
+    chunking splits on `## `, extraction reads `#`/`|`/`- ` — never saw any. See
+    ``services/kb/markdown.py`` for what each format keeps and what it cannot.
+
+    A scanned PDF is still OCR'd: it has no text layer to convert, and an empty
+    row is a document a curator can never use.
     """
-    lower = url.lower()
-    is_pdf = "pdf" in content_type or lower.endswith(".pdf")
-    is_docx = lower.endswith(".docx") or "wordprocessingml" in content_type
-    is_xlsx = lower.endswith((".xlsx", ".ods")) or "spreadsheetml" in content_type
+    from app.services.kb import markdown as markdown_lib
 
+    body, parser, note = markdown_lib.to_markdown(content, content_type, url)
+    if body:
+        return body[:MAX_TEXT_CHARS], parser, note
+
+    lower = (url or "").lower()
+    is_pdf = "pdf" in (content_type or "").lower() or lower.endswith(".pdf")
     if is_pdf:
-        try:
-            import io
+        ocr_text, ocr_note = ocr_pdf(content)
+        if ocr_text:
+            return _plain_to_markdown(ocr_text)[:MAX_TEXT_CHARS], "ocr", ocr_note
+        return "", "none", f"PDF has no text layer and {ocr_note}"
+    return "", "none", note or f"no extractor for {content_type or 'unknown type'}"
 
-            import PyPDF2
 
-            reader = PyPDF2.PdfReader(io.BytesIO(content))
-            pages = []
-            for index, page in enumerate(reader.pages[:200]):
-                try:
-                    pages.append(page.extract_text() or "")
-                except Exception:
-                    continue
-            text = _clean(" ".join(pages))
-            if text:
-                return text[:MAX_TEXT_CHARS], None
-            # No text layer: almost always a scan. OCR it rather than storing an
-            # empty document that ingestion can only reject.
-            ocr_text, ocr_note = ocr_pdf(content)
-            if ocr_text:
-                return ocr_text, ocr_note
-            return "", f"PDF has no text layer and {ocr_note}"
-        except Exception as exc:
-            return "", f"PDF extraction failed: {type(exc).__name__}"
+def extract_binary_text(content: bytes, content_type: str, url: str) -> Tuple[str, Optional[str]]:
+    """Backward-compatible two-tuple: ``(markdown, note)``."""
+    body, _parser, note = extract_binary_markdown(content, content_type, url)
+    return body, note
 
-    if is_docx:
-        try:
-            import io
 
-            from docx import Document as DocxDocument
+def _plain_to_markdown(text: str) -> str:
+    """OCR output is already line-broken prose; give it paragraph breaks."""
+    from app.services.kb import markdown as markdown_lib
 
-            document = DocxDocument(io.BytesIO(content))
-            paragraphs = [p.text for p in document.paragraphs if p.text.strip()]
-            for table in document.tables:
-                for row in table.rows:
-                    paragraphs.append(" | ".join(cell.text.strip() for cell in row.cells))
-            return _clean("\n".join(paragraphs))[:MAX_TEXT_CHARS], None
-        except Exception as exc:
-            return "", f"DOCX extraction failed: {type(exc).__name__}"
-
-    if is_xlsx:
-        try:
-            import io
-
-            from openpyxl import load_workbook
-
-            workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
-            lines = []
-            for sheet in workbook.worksheets[:10]:
-                lines.append(f"[{sheet.title}]")
-                for row in sheet.iter_rows(values_only=True, max_row=2000):
-                    values = [str(value) for value in row if value not in (None, "")]
-                    if values:
-                        lines.append(" | ".join(values))
-            return _clean("\n".join(lines))[:MAX_TEXT_CHARS], None
-        except Exception as exc:
-            return "", f"Spreadsheet extraction failed: {type(exc).__name__}"
-
-    if content_type.startswith("text/") or content_type in {"application/json", "application/xml"}:
-        try:
-            return content.decode("utf-8", errors="replace")[:MAX_TEXT_CHARS], None
-        except Exception:
-            return "", None
-
-    return "", f"no extractor for {content_type or 'unknown type'}"
+    return markdown_lib.text_to_markdown(text)
 
 
 def _content_type(response: httpx.Response, url: str) -> str:
@@ -458,7 +424,9 @@ def extract_metadata(response: httpx.Response, url: str) -> Dict[str, Any]:
     is_html = "html" in content_type or content_type == ""
 
     if not is_html:
-        body, note = extract_binary_text(response.content or b"", content_type, url)
+        body, parser, note = extract_binary_markdown(
+            response.content or b"", content_type, url
+        )
         return {
             "title": None,
             "description": None,
@@ -467,6 +435,9 @@ def extract_metadata(response: httpx.Response, url: str) -> Dict[str, Any]:
             "language": None,
             "content_text": body,
             "extraction_note": note,
+            # Which converter actually ran. The ingestion record is the only place
+            # a real conversion can be told from a fallback.
+            "parser_used": parser,
             "bytes": len(response.content or b""),
             "kind": "binary",
         }
@@ -529,12 +500,16 @@ def extract_metadata(response: httpx.Response, url: str) -> Dict[str, Any]:
         tag.decompose()
 
     main = soup.find("main") or soup.find("article") or soup.body or soup
-    text = _clean(main.get_text(" ", strip=True))
+    # Markdown, not flattened text: headings and lists are what chunking and
+    # section typing read. `_clean` collapsed all whitespace here too, so every
+    # crawled page arrived as a single paragraph.
+    from app.services.kb import markdown as markdown_lib
+
+    body = markdown_lib.html_to_markdown(str(main))[:MAX_TEXT_CHARS]
     # A page whose visible text is shorter than its own description is usually a
     # shell that renders client-side, or a login wall.
-    body = text
     if len(body) < 200 and description:
-        body = f"{description} {body}".strip()
+        body = f"{description}\n\n{body}".strip()
 
     return {
         "title": title,
@@ -545,6 +520,7 @@ def extract_metadata(response: httpx.Response, url: str) -> Dict[str, Any]:
         "publication_date": published,
         "language": language,
         "content_text": body[:MAX_TEXT_CHARS],
+        "parser_used": "html",
         "bytes": len(response.content or b""),
         "kind": "html",
     }
@@ -1253,6 +1229,7 @@ def discover(
                     "bytes": seed_meta.get("bytes"),
                     "kind": seed_meta.get("kind"),
                     "extraction_note": seed_meta.get("extraction_note"),
+                    "parser_used": seed_meta.get("parser_used"),
                     "canonical_ignored": seed_meta.get("canonical_ignored"),
                 },
             }
@@ -1454,6 +1431,7 @@ def discover(
                 "kind": meta.get("kind"),
                 "http_status": response.status_code,
                 "extraction_note": meta.get("extraction_note"),
+                "parser_used": meta.get("parser_used"),
                 "canonical_ignored": meta.get("canonical_ignored"),
             },
         }

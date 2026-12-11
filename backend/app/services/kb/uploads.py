@@ -397,7 +397,7 @@ def import_uploads(
                 if len(data) > MAX_MEMBER_BYTES:
                     problems.append(f"{shown}: expands beyond the per-document limit")
                     continue
-                text, note = discovery.extract_binary_text(
+                text, parser_used, note = discovery.extract_binary_markdown(
                     data, _CONTENT_TYPES.get(ext, ""), member_name
                 )
                 # The file's size, captured before `data` is released. `bytes`
@@ -430,6 +430,7 @@ def import_uploads(
                         "kind": "upload",
                         "original_filename": shown,
                         "extraction_note": note,
+                        "parser_used": parser_used,
                         "bytes": file_bytes,
                         "text_bytes": text_bytes,
                         "uploaded_by": actor,

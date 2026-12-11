@@ -1,0 +1,261 @@
+"""Extracted content is Markdown, and the preview has every metadata field.
+
+Two defects this covers, both visible in one place — the document preview:
+
+1. **The body was flattened.** `_clean` collapsed every run of whitespace,
+   newlines included, so a 91-page PDF became a single paragraph. Chunking splits
+   on `## ` and extraction reads `#`, `|` and `- `, so neither could ever see the
+   structure the document had. "Extracted content" was unreadable, and section
+   typing could only answer "other".
+2. **The preview showed almost no metadata.** Everything a curator needs was
+   already stored — split between columns, `crawl_metadata`, the graph and the
+   chunk table — but the panel rendered a snippet and three badges.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import uuid
+
+import pytest
+
+from app.services.kb import markdown as md
+
+BASE_URL = os.getenv("KB_TEST_DATABASE_URL")
+
+
+# ----------------------------------------------------------------------
+# Converters
+# ----------------------------------------------------------------------
+
+HTML = """
+<html><body><nav>menu that must not appear</nav>
+<main>
+  <h1>Kenya WASH Review</h1>
+  <p>Coverage rose in <strong>2024</strong>.</p>
+  <h2>Findings</h2>
+  <ul><li>Latrines +12%</li><li>Water points rehabilitated</li></ul>
+  <h2>Budget</h2>
+  <table><tr><th>Item</th><th>USD</th></tr><tr><td>Pumps</td><td>40,000</td></tr></table>
+  <p>See <a href="https://example.org/r">the report</a>.</p>
+</main></body></html>
+"""
+
+
+def test_html_keeps_headings_lists_and_tables():
+    out, parser, note = md.to_markdown(HTML.encode(), "text/html", "page.html")
+    assert parser == "html"
+    assert note is None
+    assert "# Kenya WASH Review" in out
+    assert "## Findings" in out
+    assert "- Latrines +12%" in out
+    assert "- Water points rehabilitated" in out
+    # A table stays a table: a header row and a separator are what make it one.
+    assert "| Item | USD |" in out
+    assert "| --- | --- |" in out
+    assert "[the report](https://example.org/r)" in out
+
+
+def test_html_drops_navigation_and_keeps_inline_spacing():
+    out, _parser, _note = md.to_markdown(HTML.encode(), "text/html", "page.html")
+    assert "menu that must not appear" not in out
+    # "rose in **2024**" — the space before the bold run must survive, or the
+    # rendered text reads "rose in2024".
+    assert "in **2024**" in out
+    assert "in**" not in out
+
+
+def test_docx_uses_paragraph_styles_for_structure():
+    from docx import Document as DocxDocument
+
+    document = DocxDocument()
+    document.add_heading("Kenya WASH Review", level=1)
+    document.add_paragraph("Coverage rose in 2024.")
+    document.add_heading("Findings", level=2)
+    document.add_paragraph("Latrines +12%", style="List Bullet")
+    document.add_paragraph("Water points rehabilitated", style="List Bullet")
+    document.add_heading("Budget", level=2)
+    table = document.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "Item"
+    table.cell(0, 1).text = "USD"
+    table.cell(1, 0).text = "Pumps"
+    table.cell(1, 1).text = "40,000"
+    buffer = io.BytesIO()
+    document.save(buffer)
+
+    out, parser, note = md.to_markdown(
+        buffer.getvalue(),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "review.docx",
+    )
+    assert parser == "docx"
+    assert note is None
+    assert "# Kenya WASH Review" in out
+    assert "## Findings" in out
+    assert "## Budget" in out
+    # Two adjacent bullets are one list, not two paragraphs with a gap.
+    assert "- Latrines +12%\n- Water points rehabilitated" in out
+    assert "| Item | USD |" in out
+
+
+def test_markdown_that_is_already_markdown_is_passed_through():
+    source = "# Title\n\n- one\n- two\n"
+    out, parser, _note = md.to_markdown(source.encode(), "text/markdown", "x.md")
+    assert parser == "markdown"
+    assert out == source
+
+
+def test_a_pdf_with_no_text_layer_is_reported_not_silently_empty():
+    out, parser, note = md.to_markdown(b"%PDF-1.4 not really a pdf", "application/pdf", "x.pdf")
+    assert out == ""
+    assert parser == "none"
+    assert note, "a PDF that cannot be read must say why"
+
+
+def test_a_spreadsheet_becomes_one_table_per_sheet():
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Budget"
+    sheet.append(["Item", "USD"])
+    sheet.append(["Pumps", 40000])
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+
+    out, parser, note = md.to_markdown(
+        buffer.getvalue(),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "budget.xlsx",
+    )
+    assert parser == "xlsx"
+    assert note is None
+    assert "## Budget" in out
+    assert "| Item | USD |" in out
+    assert "| Pumps | 40000 |" in out
+
+
+def test_plain_text_keeps_paragraph_breaks():
+    out, parser, _note = md.to_markdown(
+        b"First paragraph.\n\nSecond paragraph.", "text/plain", "x.txt"
+    )
+    assert parser == "text"
+    assert "First paragraph.\n\nSecond paragraph." in out
+
+
+# ----------------------------------------------------------------------
+# Metadata in the document detail
+# ----------------------------------------------------------------------
+
+@pytest.fixture()
+def instance_env():
+    if not BASE_URL:
+        pytest.skip("KB_TEST_DATABASE_URL not set")
+    os.environ["DATABASE_URL"] = BASE_URL
+    os.environ.setdefault("KB_INSTANCES_DIR", "/tmp/kb-test-instances")
+    os.environ.setdefault("KB_DISCOVERY_SCHEDULER", "off")
+    os.environ.setdefault("KB_EXTRACTION_MODE", "rules")
+
+    from app.database import init_db
+    from app.services.kb import provisioning
+    from app.services.kb.session import instance_session
+
+    init_db()
+    instance = provisioning.create_instance(
+        f"Markdown test {uuid.uuid4().hex[:8]}", "integration test instance"
+    )
+    yield instance, instance_session
+    try:
+        provisioning.delete_instance(instance.id, hard=True)
+    except Exception:
+        pass
+
+
+def test_the_detail_reports_inherited_and_created_metadata(instance_env):
+    instance, instance_session = instance_env
+    from app.services.kb import service
+
+    with instance_session(instance.id) as (local, db):
+        site = service.add_site(
+            db, local, {"name": "Example", "url": "https://example.org"}, actor="test"
+        )
+        from app.models.sql.kb import KBReferenceSite
+
+        site_row = db.get(KBReferenceSite, site["id"])
+        document = service.upsert_candidate(
+            db,
+            local,
+            site_row,
+            {
+                "title": "Kenya overview",
+                "canonical_url": "https://example.org/kenya",
+                "content_type": "text/html",
+                "content_text": "## Country: Kenya\n\nKenya is a country in East Africa.\n",
+                "status": "validated",
+                "crawl_metadata": {"parser_used": "html", "bytes": 1200, "kind": "html"},
+            },
+            actor="test",
+        )
+        db.commit()
+        service.ingest_document(db, local, document, actor="test")
+        db.commit()
+
+        outcome = service.document_detail(db, local.id, document.id)
+        inherited = {field["key"]: field for field in outcome["metadata"]["inherited"]}
+        created = {field["key"]: field for field in outcome["metadata"]["created"]}
+
+        # Inherited: what we received.
+        assert inherited["title"]["value"] == "Kenya overview"
+        assert inherited["content_type"]["value"] == "text/html"
+        assert inherited["canonical_url"]["link"] == "https://example.org/kenya"
+        assert inherited["parser_used"]["value"] == "html"
+        assert inherited["content_hash"]["value"]
+        # A reference is resolved to its name, not left as an id.
+        assert "Example" in inherited["sources"]["value"]
+
+        # Created: what the pipeline derived.
+        assert created["chunks"]["value"] >= 1
+        assert created["extraction_state"]["value"]
+        assert created["extraction_version"]["value"] >= 1
+
+        # Absent rather than null: a field that was never recorded is a different
+        # fact from one recorded as empty, and only the first is a bug. This
+        # document was never fetched over HTTP, so there is no status to show.
+        assert "http_status" not in inherited
+        assert "fetched_at" not in inherited
+        # A field the source genuinely has no value for is still present, so a
+        # reader can tell "no language declared" from "we never looked".
+        assert "language" in inherited
+        assert inherited["language"]["value"] is None
+
+
+def test_the_detail_links_the_documents_graph_entities(instance_env):
+    instance, instance_session = instance_env
+    from app.services.kb import service
+
+    with instance_session(instance.id) as (local, db):
+        document = service.upsert_candidate(
+            db,
+            local,
+            None,
+            {
+                "title": "Kenya again",
+                "canonical_url": "upload:kenya.html",
+                "content_type": "text/html",
+                "content_text": "## Country: Kenya\n\n| Name | ISO3 |\n|---|---|\n| Kenya | KEN |\n",
+                "status": "validated",
+            },
+            actor="test",
+        )
+        db.commit()
+        # ingest_and_index_document is the supported path: extraction reads
+        # extraction facts from crawl_metadata, and index_document refuses a
+        # document that is not yet ingested.
+        service.ingest_and_index_document(db, local, document.id, actor="test")
+        db.commit()
+
+        outcome = service.document_detail(db, local.id, document.id)
+        graph = outcome["metadata"]["graph"]
+        assert graph["entities_in_graph"] >= 1, outcome["metadata"]
+        assert "Country" in graph["entity_types"], graph

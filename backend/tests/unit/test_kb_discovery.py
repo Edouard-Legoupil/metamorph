@@ -107,7 +107,13 @@ def test_csv_is_read_as_text():
         request=httpx.Request("GET", "https://site.example/pop.csv"),
     )
     meta = discovery.extract_metadata(response, "https://site.example/pop.csv")
-    assert "Kakuma,310000" in meta["content_text"]
+    # A CSV is a table, and stays one. It used to fall through to the plain-text
+    # branch and arrive as "settlement,population\nKakuma,310000", which is
+    # neither readable nor parseable downstream.
+    body = meta["content_text"]
+    assert "| settlement | population |" in body, body
+    assert "| Kakuma | 310000 |" in body, body
+    assert "Kakuma,310000" not in body
 
 
 # ----------------------------------------------------------------------
