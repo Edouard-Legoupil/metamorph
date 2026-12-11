@@ -9,7 +9,13 @@
 <meta property="og:title" content="Metamorph — Humanitarian Knowledge Pipeline">
 <meta property="og:description" content="From document library to curated knowledge base: ontology-bound extraction, framework evidence mapping, human-curated cards, and read-only MCP access for agents.">
 <meta property="og:type" content="website">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 149 148'%3E%3Ccircle cx='74' cy='74' r='70' fill='%2312100e'/%3E%3Ccircle cx='74' cy='74' r='26' fill='%23f6f3ee'/%3E%3C/svg%3E">
+<!-- A data URI, and percent-encoded: the previous one contained raw spaces,
+     which is not a valid URI. The browser discarded it, fell back to
+     requesting /favicon.ico, and a host that sets `img-src data:` blocked that
+     request — the exact console error this page produced. An explicitly valid
+     icon means no implicit favicon request is ever made. -->
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%20149%20148%27%3E%3Ccircle%20cx%3D%2774%27%20cy%3D%2774%27%20r%3D%2770%27%20fill%3D%27%2312100e%27%2F%3E%3Ccircle%20cx%3D%2774%27%20cy%3D%2774%27%20r%3D%2726%27%20fill%3D%27%23f6f3ee%27%2F%3E%3C%2Fsvg%3E">
+<link rel="shortcut icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%20149%20148%27%3E%3Ccircle%20cx%3D%2774%27%20cy%3D%2774%27%20r%3D%2770%27%20fill%3D%27%2312100e%27%2F%3E%3Ccircle%20cx%3D%2774%27%20cy%3D%2774%27%20r%3D%2726%27%20fill%3D%27%23f6f3ee%27%2F%3E%3C%2Fsvg%3E">
 <style>
   /* ---- tokens ------------------------------------------------------- */
   :root {
@@ -193,6 +199,7 @@
         <span class="brand-name">Metamorph</span>
       </span>
       <nav aria-label="Sections">
+        <a href="#curation">Why</a>
         <a href="#what">What it does</a>
         <a href="#mapping">Mapping</a>
         <a href="#trust">Trust</a>
@@ -224,6 +231,97 @@
 </header>
 
 <main>
+
+  <section id="curation">
+    <div class="wrap">
+      <p class="eyebrow">Why this exists</p>
+      <div class="grid grid-2">
+        <div>
+          <h2>Human-in-the-loop knowledge curation at scale</h2>
+          <p class="measure">
+            When we asked people to do knowledge curation, we discovered that the
+            concept was easy to state and hard to execute. The corpus wasn't a
+            handful of tidy documents. It was dozens, sometimes hundreds of PDFs,
+            many exceeding 200 pages. Under that volume, the assumption that anyone
+            could genuinely bring a sharp, critical eye to the material was simply
+            unrealistic. The workload guaranteed shallow review, not deep judgment.
+          </p>
+        </div>
+        <div>
+          <blockquote>
+            <p>
+              Knowledge curation — deciding what you adopt, reject, or reconcile from
+              everything available — is not an administrative chore at the edge of the
+              process. It is the act of encoding an organisation's strategy.
+            </p>
+            <span class="attrib">What you keep, trust and rule on defines what your organisation knows.</span>
+          </blockquote>
+        </div>
+      </div>
+
+      <p class="eyebrow" style="margin-top:3rem">Two failure modes</p>
+      <div class="grid grid-2">
+        <article class="card">
+          <span class="num">01</span>
+          <h3>Not everything deserves the same treatment</h3>
+          <p>
+            Some content is routine and can be handled by automated pipelines; other
+            content is genuinely complex and needs real human expertise. Without a
+            system that triages in advance, complex cases drown in the volume and get
+            processed like everything else — which is to say, badly.
+          </p>
+        </article>
+        <article class="card">
+          <span class="num">02</span>
+          <h3>Pretending a large corpus holds no contradictions is dangerous</h3>
+          <p>
+            If you assume total consistency, you are implicitly assuming there is
+            nothing to decide, no position to take, and therefore no human in the loop
+            at all. In reality, a corpus this size inevitably contains conflicting
+            claims — and choosing among them is precisely where human judgment is
+            irreplaceable.
+          </p>
+        </article>
+      </div>
+
+      <p class="eyebrow" style="margin-top:3rem">What the system does about it</p>
+      <div class="grid grid-3">
+        <article class="card">
+          <span class="num">01</span>
+          <h3>Triages the corpus upfront</h3>
+          <p>
+            Straightforward content is routed to automated processing, and only the
+            genuinely hard cases are surfaced for human review — so expert attention
+            is spent where it changes the answer.
+          </p>
+        </article>
+        <article class="card">
+          <span class="num">02</span>
+          <h3>Exposes contradictions</h3>
+          <p>
+            Conflicting claims are detected and shown instead of being silently
+            averaged over. Every conflict becomes an explicit decision point rather
+            than a smooth, confident sentence that hides a disagreement.
+          </p>
+        </article>
+        <article class="card">
+          <span class="num">03</span>
+          <h3>Keeps humans at the decisions that matter</h3>
+          <p>
+            Scale accelerates curation without replacing judgment: the pipeline
+            proposes, a person rules, and the ruling is recorded against the evidence
+            it rests on.
+          </p>
+        </article>
+      </div>
+
+      <p class="measure" style="margin-top:1.8rem">
+        The result is a knowledge base that is actually <strong>curated</strong>, not
+        just collected — and a curation process that scales because it concentrates
+        human attention exactly where it carries the most weight.
+      </p>
+    </div>
+  </section>
 
   <section id="what">
     <div class="wrap">
