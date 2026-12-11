@@ -96,7 +96,7 @@ const NAV: Array<{
     group: "Configure",
     hint: "Define the instance",
     items: [
-      { key: "sites", label: "Reference sites", icon: "fa-globe", count: (c) => c.sites },
+      { key: "sites", label: "References", icon: "fa-globe", count: (c) => c.sites },
       { key: "ontology", label: "Ontology", icon: "fa-diagram-project", count: (c) => c.unmapped_signals },
       { key: "templates", label: "Card templates", icon: "fa-table-columns", count: (c) => c.templates },
       { key: "settings", label: "Settings", icon: "fa-sliders" },

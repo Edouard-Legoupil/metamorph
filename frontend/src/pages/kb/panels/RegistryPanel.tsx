@@ -7,6 +7,19 @@ interface Site {
   id: string;
   name: string;
   url: string;
+  // A website is crawled; an upload is a set of files. Same table, two
+  // different kinds of reference, and they do not carry the same settings.
+  kind?: "site" | "upload";
+  counts?: {
+    documents: number;
+    ingested: number;
+    candidate: number;
+    validated: number;
+    rejected: number;
+    stale: number;
+    failed: number;
+  };
+  last_activity_at?: string | null;
   cf_access_client_id?: string | null;
   cf_token_url?: string | null;
   has_cloudflare_credentials?: boolean;
@@ -112,6 +125,10 @@ export default function RegistryPanel({
   // Which source the table is restricted to. "" is every source; "none" is the
   // documents with no source at all, which is a different question.
   const [siteFilter, setSiteFilter] = useState<string>("");
+  // A reference is either a crawled website or a set of uploaded files. They
+  // share a table but not their settings, so the tab chooses which form and
+  // which metadata are shown rather than interleaving both in one page.
+  const [refKind, setRefKind] = useState<"site" | "upload">("site");
   // The chosen files are stored as a **copy**, not as `e.target.files`.
   //
   // `e.target.files` is a live FileList owned by the input element: holding a
@@ -203,6 +220,24 @@ export default function RegistryPanel({
   useEffect(() => {
     setStatusFilter(view === "candidates" ? "candidate" : "all");
   }, [view]);
+
+  // The kind is authoritative from the API; the fallback keeps an older payload
+  // (or a test fixture) working rather than silently filing every reference
+  // under "website".
+  const kindOf = (site: Site): "site" | "upload" =>
+    site.kind ?? ((site.url || "").startsWith("upload:") ? "upload" : "site");
+  const references = useMemo(
+    () => sites.filter((site) => kindOf(site) === refKind),
+    [sites, refKind]
+  );
+  const referenceCounts = useMemo(() => {
+    const total = { documents: 0, ingested: 0 };
+    sites.forEach((site) => {
+      total.documents += site.counts?.documents ?? 0;
+      total.ingested += site.counts?.ingested ?? 0;
+    });
+    return total;
+  }, [sites]);
 
   const filtered = useMemo(
     () =>
@@ -505,26 +540,42 @@ export default function RegistryPanel({
     }
   };
 
-  const saveSite = async (siteId: string) => {
+  const saveSite = async (site: Site) => {
+    // An upload has no crawl settings to save. Sending them would write a
+    // scope, a schedule and a crawl profile that no code path will ever read,
+    // and the edit form no longer shows them either.
+    if (kindOf(site) === "upload") {
+      await run(
+        () => kbPatch(`/instances/${instance.id}/sites/${site.id}`, { name: siteDraft.name }),
+        "Reference renamed."
+      );
+      setEditingSite(null);
+      return;
+    }
     const patterns = siteDraft.patterns
       .split(",")
       .map((pattern) => pattern.trim())
       .filter(Boolean);
+    const documentHosts = siteDraft.document_hosts
+      .split(",")
+      .map((host) => host.trim())
+      .filter(Boolean);
     await run(
       () =>
-        kbPatch(`/instances/${instance.id}/sites/${siteId}`, {
+        kbPatch(`/instances/${instance.id}/sites/${site.id}`, {
           name: siteDraft.name,
           url: siteDraft.url,
           discovery_mode: siteDraft.discovery_mode,
           schedule: siteDraft.discovery_mode === "recurring" ? siteDraft.schedule || null : null,
+          // `crawl_profile` is a top-level field on this site, not a scope entry:
+          // sent inside `scope` it was validated, accepted and then never read.
+          crawl_profile: siteDraft.crawl_profile,
           scope: {
             ...(patterns.length ? { url_patterns: patterns } : {}),
             max_depth: siteDraft.scope_depth,
-            document_hosts: siteDraft.document_hosts,
-            crawl_profile: siteDraft.crawl_profile
-              .split(",")
-              .map((h) => h.trim())
-              .filter(Boolean),
+            // A list, not the raw comma string: discovery iterates this value,
+            // so a string was iterated character by character and matched no host.
+            document_hosts: documentHosts,
           },
           cf_access_client_id: siteDraft.cf_access_client_id || null,
           cf_token_url: siteDraft.cf_token_url || null,
@@ -533,7 +584,7 @@ export default function RegistryPanel({
             ? { cf_access_client_secret: siteDraft.cf_access_client_secret }
             : {}),
         }),
-      "Reference site updated."
+      "Reference updated."
     );
     setEditingSite(null);
   };
@@ -642,9 +693,40 @@ export default function RegistryPanel({
 
       {view === "sites" && (
         <>
+          {/* Two kinds of reference, two tabs. A website has crawl settings and
+              discovery runs; an uploaded file set has neither, so one shared form
+              forced both to show fields that did not apply to them. */}
+          <div className="ds-tabs" role="tablist" aria-label="Reference kind">
+            <button
+              type="button"
+              role="tab"
+              className="ds-tab"
+              aria-selected={refKind === "site"}
+              onClick={() => setRefKind("site")}
+            >
+              <i className="fa-solid fa-globe" aria-hidden="true" /> Websites{" "}
+              <span className="ds-field__hint">
+                {sites.filter((item) => kindOf(item) === "site").length}
+              </span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="ds-tab"
+              aria-selected={refKind === "upload"}
+              onClick={() => setRefKind("upload")}
+            >
+              <i className="fa-solid fa-file-arrow-up" aria-hidden="true" /> File dumps{" "}
+              <span className="ds-field__hint">
+                {sites.filter((item) => kindOf(item) === "upload").length}
+              </span>
+            </button>
+          </div>
+
+          {refKind === "site" && (
           <form className="ds-card" onSubmit={addSite}>
             <div className="ds-card__header">
-              <h2 className="ds-card__title">Reference sites</h2>
+              <h2 className="ds-card__title">Reference websites</h2>
               <p className="ds-card__description">
                 Step one of the registry wizard: declare a trusted source. Discovery can run once or on a
                 recurring schedule; duplicates are detected by content hash, never by URL.
@@ -772,13 +854,15 @@ export default function RegistryPanel({
             </details>
 
             <button type="submit" className="ds-btn ds-btn--primary" disabled={busy}>
-              <i className="fa-solid fa-plus" aria-hidden="true" /> Add site
+              <i className="fa-solid fa-plus" aria-hidden="true" /> Add website
             </button>
           </form>
+          )}
 
+          {refKind === "upload" && (
           <section className="ds-card">
             <div className="ds-card__header">
-              <h2 className="ds-card__title">Or upload documents</h2>
+              <h2 className="ds-card__title">Upload a file dump</h2>
               <p className="ds-card__description">
                 The alternative when you already hold the files: a single report, a batch, or a zip of
                 many. Uploaded files enter the registry as <strong>candidates</strong> against one
@@ -956,27 +1040,58 @@ export default function RegistryPanel({
               </div>
             )}
           </section>
+          )}
 
           <section className="ds-card">
             <div className="ds-card__header">
-              <h2 className="ds-card__title">Declared sources</h2>
-              <p className="ds-card__description">Run discovery per site, refresh it, or remove the declaration. Removing a site keeps its documents.</p>
+              <h2 className="ds-card__title">
+                {refKind === "site" ? "Declared websites" : "Declared file dumps"}
+              </h2>
+              <p className="ds-card__description">
+                {refKind === "site"
+                  ? "Run discovery per website, refresh it, or remove the declaration. Removing a reference keeps its documents."
+                  : "Each dump is a group of uploaded files. Add more files to a dump by uploading again with the same source name. Removing a reference keeps its documents."}
+              </p>
+              <p className="ds-field__hint" style={{ marginBottom: 0 }}>
+                {referenceCounts.documents} document(s) across {sites.length} reference(s), of which{" "}
+                {referenceCounts.ingested} ingested into the knowledge base.
+              </p>
             </div>
-            {sites.length === 0 ? (
-              <p className="ds-field__hint">No reference sites declared yet.</p>
+            {references.length === 0 ? (
+              <p className="ds-field__hint">
+                {refKind === "site"
+                  ? "No reference website declared yet."
+                  : "No file dump uploaded yet."}
+              </p>
             ) : (
               <div className="ds-table-wrap">
                 <table className="ds-table ds-table--stack">
                   <thead>
-                    <tr><th scope="col">Site</th><th scope="col">Mode</th><th scope="col">Last discovery</th><th scope="col">Actions</th></tr>
+                    <tr>
+                      <th scope="col">Reference</th>
+                      {refKind === "site" ? (
+                        <>
+                          <th scope="col">Mode</th>
+                          <th scope="col">Last discovery</th>
+                        </>
+                      ) : (
+                        <th scope="col">Last added</th>
+                      )}
+                      <th scope="col">Documents</th>
+                      <th scope="col">Actions</th>
+                    </tr>
                   </thead>
                   <tbody>
-                    {sites.map((site) => (
+                    {references.map((site) => (
                       <React.Fragment key={site.id}>
                         <tr>
-                          <td data-label="Site">
+                          <td data-label="Reference">
                             <strong>{site.name}</strong>
-                            <div className="ds-field__hint">{site.url}</div>
+                            <div className="ds-field__hint">
+                              {kindOf(site) === "upload"
+                                ? "uploaded files"
+                                : site.url}
+                            </div>
                             {Array.isArray(site.scope?.url_patterns) && site.scope.url_patterns.length > 0 && (
                               <div className="ds-field__hint">patterns: {site.scope.url_patterns.join(", ")}</div>
                             )}
@@ -987,35 +1102,57 @@ export default function RegistryPanel({
                               </div>
                             )}
                           </td>
-                          <td data-label="Mode">
-                            <span className="ds-badge">{site.discovery_mode}</span>
-                            {site.schedule && <span className="ds-field__hint">{site.schedule}</span>}
-                          </td>
-                          <td data-label="Last discovery">
-                            {(() => {
-                              const siteRuns = runs.filter((item) => item.site_id === site.id);
-                              const latest = siteRuns[0];
-                              if (!latest) {
-                                return <span className="ds-field__hint">never</span>;
-                              }
-                              const meta = OUTCOME_LABEL[latest.outcome] || OUTCOME_LABEL.ok;
-                              return (
-                                <>
-                                  <div>{formatDate(latest.started_at)}</div>
-                                  <span className={`ds-badge ${meta.tone}`} title={meta.hint}>
-                                    {meta.text}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    className="ds-btn ds-btn--ghost ds-btn--sm"
-                                    aria-expanded={openRunLog === site.id}
-                                    onClick={() => setOpenRunLog(openRunLog === site.id ? null : site.id)}
-                                  >
-                                    Log ({siteRuns.length})
-                                  </button>
-                                </>
-                              );
-                            })()}
+                          {refKind === "site" ? (
+                            <>
+                              <td data-label="Mode">
+                                <span className="ds-badge">{site.discovery_mode}</span>
+                                {site.schedule && <span className="ds-field__hint">{site.schedule}</span>}
+                              </td>
+                              <td data-label="Last discovery">
+                                {(() => {
+                                  const siteRuns = runs.filter((item) => item.site_id === site.id);
+                                  const latest = siteRuns[0];
+                                  if (!latest) {
+                                    return <span className="ds-field__hint">never</span>;
+                                  }
+                                  const meta = OUTCOME_LABEL[latest.outcome] || OUTCOME_LABEL.ok;
+                                  return (
+                                    <>
+                                      <div>{formatDate(latest.started_at)}</div>
+                                      <span className={`ds-badge ${meta.tone}`} title={meta.hint}>
+                                        {meta.text}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        className="ds-btn ds-btn--ghost ds-btn--sm"
+                                        aria-expanded={openRunLog === site.id}
+                                        onClick={() => setOpenRunLog(openRunLog === site.id ? null : site.id)}
+                                      >
+                                        Log ({siteRuns.length})
+                                      </button>
+                                    </>
+                                  );
+                                })()}
+                              </td>
+                            </>
+                          ) : (
+                            <td data-label="Last added">
+                              {site.last_activity_at ? (
+                                <span>{formatDate(site.last_activity_at)}</span>
+                              ) : (
+                                <span className="ds-field__hint">never</span>
+                              )}
+                            </td>
+                          )}
+                          {/* Yield, not just existence: a reference that has
+                              produced 400 documents of which 3 were ingested is
+                              a different situation from one that produced 3. */}
+                          <td data-label="Documents">
+                            <span className="ds-badge">{site.counts?.documents ?? 0}</span>
+                            <div className="ds-field__hint">
+                              {site.counts?.ingested ?? 0} ingested
+                              {site.counts?.candidate ? ` · ${site.counts.candidate} candidate` : ""}
+                            </div>
                           </td>
                           <td data-label="Actions">
                             <div style={{ display: "flex", gap: "var(--space-1)", flexWrap: "wrap" }}>
@@ -1063,7 +1200,7 @@ export default function RegistryPanel({
                               <button
                                 type="button"
                                 className="ds-btn ds-btn--danger ds-btn--sm"
-                                onClick={() => run(() => kbDelete(`/instances/${instance.id}/sites/${site.id}`), "Site removed.")}
+                                onClick={() => run(() => kbDelete(`/instances/${instance.id}/sites/${site.id}`), "Reference removed. Its documents are kept.")}
                               >
                                 Remove
                               </button>
@@ -1074,7 +1211,7 @@ export default function RegistryPanel({
                           const siteRuns = runs.filter((item) => item.site_id === site.id);
                           return (
                             <tr>
-                              <td colSpan={4}>
+                              <td colSpan={refKind === "site" ? 5 : 4}>
                                 <div style={{ padding: "var(--space-2) 0" }}>
                                   <p className="ds-field__hint" style={{ marginTop: 0 }}>
                                     Every discovery attempt is recorded, including the ones that surfaced
@@ -1177,11 +1314,11 @@ export default function RegistryPanel({
 
                         {editingSite === site.id && (
                           <tr>
-                            <td colSpan={4}>
+                            <td colSpan={refKind === "site" ? 5 : 4}>
                               <form
                                 onSubmit={async (event) => {
                                   event.preventDefault();
-                                  await saveSite(site.id);
+                                  await saveSite(site);
                                 }}
                                 style={{ padding: "var(--space-2) 0" }}
                                 aria-label={`Edit ${site.name}`}
@@ -1191,6 +1328,12 @@ export default function RegistryPanel({
                                     <label>Name</label>
                                     <input value={siteDraft.name} onChange={(e) => setSiteDraft({ ...siteDraft, name: e.target.value })} />
                                   </div>
+                                  {/* Crawl settings belong to a website. An upload has
+                                      no URL to fetch, no schedule and no scope, and
+                                      showing those fields invites a curator to set
+                                      values nothing will ever read. */}
+                                  {kindOf(site) === "site" && (
+                                  <>
                                   <div className="ds-field">
                                     <label>URL</label>
                                     <input value={siteDraft.url} onChange={(e) => setSiteDraft({ ...siteDraft, url: e.target.value })} required />
@@ -1283,10 +1426,12 @@ export default function RegistryPanel({
                                       placeholder="optional"
                                     />
                                   </div>
+                                  </>
+                                  )}
                                 </div>
                                 <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap" }}>
                                   <button type="submit" className="ds-btn ds-btn--primary ds-btn--sm" disabled={busy}>
-                                    {busy ? "Saving…" : "Save site"}
+                                    {busy ? "Saving…" : "Save reference"}
                                   </button>
                                   <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => setEditingSite(null)}>
                                     Cancel

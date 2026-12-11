@@ -1,6 +1,14 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { kbGet, kbPost, kbPut, statusTone } from "../kbApi";
 import DesignAssistantPanel from "./DesignAssistantPanel";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "../../../components/ui/dialog";
 import type { KBInstance } from "../WorkspacePage";
 
 interface Population {
@@ -42,6 +50,53 @@ interface Unmapped {
   examples: string[];
 }
 
+/** One entity as the graph actually holds it, with the evidence behind it. */
+interface EntityRecord {
+  id: string;
+  entity_type: string;
+  name: string;
+  confidence: number | null;
+  status: string;
+  version: number;
+  created_at: string | null;
+  properties: Array<{
+    name: string;
+    values: Array<{
+      value: unknown;
+      datatype?: string | null;
+      date?: string | null;
+      source_document_id?: string | null;
+      source_title?: string | null;
+      source_url?: string | null;
+      confidence?: number | null;
+      stale?: boolean;
+      orphaned?: boolean;
+    }>;
+  }>;
+  relationships: Array<{
+    predicate: string;
+    direction: "in" | "out";
+    other: string | null;
+    other_type: string | null;
+    confidence: number | null;
+  }>;
+  documents: Array<{
+    id: string;
+    title: string;
+    status: string;
+    content_type: string;
+    canonical_url: string;
+  }>;
+}
+
+interface EntityRecordsResponse {
+  entity_type: string | null;
+  total: number;
+  offset: number;
+  limit: number;
+  entities: EntityRecord[];
+}
+
 const emptyDoc = () => ({ entity_types: [] as any[], relationships: [] as any[], global_properties: [] as any[], concept_schemes: [] as any[] });
 
 export default function OntologyPanel({ instance, onChanged }: { instance: KBInstance; onChanged: () => Promise<void> }) {
@@ -52,6 +107,17 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
+
+  // The entity browser. Population tells a curator that a type is used; this
+  // shows *what* was recorded under it, which is the question a number cannot
+  // answer: which entities, from which documents, with what confidence.
+  const [browseType, setBrowseType] = useState<{ name: string; label: string } | null>(null);
+  const [records, setRecords] = useState<EntityRecordsResponse | null>(null);
+  const [recordsLoading, setRecordsLoading] = useState(false);
+  const [recordsError, setRecordsError] = useState<string | null>(null);
+  const [recordSearch, setRecordSearch] = useState("");
+  const [recordPage, setRecordPage] = useState(0);
+  const RECORD_PAGE_SIZE = 25;
 
   const [kind, setKind] = useState<"type" | "property" | "relationship">("type");
   const [typeForm, setTypeForm] = useState({ name: "", label: "", parent: "", description: "" });
@@ -81,6 +147,38 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
   useEffect(() => {
     load();
   }, [instance.id]);
+
+  const loadRecords = async (
+    type: string,
+    { search = recordSearch, page = recordPage } = {}
+  ) => {
+    setRecordsLoading(true);
+    setRecordsError(null);
+    try {
+      const params = new URLSearchParams({
+        entity_type: type,
+        limit: String(RECORD_PAGE_SIZE),
+        offset: String(page * RECORD_PAGE_SIZE),
+      });
+      if (search.trim()) params.set("q", search.trim());
+      const data = await kbGet<EntityRecordsResponse>(
+        `/instances/${instance.id}/ontology/entities?${params.toString()}`
+      );
+      setRecords(data);
+    } catch (err: any) {
+      setRecordsError(err.message);
+    } finally {
+      setRecordsLoading(false);
+    }
+  };
+
+  const openBrowser = (type: string, label: string) => {
+    setBrowseType({ name: type, label });
+    setRecordSearch("");
+    setRecordPage(0);
+    setRecords(null);
+    loadRecords(type, { search: "", page: 0 });
+  };
 
   const popByName = useMemo(() => {
     const map: Record<string, Population["entity_types"][number]> = {};
@@ -372,9 +470,19 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
                       </td>
                       <td data-label="Properties">{(t.properties || []).length}</td>
                       <td>
-                        <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => setExpanded(isOpen ? null : t.name)}>
-                          {isOpen ? "Hide" : "Inspect"}
-                        </button>
+                        <div style={{ display: "flex", gap: "var(--space-1)", flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="ds-btn ds-btn--secondary ds-btn--sm"
+                            onClick={() => openBrowser(t.name, t.label || t.name)}
+                            title="Show the entities recorded under this type"
+                          >
+                            <i className="fa-solid fa-magnifying-glass" aria-hidden="true" /> Entities
+                          </button>
+                          <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => setExpanded(isOpen ? null : t.name)}>
+                            {isOpen ? "Hide" : "Schema"}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                     {isOpen && (
@@ -500,6 +608,211 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
       {/* Reviews the draft in the editor, not the published version: advice is
           useful while writing, and arrives too late after publishing. */}
       <DesignAssistantPanel instance={instance} kind="ontology" document={doc} disabled={busy} />
+
+      {/* The entity browser. Opened per type from the table above, because the
+          question "what is this type capturing?" is asked about one type at a
+          time — a single combined list of every entity would be unusable on a
+          corpus with thousands. */}
+      <Dialog open={browseType !== null} onOpenChange={(open) => { if (!open) setBrowseType(null); }}>
+        <DialogContent className="ds-modal--wide">
+          <DialogHeader>
+            <DialogTitle>
+              {browseType?.label || "Entities"}{" "}
+              <span className="ds-field__hint">{browseType?.name}</span>
+            </DialogTitle>
+            <DialogDescription>
+              Every entity recorded under this type, with the property values, relationships and
+              source documents the graph holds for it. Proposals come from extraction; the evidence
+              is what decides whether to trust them.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap", marginBottom: "var(--space-3)" }}>
+            <input
+              value={recordSearch}
+              onChange={(e) => setRecordSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && browseType) {
+                  e.preventDefault();
+                  setRecordPage(0);
+                  loadRecords(browseType.name, { search: recordSearch, page: 0 });
+                }
+              }}
+              placeholder="Filter by entity name"
+              aria-label="Filter entities by name"
+              style={{ flex: "1 1 12rem" }}
+            />
+            <button
+              type="button"
+              className="ds-btn ds-btn--secondary ds-btn--sm"
+              onClick={() => {
+                if (!browseType) return;
+                setRecordPage(0);
+                loadRecords(browseType.name, { search: recordSearch, page: 0 });
+              }}
+            >
+              <i className="fa-solid fa-magnifying-glass" aria-hidden="true" /> Search
+            </button>
+          </div>
+
+          {recordsError && (
+            <p className="ds-field__error" role="alert">
+              {recordsError}
+            </p>
+          )}
+
+          {recordsLoading && !records ? (
+            <p className="ds-field__hint">Loading entities…</p>
+          ) : records && records.entities.length === 0 ? (
+            <div className="ds-empty">
+              <i className="fa-solid fa-diagram-project" aria-hidden="true" />
+              <p>No entity of this type is recorded.</p>
+              <p>
+                The type is declared in the ontology but extraction has not produced one — either no
+                document contains it, or the extraction rule does not match this corpus.
+              </p>
+            </div>
+          ) : records ? (
+            <>
+              <p className="ds-field__hint" style={{ marginTop: 0 }}>
+                Showing {records.offset + 1}–{records.offset + records.entities.length} of{" "}
+                {records.total} recorded entit{records.total === 1 ? "y" : "ies"}.
+              </p>
+              <div style={{ display: "grid", gap: "var(--space-2)" }}>
+                {records.entities.map((entity) => (
+                  <article
+                    key={entity.id}
+                    style={{
+                      border: "var(--border-width) solid var(--color-border)",
+                      padding: "var(--space-3)",
+                    }}
+                  >
+                    <div style={{ display: "flex", gap: "var(--space-1)", flexWrap: "wrap", alignItems: "center" }}>
+                      <strong style={{ marginRight: "var(--space-1)" }}>{entity.name}</strong>
+                      <span className={`ds-badge ${statusTone(entity.status)}`}>{entity.status}</span>
+                      {entity.confidence != null && (
+                        <span className="ds-badge">confidence {entity.confidence.toFixed(2)}</span>
+                      )}
+                      <span className="ds-field__hint">v{entity.version}</span>
+                    </div>
+
+                    {entity.properties.length > 0 && (
+                      <table className="ds-table" style={{ marginTop: "var(--space-2)" }}>
+                        <thead>
+                          <tr>
+                            <th scope="col">Property</th>
+                            <th scope="col">Value</th>
+                            <th scope="col">Source</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {entity.properties.map((property) =>
+                            property.values.map((value, index) => (
+                              <tr key={`${property.name}-${index}`}>
+                                <td data-label="Property">
+                                  <code>{property.name}</code>
+                                </td>
+                                <td data-label="Value">
+                                  {String(value.value)}
+                                  {value.datatype && <span className="ds-field__hint"> ({value.datatype})</span>}
+                                  {value.stale && <span className="ds-badge ds-badge--warning">stale</span>}
+                                </td>
+                                <td data-label="Source">
+                                  {value.source_title ? (
+                                    <span>
+                                      {value.source_url ? (
+                                        <a href={value.source_url} target="_blank" rel="noreferrer">
+                                          {value.source_title}
+                                        </a>
+                                      ) : (
+                                        value.source_title
+                                      )}
+                                      {value.date && <span className="ds-field__hint"> · {value.date}</span>}
+                                    </span>
+                                  ) : (
+                                    <span className="ds-field__hint">not recorded</span>
+                                  )}
+                                </td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    )}
+
+                    {entity.relationships.length > 0 && (
+                      <p className="ds-field__hint" style={{ marginBottom: 0, marginTop: "var(--space-2)" }}>
+                        Relationships:{" "}
+                        {entity.relationships
+                          .slice(0, 12)
+                          .map((rel) =>
+                            rel.direction === "out"
+                              ? `${rel.predicate} → ${rel.other}`
+                              : `← ${rel.predicate} ${rel.other}`
+                          )
+                          .join(" · ")}
+                        {entity.relationships.length > 12 ? ` · +${entity.relationships.length - 12} more` : ""}
+                      </p>
+                    )}
+
+                    {entity.documents.length > 0 && (
+                      <p className="ds-field__hint" style={{ marginBottom: 0 }}>
+                        Sources ({entity.documents.length}):{" "}
+                        {entity.documents.map((document) => document.title).join(" · ")}
+                      </p>
+                    )}
+                    {entity.properties.length === 0 && entity.documents.length === 0 && (
+                      <p className="ds-field__hint" style={{ marginBottom: 0 }}>
+                        Recorded with no property values and no provenance — name only.
+                      </p>
+                    )}
+                  </article>
+                ))}
+              </div>
+
+              {records.total > RECORD_PAGE_SIZE && (
+                <DialogFooter>
+                  <span className="ds-field__hint" style={{ marginRight: "auto" }}>
+                    Page {recordPage + 1} of {Math.max(1, Math.ceil(records.total / RECORD_PAGE_SIZE))}
+                  </span>
+                  <button
+                    type="button"
+                    className="ds-btn ds-btn--secondary ds-btn--sm"
+                    disabled={recordPage === 0 || recordsLoading}
+                    onClick={() => {
+                      if (!browseType) return;
+                      const next = Math.max(0, recordPage - 1);
+                      setRecordPage(next);
+                      loadRecords(browseType.name, { search: recordSearch, page: next });
+                    }}
+                  >
+                    Previous
+                  </button>
+                  <button
+                    type="button"
+                    className="ds-btn ds-btn--secondary ds-btn--sm"
+                    disabled={records.offset + records.entities.length >= records.total || recordsLoading}
+                    onClick={() => {
+                      if (!browseType) return;
+                      const next = recordPage + 1;
+                      setRecordPage(next);
+                      loadRecords(browseType.name, { search: recordSearch, page: next });
+                    }}
+                  >
+                    Next
+                  </button>
+                </DialogFooter>
+              )}
+            </>
+          ) : null}
+
+          <DialogFooter>
+            <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => setBrowseType(null)}>
+              Close
+            </button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

@@ -17,6 +17,28 @@ interface Suggestion {
   created_at: string;
   resolved_at: string | null;
   resolution_reason: string | null;
+  // Why the suggestion exists, what it rests on and what accepting will change.
+  // Computed server-side at read time, so old and new suggestions alike carry it.
+  reasoning?: {
+    trigger: string;
+    confidence_basis: string;
+    impact: string;
+    reversible: boolean;
+    evidence: Array<{
+      document_id?: string;
+      title?: string;
+      status?: string;
+      content_type?: string;
+      canonical_url?: string;
+      publication_date?: string | null;
+      snippet?: string | null;
+      example?: string;
+      value?: unknown;
+      date?: string | null;
+    }>;
+    checks: Array<{ label: string; value: string; detail: string }>;
+    caveats: string[];
+  };
 }
 
 const TYPES = ["new_card", "card_update", "entity_merge", "ontology_refinement", "contradiction"];
@@ -247,23 +269,154 @@ export default function SuggestionsPanel({ instance, onChanged }: { instance: KB
                           {suggestion.auto_accepted && <span className="ds-badge">auto-accepted · reversible</span>}
                         </div>
                         <h4 style={{ margin: "0 0 var(--space-1)" }}>{suggestion.title}</h4>
-                        {suggestion.summary && <p style={{ margin: "0 0 var(--space-1)", color: "var(--color-text-secondary)" }}>{suggestion.summary}</p>}
-                        {suggestion.justification && <p className="ds-field__hint" style={{ margin: 0 }}>{suggestion.justification}</p>}
-                        {suggestion.evidence?.length > 0 && (
-                          <p className="ds-field__hint" style={{ margin: "var(--space-1) 0 0" }}>
-                            Evidence: {suggestion.evidence.length} source(s)
-                          </p>
-                        )}
-                        {suggestion.suggestion_type === "ontology_refinement" && suggestion.payload?.patch && (
-                          <p className="ds-field__hint" style={{ margin: "var(--space-1) 0 0" }}>
-                            Patch: {suggestion.payload.patch.op} {suggestion.payload.patch.name}
-                            {suggestion.payload.patch.entity_type ? ` on ${suggestion.payload.patch.entity_type}` : ""}
-                          </p>
-                        )}
-                        {suggestion.suggestion_type === "entity_merge" && (
-                          <p className="ds-field__hint" style={{ margin: "var(--space-1) 0 0" }}>
-                            Merge “{suggestion.payload?.source_name}” into “{suggestion.payload?.target_name}”.
-                          </p>
+                        {suggestion.summary && <p style={{ margin: "0 0 var(--space-2)", color: "var(--color-text-secondary)" }}>{suggestion.summary}</p>}
+
+                        {/* The decision needs reasons, evidence and consequences,
+                            not a one-line justification. Everything here comes
+                            from the server's reasoning block, which is computed
+                            from the graph rather than asserted. */}
+                        {suggestion.reasoning ? (
+                          <div>
+                            <dl
+                              style={{
+                                display: "grid",
+                                gridTemplateColumns: "minmax(9rem, max-content) 1fr",
+                                gap: "var(--space-1) var(--space-2)",
+                                margin: "0 0 var(--space-2)",
+                              }}
+                            >
+                              <dt className="ds-field__hint" style={{ margin: 0 }}>Why this exists</dt>
+                              <dd style={{ margin: 0 }}>{suggestion.reasoning.trigger}</dd>
+                              <dt className="ds-field__hint" style={{ margin: 0 }}>Confidence</dt>
+                              <dd style={{ margin: 0 }}>
+                                {suggestion.confidence.toFixed(2)} — {suggestion.reasoning.confidence_basis}
+                              </dd>
+                              <dt className="ds-field__hint" style={{ margin: 0 }}>If you accept</dt>
+                              <dd style={{ margin: 0 }}>{suggestion.reasoning.impact}</dd>
+                              <dt className="ds-field__hint" style={{ margin: 0 }}>Reversible</dt>
+                              <dd style={{ margin: 0 }}>
+                                {suggestion.reasoning.reversible
+                                  ? "Yes — Revert restores the previous state."
+                                  : "No reversible path is recorded for this type."}
+                              </dd>
+                            </dl>
+
+                            {suggestion.reasoning.checks.length > 0 && (
+                              <div className="ds-table-wrap" style={{ marginBottom: "var(--space-2)" }}>
+                                <table className="ds-table">
+                                  <thead>
+                                    <tr>
+                                      <th scope="col">What was checked</th>
+                                      <th scope="col">Value</th>
+                                      <th scope="col">How</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {suggestion.reasoning.checks.map((check) => (
+                                      <tr key={check.label}>
+                                        <td data-label="What was checked">{check.label}</td>
+                                        <td data-label="Value">
+                                          <strong>{check.value}</strong>
+                                        </td>
+                                        <td data-label="How">
+                                          <span className="ds-field__hint">{check.detail}</span>
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+
+                            {suggestion.reasoning.evidence.length > 0 && (
+                              <div style={{ marginBottom: "var(--space-2)" }}>
+                                <p className="ds-field__hint" style={{ margin: "0 0 var(--space-1)" }}>
+                                  <strong>Evidence ({suggestion.reasoning.evidence.length})</strong>
+                                </p>
+                                <ul style={{ margin: 0, paddingLeft: "1.2rem" }}>
+                                  {suggestion.reasoning.evidence.slice(0, 25).map((item, index) => (
+                                    <li key={`${item.document_id || item.example || index}`}>
+                                      {item.example != null ? (
+                                        <span>
+                                          <code>{String(item.example)}</code>
+                                        </span>
+                                      ) : item.value != null ? (
+                                        <span>
+                                          <strong>{String(item.value)}</strong>
+                                          {item.date ? ` (${item.date})` : ""}
+                                          {item.title || item.canonical_url ? " — " : ""}
+                                          {item.canonical_url ? (
+                                            <a href={item.canonical_url} target="_blank" rel="noreferrer">
+                                              {item.title || item.canonical_url}
+                                            </a>
+                                          ) : (
+                                            item.title
+                                          )}
+                                        </span>
+                                      ) : (
+                                        <span>
+                                          {item.canonical_url ? (
+                                            <a href={item.canonical_url} target="_blank" rel="noreferrer">
+                                              {item.title || item.canonical_url}
+                                            </a>
+                                          ) : (
+                                            item.title || item.document_id
+                                          )}
+                                          {item.status && (
+                                            <span className={`ds-badge ${statusTone(item.status)}`} style={{ marginLeft: "var(--space-1)" }}>
+                                              {item.status}
+                                            </span>
+                                          )}
+                                          {item.publication_date && (
+                                            <span className="ds-field__hint"> · {formatDate(item.publication_date)}</span>
+                                          )}
+                                          {item.snippet && (
+                                            <div className="ds-field__hint" style={{ marginTop: "2px" }}>
+                                              {item.snippet}
+                                            </div>
+                                          )}
+                                        </span>
+                                      )}
+                                    </li>
+                                  ))}
+                                </ul>
+                                {suggestion.reasoning.evidence.length > 25 && (
+                                  <p className="ds-field__hint">
+                                    +{suggestion.reasoning.evidence.length - 25} more document(s).
+                                  </p>
+                                )}
+                              </div>
+                            )}
+
+                            {suggestion.reasoning.caveats.length > 0 && (
+                              <div className="ds-alert ds-alert--warning" role="note" style={{ marginBottom: "var(--space-2)" }}>
+                                <p className="ds-alert__body" style={{ margin: 0 }}>
+                                  <strong>Before you accept</strong>
+                                </p>
+                                <ul style={{ margin: "var(--space-1) 0 0", paddingLeft: "1.2rem" }}>
+                                  {suggestion.reasoning.caveats.map((caveat) => (
+                                    <li key={caveat} className="ds-field__hint">{caveat}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {suggestion.suggestion_type === "ontology_refinement" && suggestion.payload?.patch && (
+                              <p className="ds-field__hint" style={{ margin: "0 0 var(--space-1)" }}>
+                                Patch: {suggestion.payload.patch.op} {suggestion.payload.patch.name}
+                                {suggestion.payload.patch.entity_type ? ` on ${suggestion.payload.patch.entity_type}` : ""}
+                              </p>
+                            )}
+                            {suggestion.suggestion_type === "entity_merge" && (
+                              <p className="ds-field__hint" style={{ margin: "0 0 var(--space-1)" }}>
+                                Merge “{suggestion.payload?.source_name}” into “{suggestion.payload?.target_name}”.
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          suggestion.justification && (
+                            <p className="ds-field__hint" style={{ margin: 0 }}>{suggestion.justification}</p>
+                          )
                         )}
                         {suggestion.resolution_reason && (
                           <p className="ds-field__hint" style={{ margin: "var(--space-1) 0 0" }}>Resolution: {suggestion.resolution_reason}</p>

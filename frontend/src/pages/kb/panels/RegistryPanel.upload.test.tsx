@@ -60,11 +60,19 @@ function mockApi() {
   });
 }
 
-async function renderSites() {
+async function renderSites(kind: "site" | "upload" = "upload") {
   mockApi();
   await act(async () => {
     render(<RegistryPanel instance={instance} onChanged={async () => {}} view="sites" />);
   });
+  // Uploading is a kind of reference now, so the panel opens on Websites and the
+  // file form lives behind the File dumps tab. The tests exercise the upload
+  // form, so they select it the way a curator does.
+  if (kind === "upload") {
+    await act(async () => {
+      fireEvent.click(screen.getByRole("tab", { name: /file dumps/i }));
+    });
+  }
 }
 
 function uploadButton(): HTMLButtonElement {
