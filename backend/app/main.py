@@ -285,6 +285,15 @@ async def _accept_missing_trailing_slash(request, call_next):
     return await call_next(request)
 
 
+# Registered last, which makes it the outermost layer, so a caller that went away
+# is turned into a 499 before the exception reaches the server's own logger.
+# Without it uvicorn prints "[ERROR] Exception in ASGI application" with a
+# traceback for every asset a browser abandons mid-load, however our exception
+# handler chooses to log it: Starlette's ServerErrorMiddleware re-raises after
+# the handler responds.
+app.add_middleware(errors.ClientDisconnectShield)
+
+
 
 # -- MCP OAuth well-known documents (RFC 8414 / RFC 9728) -----------------
 # The standards put these at the origin root, not under /api/v1, so they are
