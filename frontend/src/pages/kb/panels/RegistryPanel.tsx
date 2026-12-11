@@ -37,6 +37,25 @@ interface Site {
   scope: any;
 }
 
+/**
+ * How large a document is, and what that number measures.
+ *
+ * The old expression appended the word "page" to every document that was not a
+ * binary crawl, so an uploaded PDF read "9 KB page". It was wrong twice: a PDF
+ * is not a page, and the number was the length of the extracted *text*, not the
+ * size of the file. Uploads now record the file's real size, and the noun comes
+ * from the content type — a fetched HTML page is the only thing here that is
+ * actually a page.
+ */
+function sizeLabel(doc: Document): string {
+  const bytes = doc.crawl_metadata?.bytes;
+  if (!bytes) return "—";
+  const size = formatBytes(bytes);
+  const contentType = (doc.content_type || "").toLowerCase();
+  if (contentType.includes("html")) return `${size} page`;
+  return size;
+}
+
 /** Bytes as a short human size; used for upload progress and the limit hint. */
 function formatBytes(value: number | null | undefined): string {
   if (value == null) return "—";
@@ -1806,11 +1825,7 @@ export default function RegistryPanel({
                           </div>
                         )}
                         <div className="ds-field__hint">
-                          {(doc.crawl_metadata?.kind === "binary"
-                            ? `${Math.round((doc.crawl_metadata?.bytes || 0) / 1024)} KB`
-                            : doc.crawl_metadata?.bytes
-                            ? `${Math.round(doc.crawl_metadata.bytes / 1024)} KB page`
-                            : "—")}
+                          {sizeLabel(doc)}
                           {doc.crawl_metadata?.language ? ` · ${doc.crawl_metadata.language}` : ""}
                           {doc.crawl_metadata?.extraction_note ? ` · ${doc.crawl_metadata.extraction_note}` : ""}
                           {doc.crawl_metadata?.fetched_at ? ` · fetched ${formatDate(doc.crawl_metadata.fetched_at)}` : ""}

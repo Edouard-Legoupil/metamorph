@@ -400,6 +400,13 @@ def import_uploads(
                 text, note = discovery.extract_binary_text(
                     data, _CONTENT_TYPES.get(ext, ""), member_name
                 )
+                # The file's size, captured before `data` is released. `bytes`
+                # means the size of the thing that was ingested everywhere else
+                # in the registry — a crawl records the response body — so storing
+                # the extracted text length here made an upload report "9 KB" for
+                # a 200 KB PDF, and the UI then labelled it "9 KB page".
+                file_bytes = len(data)
+                text_bytes = len(text or "")
                 # Released before the next member is read: one document in memory
                 # at a time is the point of streaming.
                 del data
@@ -423,7 +430,8 @@ def import_uploads(
                         "kind": "upload",
                         "original_filename": shown,
                         "extraction_note": note,
-                        "bytes": len(text),
+                        "bytes": file_bytes,
+                        "text_bytes": text_bytes,
                         "uploaded_by": actor,
                     },
                 }
