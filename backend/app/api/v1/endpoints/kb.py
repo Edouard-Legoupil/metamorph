@@ -478,6 +478,35 @@ def audit(
 # ----------------------------------------------------------------------
 # Ontology
 # ----------------------------------------------------------------------
+@router.get("/instances/{instance_id}/ontology/entities")
+def list_ontology_entities(
+    instance_id: str,
+    entity_type: Optional[str] = Query(
+        default=None, description="Restrict to one ontology type"
+    ),
+    q: Optional[str] = Query(default=None, description="Match the entity name"),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """The entities recorded in the graph, with the evidence behind each.
+
+    Population (`/ontology`) counts entities per type. This returns the entities
+    themselves — their property values with dates and source documents, their
+    relationships, and their confidence — so a curator can judge what the type is
+    actually capturing instead of trusting a number.
+    """
+    with instance_session(instance_id) as (local, db):
+        return service.list_entity_records(
+            db,
+            local.id,
+            entity_type=entity_type,
+            search=q,
+            limit=limit,
+            offset=offset,
+        )
+
+
 @router.get("/instances/{instance_id}/ontology")
 def get_ontology(
     instance_id: str,

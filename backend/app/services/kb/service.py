@@ -1278,6 +1278,86 @@ def generate_default_templates(db: Session, instance: KBInstance, *, actor: str)
 # ----------------------------------------------------------------------
 # Registry
 # ----------------------------------------------------------------------
+def reference_kind(url: str) -> str:
+    """Whether a reference is a crawled website or an uploaded file set.
+
+    Derived from the URL rather than stored as a new column: an upload has been
+    recorded as ``upload:<name>`` since the first version, and a boolean column
+    would let the two disagree after a migration. What a reference *is* never
+    changes, so a derivation cannot drift.
+    """
+    return "upload" if (url or "").startswith("upload:") else "site"
+
+
+def _reference_document_stats(db: Session, instance_id: str) -> Dict[str, Dict[str, Any]]:
+    """Per-reference document counts, by status.
+
+    "How many documents does this reference cover, and how many are actually in
+    the knowledge base?" was unanswerable from the reference list: it showed a
+    mode and a last-discovery date, which says nothing about yield.
+
+    Membership is the union of the legacy ``kb_registry_documents.site_id``
+    column and the ``kb_document_sources`` join row, because a document found by
+    two references belongs to both and must be counted under each. A plain
+    GROUP BY over the join table would miss legacy rows; a plain GROUP BY over
+    the column would miss second sources. UNION then COUNT(DISTINCT) covers both
+    without double-counting a document that has a row and a column value.
+    """
+    legacy = db.query(
+        KBRegistryDocument.id.label("document_id"),
+        KBRegistryDocument.site_id.label("site_id"),
+        KBRegistryDocument.status.label("status"),
+    ).filter(
+        KBRegistryDocument.instance_id == instance_id,
+        KBRegistryDocument.site_id.isnot(None),
+    )
+    joined = (
+        db.query(
+            KBDocumentSource.document_id.label("document_id"),
+            KBDocumentSource.site_id.label("site_id"),
+            KBRegistryDocument.status.label("status"),
+        )
+        .join(KBRegistryDocument, KBRegistryDocument.id == KBDocumentSource.document_id)
+        .filter(
+            KBDocumentSource.instance_id == instance_id,
+            KBDocumentSource.site_id.isnot(None),
+        )
+    )
+    membership = legacy.union(joined).subquery()
+    rows = (
+        db.query(
+            membership.c.site_id,
+            membership.c.status,
+            func.count(func.distinct(membership.c.document_id)),
+        )
+        .group_by(membership.c.site_id, membership.c.status)
+        .all()
+    )
+
+    stats: Dict[str, Dict[str, Any]] = {}
+    for site_id, status, count in rows:
+        entry = stats.setdefault(site_id, {"total": 0, "by_status": {}})
+        entry["by_status"][status or "unknown"] = int(count)
+        entry["total"] += int(count)
+
+    # When a reference last contributed anything, which is the only recency
+    # signal an upload has: it never has a discovery run.
+    activity = dict(
+        db.query(KBDocumentSource.site_id, func.max(KBDocumentSource.last_seen_at))
+        .filter(
+            KBDocumentSource.instance_id == instance_id,
+            KBDocumentSource.site_id.isnot(None),
+        )
+        .group_by(KBDocumentSource.site_id)
+        .all()
+    )
+    for site_id, entry in stats.items():
+        entry["last_activity_at"] = (
+            activity[site_id].isoformat() if activity.get(site_id) else None
+        )
+    return stats
+
+
 def list_sites(db: Session, instance_id: str) -> List[Dict[str, Any]]:
     rows = (
         db.query(KBReferenceSite)
@@ -1285,6 +1365,7 @@ def list_sites(db: Session, instance_id: str) -> List[Dict[str, Any]]:
         .order_by(KBReferenceSite.created_at.asc())
         .all()
     )
+    stats = _reference_document_stats(db, instance_id)
     out = []
     for row in rows:
         data = row.as_dict()
@@ -1300,6 +1381,23 @@ def list_sites(db: Session, instance_id: str) -> List[Dict[str, Any]]:
         data["cloudflare_source"] = credential["source"]
         data["cloudflare_effective"] = bool(
             credential["client_id"] and credential["client_secret"]
+        )
+        # What this reference *is* and what it has produced. An upload is not a
+        # site with an empty URL, and the list should not present it as one.
+        data["kind"] = reference_kind(row.url)
+        entry = stats.get(row.id, {"total": 0, "by_status": {}})
+        by_status = entry.get("by_status", {})
+        data["counts"] = {
+            "documents": entry.get("total", 0),
+            "ingested": by_status.get("ingested", 0),
+            "candidate": by_status.get("candidate", 0),
+            "validated": by_status.get("validated", 0),
+            "rejected": by_status.get("rejected", 0),
+            "stale": by_status.get("stale", 0),
+            "failed": by_status.get("failed", 0),
+        }
+        data["last_activity_at"] = entry.get("last_activity_at") or (
+            row.last_discovered_at.isoformat() if row.last_discovered_at else None
         )
         out.append(data)
     return out
@@ -3490,6 +3588,303 @@ def reindex_embeddings(
 # ----------------------------------------------------------------------
 # Suggestions
 # ----------------------------------------------------------------------
+def _document_briefs(
+    db: Session, instance_id: str, ids: List[str]
+) -> List[Dict[str, Any]]:
+    """Resolve document ids to the fields a curator can judge evidence by."""
+    wanted = [doc_id for doc_id in dict.fromkeys(ids) if doc_id]
+    if not wanted:
+        return []
+    rows = (
+        db.query(
+            KBRegistryDocument.id,
+            KBRegistryDocument.title,
+            KBRegistryDocument.status,
+            KBRegistryDocument.content_type,
+            KBRegistryDocument.canonical_url,
+            KBRegistryDocument.publication_date,
+            KBRegistryDocument.snippet,
+        )
+        .filter(
+            KBRegistryDocument.instance_id == instance_id,
+            KBRegistryDocument.id.in_(wanted),
+        )
+        .all()
+    )
+    by_id = {
+        row.id: {
+            "document_id": row.id,
+            "title": row.title,
+            "status": row.status,
+            "content_type": row.content_type,
+            "canonical_url": row.canonical_url,
+            "publication_date": iso(row.publication_date),
+            "snippet": (row.snippet or "")[:280] or None,
+        }
+        for row in rows
+    }
+    # Preserve the order the caller supplied: "the newest document" is only
+    # meaningful if it is displayed first.
+    return [by_id[doc_id] for doc_id in wanted if doc_id in by_id]
+
+
+def describe_suggestion(
+    db: Session, instance: KBInstance, suggestion: KBSuggestion
+) -> Dict[str, Any]:
+    """Why this suggestion exists, what it rests on, and what accepting will do.
+
+    A curator is asked to accept or dismiss an action that changes the knowledge
+    base. "Recurring entity with no card" is not enough to decide that, so the
+    reasoning is assembled here — at read time, not at creation time — so the
+    suggestions already in the queue gain it too.
+
+    Nothing here is invented: every number is read from the graph, the registry
+    or the payload, and a value that cannot be established is reported as
+    unknown rather than guessed.
+    """
+    payload = suggestion.payload or {}
+    kind = suggestion.suggestion_type
+    evidence: List[Dict[str, Any]] = []
+    checks: List[Dict[str, Any]] = []
+    caveats: List[str] = []
+    trigger = suggestion.summary or suggestion.title
+    confidence_basis = "Base confidence for this rule; no per-item adjustment recorded."
+    impact = "Records the decision; no further change is described for this type."
+    reversible = False
+
+    if kind == "new_card":
+        entity = db.get(KBEntity, payload.get("entity_id")) if payload.get("entity_id") else None
+        template = (
+            db.get(KBCardTemplate, payload.get("template_id"))
+            if payload.get("template_id")
+            else None
+        )
+        if template is None and suggestion.template_id:
+            template = db.get(KBCardTemplate, suggestion.template_id)
+        doc_ids = [
+            item.get("document_id")
+            for item in (suggestion.evidence or [])
+            if isinstance(item, dict) and item.get("document_id")
+        ]
+        if entity is not None:
+            doc_ids += _docs_for_entity(db, instance.id, entity)
+        evidence = _document_briefs(db, instance.id, doc_ids)
+        relationships = 0
+        property_values = 0
+        if entity is not None:
+            relationships = (
+                db.query(KBRelationship)
+                .filter(
+                    KBRelationship.instance_id == instance.id,
+                    or_(
+                        KBRelationship.subject_id == entity.id,
+                        KBRelationship.object_id == entity.id,
+                    ),
+                )
+                .count()
+            )
+            property_values = sum(
+                len(value) if isinstance(value, list) else 1
+                for value in (entity.properties or {}).values()
+            )
+        sections = (template.sections if template else []) or []
+        trigger = (
+            f"'{entity.name if entity else payload.get('entity_name')}' is a "
+            f"{suggestion.entity_type or 'graph'} entity mentioned in {len(evidence)} "
+            f"document(s) and joined by {relationships} relationship(s), but no card "
+            "exists for it yet."
+        )
+        confidence_basis = (
+            "0.72 base, +0.04 per supporting document, +0.02 per relationship "
+            "(capped at 5), never above 0.97 — a heuristic, not a model score."
+        )
+        if template:
+            impact = (
+                f"Creates one {template.card_code} card ('{template.name}') with "
+                f"{len(sections)} section(s), pre-filled from the evidence below. "
+                "The card starts as a draft for a curator to review."
+            )
+        else:
+            impact = (
+                "Creates one card from the entity's template, pre-filled from the "
+                "evidence below. The card starts as a draft for a curator to review."
+            )
+        reversible = True
+        checks = [
+            {"label": "Supporting documents", "value": str(len(evidence)), "detail": "Provenance plus textual mentions of the entity name."},
+            {"label": "Graph relationships", "value": str(relationships), "detail": "Edges where this entity is subject or object."},
+            {"label": "Recorded property values", "value": str(property_values), "detail": "Numbers, dates and facts attached to the entity."},
+            {"label": "Template sections", "value": str(len(sections)), "detail": "Sections the generated card will have."},
+        ]
+        if property_values == 0:
+            caveats.append(
+                "No property values are recorded for this entity, so the card will be "
+                "mostly narrative from the source documents."
+            )
+        if len(evidence) <= 1:
+            caveats.append(
+                "Only one document supports this entity; a card built on a single "
+                "source cannot show agreement or disagreement across the corpus."
+            )
+
+    elif kind == "card_update":
+        page = db.get(KBWikiPage, payload.get("page_id")) if payload.get("page_id") else None
+        new_ids = payload.get("new_document_ids") or []
+        evidence = _document_briefs(db, instance.id, new_ids)
+        cited = list((page.source_document_ids if page else []) or [])
+        title = page.title if page else payload.get("page_id")
+        trigger = (
+            f"A document that informs this entity is not cited by the existing card "
+            f"'{title}', so the card may be out of date."
+        )
+        confidence_basis = "Fixed 0.82 for 'new evidence not yet cited' — the rule is narrow, the score is constant."
+        impact = (
+            "Regenerates the card from the full evidence set and adds one version. "
+            "The previous sections are kept, so Revert restores them exactly."
+        )
+        reversible = True
+        checks = [
+            {"label": "New documents", "value": str(len(evidence)), "detail": "Not currently cited by the card."},
+            {"label": "Sources already cited", "value": str(len(cited)), "detail": "The evidence set the card was last built from."},
+            {"label": "Current card version", "value": str(page.version if page else "—"), "detail": "A new version is appended; history is not rewritten."},
+        ]
+
+    elif kind == "ontology_refinement":
+        patch = payload.get("patch") or {}
+        signal = (
+            db.get(KBUnmappedSignal, payload.get("unmapped_id"))
+            if payload.get("unmapped_id")
+            else None
+        )
+        label = patch.get("label") or patch.get("name") or ""
+        occurrences = signal.occurrences if signal else None
+        examples = list((signal.examples if signal else []) or [])
+        evidence = [{"example": example} for example in examples[:10]]
+        matching_docs = 0
+        if label:
+            matching_docs = (
+                db.query(KBRegistryDocument.id)
+                .filter(
+                    KBRegistryDocument.instance_id == instance.id,
+                    KBRegistryDocument.content_text.ilike(f"%{label}%"),
+                )
+                .count()
+            )
+        op = patch.get("op", "change")
+        target = (
+            f" on {patch.get('entity_type')}" if patch.get("entity_type") else ""
+        )
+        trigger = (
+            f"'{label}' was extracted {occurrences if occurrences is not None else 'several'} "
+            f"time(s) as a{target} {payload.get('kind', 'signal')}, and the current "
+            "ontology declares no mapping for it, so those facts were dropped."
+        )
+        confidence_basis = (
+            "0.70 base, +0.03 per recurrence, capped at 0.95. Recurrence alone is "
+            "evidence of usefulness, not of correctness."
+        )
+        impact = (
+            f"Publishes ontology version {instance.ontology_version + 1} with {op} "
+            f"'{patch.get('name') or label}'{target}. Existing entities are unchanged; "
+            "the rejected facts become mappable on the next extraction pass."
+        )
+        reversible = True
+        checks = [
+            {"label": "Occurrences", "value": str(occurrences if occurrences is not None else "—"), "detail": "Extractions this rule would have mapped."},
+            {"label": "Documents containing the string", "value": str(matching_docs), "detail": "A proxy for how much of the corpus this affects."},
+            {"label": "Current ontology version", "value": str(instance.ontology_version), "detail": "The new version is published separately; the old one stays readable."},
+            {"label": "Operation", "value": str(op), "detail": "What the patch does to the ontology document."},
+        ]
+        if matching_docs and occurrences is not None and occurrences > matching_docs * 50:
+            caveats.append(
+                "Occurrences far exceed the documents containing the string, which "
+                "usually means the label is generic. Consider a narrower term."
+            )
+
+    elif kind == "entity_merge":
+        target = (
+            db.get(KBEntity, payload.get("target_id")) if payload.get("target_id") else None
+        )
+        raw_evidence = suggestion.evidence
+        if isinstance(raw_evidence, dict):
+            doc_ids = list(raw_evidence.get("documents") or [])
+        else:
+            doc_ids = [
+                item.get("document_id")
+                for item in (raw_evidence or [])
+                if isinstance(item, dict) and item.get("document_id")
+            ]
+        if target is not None:
+            doc_ids += _docs_for_entity(db, instance.id, target)
+        evidence = _document_briefs(db, instance.id, doc_ids)
+        trigger = (
+            f"'{payload.get('source_name')}' looks like the same thing as the existing "
+            f"{payload.get('source_type') or ''} '{payload.get('target_name')}'."
+        )
+        confidence_basis = (
+            "Similarity below the auto-merge threshold and above the new-node "
+            "threshold; the confidence reflects the ambiguous band, not a probability."
+        )
+        impact = (
+            f"Merges '{payload.get('source_name')}' into '{payload.get('target_name')}': "
+            "relationships and provenance combine on the target, which keeps its id. "
+            "Reversible with Revert."
+        )
+        reversible = True
+        checks = [
+            {"label": "Target entity", "value": str(payload.get("target_name") or "—"), "detail": "The entity that survives the merge."},
+            {"label": "Target documents", "value": str(len(evidence)), "detail": "Evidence already attached to the target."},
+            {"label": "Rule", "value": "similarity band", "detail": suggestion.justification or ""},
+        ]
+        caveats.append(
+            "A merge cannot be judged from similarity alone: check that the two names "
+            "refer to the same place, person or organisation and not to a parent/child pair."
+        )
+
+    elif kind == "contradiction":
+        facts = [fact for fact in (payload.get("facts") or []) if isinstance(fact, dict)]
+        evidence = [
+            {
+                "title": fact.get("source_title"),
+                "canonical_url": fact.get("source_url"),
+                "value": fact.get("value"),
+                "date": fact.get("date"),
+                "document_id": fact.get("source_document_id"),
+            }
+            for fact in facts
+        ]
+        entity = db.get(KBEntity, payload.get("entity_id")) if payload.get("entity_id") else None
+        trigger = (
+            f"Two sources state different values for '{payload.get('property')}' on "
+            f"'{entity.name if entity else 'the same entity'}' for the same date."
+        )
+        confidence_basis = (
+            "Fixed 0.95: the conflict is observed directly. Confidence is in the "
+            "detection, not in either value."
+        )
+        impact = (
+            f"Records which value you keep for '{payload.get('property')}'. Both facts "
+            "stay in the property history, the rejected one marked as not arbitrated — "
+            "nothing is deleted, so the disagreement remains auditable."
+        )
+        reversible = True
+        checks = [
+            {"label": "Conflicting values", "value": str(len(facts)), "detail": "Each with its own source and date."},
+            {"label": "Property", "value": str(payload.get("property") or "—"), "detail": "The field the disagreement is about."},
+            {"label": "Same fact date", "value": "yes" if len({str(f.get('date')) for f in facts}) <= 1 else "no", "detail": "Different dates are a change over time, not a contradiction."},
+        ]
+
+    return {
+        "trigger": trigger,
+        "confidence_basis": confidence_basis,
+        "impact": impact,
+        "reversible": reversible,
+        "evidence": evidence,
+        "checks": checks,
+        "caveats": caveats,
+    }
+
+
 def list_suggestions(
     db: Session, instance_id: str, *, status: Optional[str] = None, suggestion_type: Optional[str] = None
 ) -> List[Dict[str, Any]]:
@@ -3499,7 +3894,16 @@ def list_suggestions(
     if suggestion_type:
         query = query.filter(KBSuggestion.suggestion_type == suggestion_type)
     rows = query.order_by(KBSuggestion.created_at.desc()).all()
-    return [row.as_dict() for row in rows]
+    instance = db.get(KBInstance, instance_id)
+    out = []
+    for row in rows:
+        data = row.as_dict()
+        # The reasoning is computed per row at read time, so a suggestion created
+        # before this existed still explains itself.
+        if instance is not None:
+            data["reasoning"] = describe_suggestion(db, instance, row)
+        out.append(data)
+    return out
 
 
 def _evidence_document_ids(db: Session, instance_id: str, entity: KBEntity) -> List[str]:
@@ -5115,6 +5519,180 @@ def approve_page(db: Session, instance: KBInstance, page_id: str, *, actor: str)
     db.commit()
     db.refresh(row)
     return row.as_dict()
+
+
+def _normalise_property_values(raw: Any) -> List[Dict[str, Any]]:
+    """Turn one property's stored value into rows a reader can check.
+
+    The property store is open by design: ``properties[name]`` is either a bare
+    scalar or a list of ``{value, date, source_document_id, confidence, …}`` so a
+    card can mark a fact stale against a newer one. A details view has to render
+    both, so both normalise to a list of dicts here rather than in the browser.
+    """
+    if raw is None:
+        return []
+    items = raw if isinstance(raw, list) else [raw]
+    out: List[Dict[str, Any]] = []
+    for item in items:
+        if isinstance(item, dict):
+            out.append(
+                {
+                    "value": item.get("value"),
+                    "datatype": item.get("datatype"),
+                    "date": item.get("date"),
+                    "source_document_id": item.get("source_document_id"),
+                    "source_title": item.get("source_title"),
+                    "source_url": item.get("source_url"),
+                    "confidence": item.get("confidence"),
+                    "stale": bool(item.get("stale")),
+                    "orphaned": bool(item.get("orphaned")),
+                }
+            )
+        else:
+            out.append({"value": item})
+    return out
+
+
+def list_entity_records(
+    db: Session,
+    instance_id: str,
+    *,
+    entity_type: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> Dict[str, Any]:
+    """The entities actually recorded in the graph for one ontology type.
+
+    The ontology workspace answers "what vocabulary exists?". This answers the
+    next question a curator asks, and which the panel could not answer at all:
+    "what did we actually record under this type, from which document, and how
+    sure are we?" Population is a number; a number is not evidence.
+    """
+    query = db.query(KBEntity).filter(KBEntity.instance_id == instance_id)
+    if entity_type:
+        query = query.filter(KBEntity.entity_type == entity_type)
+    if search:
+        query = query.filter(KBEntity.name.ilike(f"%{search}%"))
+
+    total = query.count()
+    rows = (
+        query.order_by(KBEntity.name.asc())
+        .offset(max(0, offset))
+        .limit(max(1, min(limit, 200)))
+        .all()
+    )
+
+    ids = [row.id for row in rows]
+    # One query for every edge touching the page, rather than two per entity:
+    # a details view of 50 entities would otherwise issue 100 round-trips.
+    edges: List[KBRelationship] = []
+    if ids:
+        edges = (
+            db.query(KBRelationship)
+            .filter(
+                KBRelationship.instance_id == instance_id,
+                or_(
+                    KBRelationship.subject_id.in_(ids),
+                    KBRelationship.object_id.in_(ids),
+                ),
+            )
+            .all()
+        )
+    other_ids = {e.subject_id for e in edges} | {e.object_id for e in edges}
+    other_ids -= set(ids)
+    names: Dict[str, Dict[str, Any]] = {}
+    if other_ids:
+        for other in (
+            db.query(KBEntity.id, KBEntity.name, KBEntity.entity_type)
+            .filter(KBEntity.id.in_(other_ids))
+            .all()
+        ):
+            names[other.id] = {"name": other.name, "entity_type": other.entity_type}
+
+    # Citing documents, resolved in one query. Provenance stores ids; a reader
+    # needs the title to judge whether the record is worth trusting.
+    source_docs: Dict[str, Dict[str, Any]] = {}
+    doc_ids = set()
+    for row in rows:
+        doc_ids.update(_docs_for_entity(db, instance_id, row))
+        for source in (row.provenance or {}).get("sources") or []:
+            if isinstance(source, dict) and source.get("document_id"):
+                doc_ids.add(source["document_id"])
+    if doc_ids:
+        for doc in (
+            db.query(
+                KBRegistryDocument.id,
+                KBRegistryDocument.title,
+                KBRegistryDocument.status,
+                KBRegistryDocument.content_type,
+                KBRegistryDocument.canonical_url,
+            )
+            .filter(KBRegistryDocument.id.in_(doc_ids))
+            .all()
+        ):
+            source_docs[doc.id] = {
+                "id": doc.id,
+                "title": doc.title,
+                "status": doc.status,
+                "content_type": doc.content_type,
+                "canonical_url": doc.canonical_url,
+            }
+
+    entities_out: List[Dict[str, Any]] = []
+    for row in rows:
+        outgoing = [
+            {
+                "predicate": edge.predicate,
+                "direction": "out",
+                "other": names.get(edge.object_id, {}).get("name"),
+                "other_type": names.get(edge.object_id, {}).get("entity_type"),
+                "other_id": edge.object_id,
+                "confidence": edge.confidence,
+            }
+            for edge in edges
+            if edge.subject_id == row.id
+        ]
+        incoming = [
+            {
+                "predicate": edge.predicate,
+                "direction": "in",
+                "other": names.get(edge.subject_id, {}).get("name"),
+                "other_type": names.get(edge.subject_id, {}).get("entity_type"),
+                "other_id": edge.subject_id,
+                "confidence": edge.confidence,
+            }
+            for edge in edges
+            if edge.object_id == row.id
+        ]
+        doc_refs = list(dict.fromkeys(_docs_for_entity(db, instance_id, row)))
+        for source in (row.provenance or {}).get("sources") or []:
+            if isinstance(source, dict) and source.get("document_id"):
+                doc_refs.append(source["document_id"])
+        doc_refs = list(dict.fromkeys(doc_refs))
+        entities_out.append(
+            {
+                **row.as_dict(),
+                "properties": [
+                    {"name": key, "values": _normalise_property_values(value)}
+                    for key, value in (row.properties or {}).items()
+                ],
+                "relationships": outgoing + incoming,
+                "documents": [
+                    source_docs[doc_id]
+                    for doc_id in doc_refs
+                    if doc_id in source_docs
+                ],
+            }
+        )
+
+    return {
+        "entity_type": entity_type,
+        "total": total,
+        "offset": max(0, offset),
+        "limit": max(1, min(limit, 200)),
+        "entities": entities_out,
+    }
 
 
 def graph_view(db: Session, instance_id: str, *, limit: int = 200) -> Dict[str, Any]:
