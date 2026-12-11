@@ -195,3 +195,132 @@ def test_trailing_prepositional_phrase_is_trimmed(ontology):
     assert _trim_name("Kakuma in 2024") == "Kakuma"
     assert _trim_name("the European Union") == "European Union"
     assert _trim_name("Kenya, which hosts refugees") == "Kenya"
+
+
+# ----------------------------------------------------------------------
+# A clause is not a node name
+# ----------------------------------------------------------------------
+_FRAGMENTS = [
+    # Each of these was a real node in a production corpus, extracted from prose
+    # by a relation regex whose operands are bounded to 60 characters — which a
+    # clause fits inside. They were all typed as the ontology root, so nothing
+    # downstream could tell them from a real entity, and the merge queue paired
+    # them with each other.
+    "Each such special operation directly",
+    "In Asia",
+    "Pre-eclampsia is a hypertensive disorder that",
+    "Russians' ability",
+    "UNHCR workforce management and how it",
+    # A finite verb mid-phrase: the operands are a noun phrase plus a clause.
+    "Addis Ababa is only 2 percent",
+    "World Bank funding will help cover",
+    "Contingency planning is an integral",
+]
+
+_REAL_NAMES = [
+    # Names that must survive: they contain the words the guards look for
+    # (for, of, and, a leading capitalised word) but are noun phrases.
+    "Cash",
+    "Country Offices",
+    "General Protection",
+    "Title Vision 2030",
+    "Cash for Work",
+    "Ministry of Health",
+    "Doctors Without Borders",
+    "Water and Sanitation",
+    "Kakuma",
+    "Italy",
+    "United Nations High Commissioner for Refugees",
+    "Kenya WASH Programme Evaluation 2024",
+]
+
+
+def test_a_sentence_fragment_is_not_a_plausible_name():
+    from app.services.kb.extraction import _plausible_name
+
+    for fragment in _FRAGMENTS:
+        assert not _plausible_name(fragment), fragment
+
+
+def test_real_names_are_not_rejected_as_fragments():
+    """Precision matters more than recall here.
+
+    A guard that rejects real names loses knowledge silently, which is worse than
+    keeping one fragment: the fragment is visible and can be merged or deleted,
+    where a missing entity is simply absent.
+    """
+    from app.services.kb.extraction import _plausible_name
+
+    for name in _REAL_NAMES:
+        assert _plausible_name(name), name
+
+
+def test_prose_with_a_relation_verb_yields_no_clause_operand():
+    """The sentence that produced two fragments in production.
+
+    Reproduces the exact shape: a relation declared on the ontology **root**
+    (``affects``, domain and range ``Entity``) matched across a clause boundary,
+    so the operands were "Pre-eclampsia is a hypertensive disorder that" and
+    "In Asia". Neither is a name, and both became nodes in the graph.
+    """
+    root_typed = {
+        "name": "root-typed",
+        "entity_types": [
+            {"name": "Entity", "label": "Entity", "properties": [], "relationships": []}
+        ],
+        "relationships": [
+            {"name": "affects", "label": "affects", "from": "Entity", "to": "Entity"}
+        ],
+        "global_properties": [],
+    }
+    text = (
+        "Pre-eclampsia is a hypertensive disorder that affects In Asia and Africa, "
+        "it accounts for a large share of maternal deaths."
+    )
+    result = extract_document(text, root_typed, document_title="pre-eclampsia")
+
+    # The correct outcome is *no* fact: both operands are fragments, so the
+    # match is discarded rather than recorded with a clause as a node name.
+    names = [entity["name"] for entity in result.entities]
+    names += [side for triple in result.triples for side in (triple["subject"], triple["object"])]
+    for name in names:
+        assert not name.lower().endswith(" that"), name
+        assert not name.lower().startswith("in "), name
+    assert not any(
+        triple["subject"].lower().endswith(" that") for triple in result.triples
+    ), result.triples
+
+    # And the emptiness above is the guard at work, not a fixture that cannot
+    # extract at all: the same ontology over a clean sentence yields a triple.
+    clean = extract_document(
+        "Flooding affects Kakuma.", root_typed, document_title="clean"
+    )
+    assert clean.triples, "the fixture must be able to produce a fact"
+    assert clean.triples[0]["subject"] == "Flooding"
+    assert clean.triples[0]["object"] == "Kakuma"
+
+
+def test_a_bare_quantity_is_not_a_plausible_name():
+    """A measurement is a value, not a node.
+
+    "99 million" and "84 million" were both entities in a real corpus — two
+    numbers in a funding table — and the merge queue then proposed merging one
+    into the other, because they are, as strings, very similar.
+    """
+    from app.services.kb.extraction import _plausible_name
+
+    for quantity in ["99 million", "84 million", "100.ODA", "12 percent"]:
+        assert not _plausible_name(quantity), quantity
+
+
+def test_a_dated_name_survives_the_quantity_guard():
+    """The guard is narrow on purpose: it must not reject a real name.
+
+    A quantity phrase that names something ("109 States") and a dated title
+    ("2024 Global Report") are wrong in other ways, and a heuristic that guesses
+    at them starts rejecting real names.
+    """
+    from app.services.kb.extraction import _plausible_name
+
+    for name in ["109 States", "2024 Global Report", "12 million people reached by 2024"]:
+        assert _plausible_name(name), name

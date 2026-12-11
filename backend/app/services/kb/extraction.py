@@ -106,10 +106,124 @@ def _plausible_name(value: str) -> bool:
     # A name must contain a letter, and must not be a bare number.
     if not re.search(r"[A-Za-z\u00C0-\u024F]", text):
         return False
+    # A noun phrase, not a clause that happens to be short enough to pass above.
+    if _clause_like(text):
+        return False
+    # A quantity is a value, not a node.
+    if _is_quantity(text):
+        return False
     return True
 
 
 _MAX_NAME_WORDS = 6
+
+# --- what a name may not be ---------------------------------------------
+#
+# `_trim_name` shortens an operand, but it cannot tell a noun phrase from a
+# clause: "Pre-eclampsia is a hypertensive disorder that" trims to itself. The
+# regex bounds the operand to 60 characters, which a clause still fits inside,
+# so the last line of defence is here.
+#
+# Observed in a real corpus, all typed as the ontology root and all unusable as
+# graph nodes: "Each such special operation directly", "In Asia",
+# "Pre-eclampsia is a hypertensive disorder that", "Russians' ability",
+# "UNHCR workforce management and how it". Each became a node, then a merge
+# proposal, then a question for a curator.
+#
+# The guards below are chosen for precision over recall: they must not reject a
+# real name ("Cash for Work", "Ministry of Health", "Doctors Without Borders",
+# "Title Vision 2030"), so they only fire on shapes a name never has.
+_CLAUSE_TAIL = {
+    # conjunctions, relatives, prepositions, auxiliaries and pronouns cannot end
+    # a noun phrase, so a phrase ending with one was cut mid-sentence.
+    "and", "or", "but", "that", "which", "who", "whom", "whose", "where",
+    "when", "while", "because", "although", "though", "if", "than", "then",
+    "of", "in", "on", "at", "to", "for", "with", "by", "from", "as",
+    "is", "are", "was", "were", "be", "been", "being", "has", "have",
+    "had", "will", "would", "can", "could", "should", "may", "might",
+    "must", "do", "does", "did", "it", "its", "they", "them", "their",
+    "he", "she", "his", "her", "we", "our", "you", "your", "there",
+    "here", "how", "why", "what", "not", "also",
+}
+# A finite verb inside a phrase means the phrase runs on into a clause
+# ("Addis Ababa is only 2 percent", "World Bank funding will help cover").
+# Nouns do not appear inside noun phrases, so this is high precision — the only
+# real names it would reject are slogans of the form "Water is Life".
+_FINITE_VERBS = {
+    "is", "are", "was", "were", "has", "have", "had", "will", "would",
+    "can", "could", "should", "may", "might", "must", "shall",
+}
+# A relative or subordinating marker anywhere inside a phrase means the phrase
+# runs on into a clause. No proper name contains one.
+_CLAUSE_MARKERS = {
+    "that", "which", "who", "whom", "whose", "where", "when", "while",
+    "because", "although", "though",
+}
+# A name starts with a noun, not with a function word. "In Asia" is a
+# prepositional phrase; "Cash for Work" starts with its head noun and is kept.
+_LEADING_NON_NOUN = {
+    "in", "on", "at", "by", "for", "from", "to", "of", "with", "as",
+    "and", "or", "but", "if", "each", "every", "some", "many", "most",
+    "all", "both", "other", "another", "such", "this", "these", "those",
+    "there", "here",
+}
+
+
+# Words that carry no noun of their own: a phrase made only of these and digits
+# is a quantity, not an entity. "99 million" and "84 million" were both nodes in
+# a real corpus, and the merge queue proposed merging one into the other.
+_QUANTITY_WORDS = {
+    "million", "billion", "thousand", "hundred", "trillion", "bn", "mn", "k",
+    "percent", "per", "cent", "percent",
+}
+
+
+def _is_quantity(text: str) -> bool:
+    """Whether a name is a bare measurement rather than a thing.
+
+    Deliberately narrow: it rejects "99 million" and "100.ODA", where every
+    token is a digit run or a scale word, and leaves "109 States" and "2024
+    Global Report" alone. Those are wrong in a different way — a quantity phrase
+    and a dated title — and a heuristic that guesses at them would start
+    rejecting real names, which is the failure mode this guard exists to avoid.
+    """
+    tokens = [token for token in re.split(r"\s+", text.strip()) if token]
+    if not tokens:
+        return True
+    for token in tokens:
+        stripped = token.strip(".,;:%()[]")
+        if any(char.isdigit() for char in stripped):
+            continue
+        if stripped.lower() in _QUANTITY_WORDS:
+            continue
+        return False
+    return True
+
+
+def _clause_like(text: str) -> bool:
+    """Whether a candidate name is a sentence fragment rather than a name."""
+    tokens = [token for token in re.split(r"\s+", text.strip()) if token]
+    if not tokens:
+        return True
+    if tokens[0].strip(".,;:").lower() in _LEADING_NON_NOUN:
+        return True
+    if len(tokens) > 1:
+        if tokens[-1].strip(".,;:").lower() in _CLAUSE_TAIL:
+            return True
+        if any(token.strip(".,;:").lower() in _CLAUSE_MARKERS for token in tokens[1:]):
+            return True
+        if any(token.strip(".,;:").lower() in _FINITE_VERBS for token in tokens[1:]):
+            return True
+        # A bare possessive ("Russians'") opens a clause about what they have;
+        # a possessive is never the end of a name.
+        if any(token.endswith(("'", "’")) for token in tokens):
+            return True
+    last = tokens[-1].strip(".,;:")
+    # A lowercase -ly adverb ends a manner clause, not a name ("…directly").
+    # Capitalised words are exempt: Italy and Sicily are real places.
+    if last.islower() and len(last) > 4 and last.endswith("ly"):
+        return True
+    return False
 
 
 def _trim_name(value: str) -> str:
