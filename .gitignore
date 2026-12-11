@@ -215,6 +215,11 @@ docs/guide/archive_old
 
 backend/originals/*
 originals/*
+# Retained uploads: the actual files a curator uploaded, content-addressed and
+# potentially gigabytes. They are user documents, not source — committing them
+# would put someone else's corpus in the repository.
+uploads/
+backend/uploads/
 metamoprh.zip
 .specify/sp
 .vibe/*
