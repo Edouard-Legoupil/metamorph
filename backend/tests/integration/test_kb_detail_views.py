@@ -295,3 +295,188 @@ def test_suggestion_reasoning_handles_a_contradiction(instance_env):
         assert {item["title"] for item in reasoning["evidence"]} == {"Census A", "Census B"}
         assert "arbitrat" in reasoning["impact"].lower()
         assert reasoning["reversible"] is True
+
+
+def test_a_page_reports_the_total_it_was_taken_from(instance_env):
+    """A capped list must say how much it is not showing.
+
+    The Candidates tab rendered 200 rows of a 1494-document queue and looked
+    complete, because the response carried no total. Silent truncation of a
+    review queue is worse than an error: it hides most of the work while looking
+    finished.
+    """
+    instance, instance_session = instance_env
+    from app.models.sql.kb import KBRegistryDocument
+    from app.services.kb import service
+
+    with instance_session(instance.id) as (local, db):
+        for index in range(7):
+            db.add(
+                KBRegistryDocument(
+                    instance_id=local.id,
+                    canonical_url=f"upload:bulk/{index}.pdf",
+                    content_hash=f"hash{index:056d}",
+                    title=f"Candidate {index}",
+                    content_type="application/pdf",
+                    content_text=f"Body of candidate {index}. " * 10,
+                    status="candidate",
+                )
+            )
+        db.commit()
+
+        total = (
+            db.query(KBRegistryDocument)
+            .filter(
+                KBRegistryDocument.instance_id == local.id,
+                KBRegistryDocument.status == "candidate",
+            )
+            .count()
+        )
+        assert total >= 7
+
+        first = service.list_documents_page(db, local.id, status="candidate", limit=3)
+        assert first["total"] == total
+        assert len(first["documents"]) == 3
+        assert first["truncated"] is True
+
+        # The last page is not truncated, and the pages do not overlap.
+        last_offset = (total // 3) * 3
+        last = service.list_documents_page(
+            db, local.id, status="candidate", limit=3, offset=last_offset
+        )
+        assert last["truncated"] is False
+        assert last["offset"] + last["returned"] == total
+
+        seen = set()
+        offset = 0
+        while offset < total:
+            page = service.list_documents_page(
+                db, local.id, status="candidate", limit=3, offset=offset
+            )
+            ids = {doc["id"] for doc in page["documents"]}
+            assert not (ids & seen), "pages must not repeat rows"
+            seen |= ids
+            offset += 3
+        assert len(seen) == total
+
+
+def test_sorting_applies_to_the_whole_set_not_the_page(instance_env):
+    """Ordering is a server concern once the list is paged.
+
+    Sorting in the browser orders the visible page and leaves the rest, so the
+    heading \"oldest first\" would describe an arbitrary slice.
+    """
+    instance, instance_session = instance_env
+    from app.models.sql.kb import KBRegistryDocument
+    from app.services.kb import service
+
+    with instance_session(instance.id) as (local, db):
+        for title in ["Zulu", "Alpha", "Mike"]:
+            db.add(
+                KBRegistryDocument(
+                    instance_id=local.id,
+                    canonical_url=f"upload:titles/{title}.pdf",
+                    content_hash=f"{title:0<60}"[:60],
+                    title=f"{title} report",
+                    content_type="application/pdf",
+                    content_text="x " * 50,
+                    status="candidate",
+                )
+            )
+        db.commit()
+
+        ascending = service.list_documents_page(
+            db, local.id, status="candidate", limit=2, sort="title", direction="asc"
+        )
+        titles = [doc["title"] for doc in ascending["documents"]]
+        assert titles == sorted(titles), titles
+
+        # The first page of an ascending sort is the alphabetically first page of
+        # the whole set, not of a page that was already arbitrarily ordered.
+        all_ascending = service.list_documents_page(
+            db, local.id, status="candidate", limit=1000, sort="title", direction="asc"
+        )
+        assert [doc["title"] for doc in all_ascending["documents"]][:2] == titles
+
+        descending = service.list_documents_page(
+            db, local.id, status="candidate", limit=2, sort="title", direction="desc"
+        )
+        assert [doc["title"] for doc in descending["documents"]] == list(
+            reversed([doc["title"] for doc in all_ascending["documents"]])
+        )[:2]
+
+
+def test_reference_totals_do_not_pretend_to_be_the_corpus(instance_env):
+    """Per-reference counts overlap; the corpus is counted separately.
+
+    The header said \"2191 documents across 6 references\" while the Candidates tab
+    returned 200 of 1494. Both numbers were right and the pair was incoherent,
+    because summing per-reference counts is not a corpus size.
+    """
+    instance, instance_session = instance_env
+    from app.models.sql.kb import KBReferenceSite
+    from app.services.kb import service
+
+    with instance_session(instance.id) as (local, db):
+        first = service.add_site(
+            db, local, {"name": "Site A", "url": "https://a.example.org"}, actor="test"
+        )
+        second = service.add_site(
+            db, local, {"name": "Site B", "url": "https://b.example.org"}, actor="test"
+        )
+        first_site = db.get(KBReferenceSite, first["id"])
+        second_site = db.get(KBReferenceSite, second["id"])
+        payload = {
+            "title": "Shared once",
+            "canonical_url": "https://a.example.org/one",
+            "content_type": "application/pdf",
+            "content_text": "The same bytes, seen by two references. " * 20,
+            "status": "candidate",
+        }
+        service.upsert_candidate(db, local, first_site, payload, actor="test")
+        service.upsert_candidate(
+            db, local, second_site, {**payload, "canonical_url": "https://b.example.org/one"},
+            actor="test",
+        )
+        db.commit()
+
+        totals = service.reference_totals(db, local.id)
+        sites = service.list_sites(db, local.id)
+        summed = sum(site["counts"]["documents"] for site in sites)
+
+        assert totals["documents"] == 1, totals
+        assert summed == 2, "one document is counted under both references"
+        assert summed > totals["documents"], "the discrepancy must be visible"
+        assert totals["documents_in_multiple_references"] == 1, totals
+        assert totals["candidate"] == 1
+
+
+def test_select_all_ids_cover_every_page(instance_env):
+    """"Reject all" after filtering to N candidates must mean N, not one page."""
+    instance, instance_session = instance_env
+    from app.services.kb import service
+
+    with instance_session(instance.id) as (local, db):
+        for index in range(5):
+            service.upsert_candidate(
+                db,
+                local,
+                None,
+                {
+                    "title": f"Bulk {index}",
+                    "canonical_url": f"upload:ids/{index}.pdf",
+                    "content_type": "application/pdf",
+                    "content_text": f"Distinct body number {index}. " * 20,
+                    "status": "candidate",
+                },
+                actor="test",
+            )
+        db.commit()
+
+        page = service.list_documents_page(db, local.id, status="candidate", limit=2)
+        everything = service.list_document_ids(db, local.id, status="candidate")
+
+        assert page["total"] == everything["total"] == 5
+        assert len(page["documents"]) == 2
+        assert len(everything["ids"]) == 5
+        assert set(doc["id"] for doc in page["documents"]).issubset(everything["ids"])

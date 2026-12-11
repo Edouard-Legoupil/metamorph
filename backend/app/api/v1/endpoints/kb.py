@@ -764,8 +764,18 @@ def list_sites(
     instance_id: str,
     api_key: str = Depends(get_api_key),
 ) -> Dict[str, Any]:
+    """Declared references, with their yield and the corpus totals.
+
+    ``totals`` is deliberately separate from ``sites``: per-reference counts
+    overlap (one document can belong to several references), so summing them does
+    not give the corpus size. Reporting both, and the overlap itself, is what
+    stops the header arithmetic from appearing to be wrong.
+    """
     with instance_session(instance_id) as (local, db):
-        return {"sites": service.list_sites(db, local.id)}
+        return {
+            "sites": service.list_sites(db, local.id),
+            "totals": service.reference_totals(db, local.id),
+        }
 
 
 @router.post("/instances/{instance_id}/sites", status_code=201)
@@ -888,6 +898,30 @@ def list_discovery_runs(
         }
 
 
+@router.get("/instances/{instance_id}/documents/ids")
+def list_document_ids(
+    instance_id: str,
+    status: Optional[str] = None,
+    site_id: Optional[str] = Query(
+        default=None,
+        description="Filter by source. Use 'none' for documents with no source.",
+    ),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Every id matching the filters, with no paging.
+
+    Exists so "select all matching" can mean every matching document rather than
+    the page on screen. A curator filtering to 1494 candidates and pressing
+    "reject all" is making a statement about 1494 documents; acting on the 200
+    that happened to be visible would be a silent partial answer to it.
+
+    Ids only: the same filter over 1494 rows is a few kilobytes, where the full
+    records would be megabytes of text nobody asked for.
+    """
+    with instance_session(instance_id) as (local, db):
+        return service.list_document_ids(db, local.id, status=status, site_id=site_id)
+
+
 @router.get("/instances/{instance_id}/documents")
 def list_documents(
     instance_id: str,
@@ -897,15 +931,40 @@ def list_documents(
         description="Filter by source. Use 'none' for documents with no source.",
     ),
     include_content: bool = False,
+    limit: int = Query(
+        200, ge=1, le=1000, description="Page size. The response reports the total."
+    ),
+    offset: int = Query(0, ge=0),
+    sort: str = Query(
+        "discovered_at",
+        pattern="^(title|type|status|publication_date|discovered_at)$",
+        description="Column to order by",
+    ),
+    direction: str = Query("desc", pattern="^(asc|desc)$"),
     api_key: str = Depends(get_api_key),
 ) -> Dict[str, Any]:
+    """A page of documents, with the total it was taken from.
+
+    ``total`` and ``truncated`` are part of the response so a client cannot
+    mistake a page for the whole set. Before this, the list was capped at 200 and
+    said nothing: a queue of 1494 candidates rendered 200 rows and looked
+    complete.
+
+    ``sort`` and ``direction`` are server-side for the same reason — a browser
+    sort would order the visible page and leave the rest behind.
+    """
     with instance_session(instance_id) as (local, db):
-        return {
-            "documents": service.list_documents(
-                db, local.id, status=status, site_id=site_id,
-                include_content=include_content,
-            )
-        }
+        return service.list_documents_page(
+            db,
+            local.id,
+            status=status,
+            site_id=site_id,
+            include_content=include_content,
+            limit=limit,
+            offset=offset,
+            sort=sort,
+            direction=direction,
+        )
 
 
 @router.post("/instances/{instance_id}/documents/bulk")

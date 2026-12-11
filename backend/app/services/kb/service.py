@@ -1358,6 +1358,67 @@ def _reference_document_stats(db: Session, instance_id: str) -> Dict[str, Dict[s
     return stats
 
 
+def reference_totals(db: Session, instance_id: str) -> Dict[str, Any]:
+    """Corpus totals, stated so they cannot be misread as a sum of references.
+
+    Per-reference counts overlap: a document found by two references is one
+    document counted under each. Adding those counts therefore does not give the
+    corpus size, and presenting the sum as "N documents" invites exactly the
+    arithmetic that does not add up -- the header said 2191 while a filter
+    returned 200 of 1494 candidates.
+
+    So the corpus is counted from the documents table, independently of any
+    reference, and the overlap is reported as its own number.
+    """
+    by_status = dict(
+        db.query(KBRegistryDocument.status, func.count(KBRegistryDocument.id))
+        .filter(KBRegistryDocument.instance_id == instance_id)
+        .group_by(KBRegistryDocument.status)
+        .all()
+    )
+    total = sum(int(count) for count in by_status.values())
+
+    membership = (
+        db.query(KBDocumentSource.document_id)
+        .filter(
+            KBDocumentSource.instance_id == instance_id,
+            KBDocumentSource.site_id.isnot(None),
+        )
+        .distinct()
+        .subquery()
+    )
+    linked_documents = db.query(func.count()).select_from(membership).scalar() or 0
+
+    # Documents belonging to more than one reference. This, not the sum of the
+    # per-reference counts, is what explains why those counts exceed the corpus.
+    per_document = (
+        db.query(
+            KBDocumentSource.document_id,
+            func.count(func.distinct(KBDocumentSource.site_id)).label("refs"),
+        )
+        .filter(
+            KBDocumentSource.instance_id == instance_id,
+            KBDocumentSource.site_id.isnot(None),
+        )
+        .group_by(KBDocumentSource.document_id)
+        .subquery()
+    )
+    multi_reference = (
+        db.query(func.count()).select_from(per_document).filter(per_document.c.refs > 1).scalar()
+        or 0
+    )
+
+    return {
+        "documents": total,
+        "by_status": {key or "unknown": int(value) for key, value in by_status.items()},
+        "ingested": int(by_status.get("ingested", 0)),
+        "candidate": int(by_status.get("candidate", 0)),
+        "linked_documents": int(linked_documents),
+        "unlinked_documents": max(0, total - int(linked_documents)),
+        "documents_in_multiple_references": int(multi_reference),
+    }
+
+
 def list_sites(db: Session, instance_id: str) -> List[Dict[str, Any]]:
     rows = (
         db.query(KBReferenceSite)
@@ -2252,20 +2313,17 @@ def list_discovery_runs(
     return [row.as_dict() for row in rows]
 
 
-def list_documents(
+def _filtered_documents_query(
     db: Session,
     instance_id: str,
     *,
     status: Optional[str] = None,
     site_id: Optional[str] = None,
-    include_content: bool = False,
-    limit: int = 200,
-) -> List[Dict[str, Any]]:
-    """Documents in one instance, optionally filtered.
+):
+    """The document query for one set of filters, before ordering or paging.
 
-    ``site_id`` is how a curator answers "what did this source give us?" — asked
-    with an explicit sentinel, because "no filter" and "the null source" are
-    different questions and a missing parameter would answer the second one.
+    Shared by the page and its count so the two can never disagree: a count built
+    from a slightly different filter is how "showing 200 of 1494" becomes a lie.
     """
     query = db.query(KBRegistryDocument).filter(KBRegistryDocument.instance_id == instance_id)
     if status:
@@ -2298,7 +2356,125 @@ def list_documents(
                     KBRegistryDocument.id.in_(sourced),
                 )
             )
-    rows = query.order_by(KBRegistryDocument.discovered_at.desc()).limit(limit).all()
+    return query
+
+
+def list_document_ids(
+    db: Session,
+    instance_id: str,
+    *,
+    status: Optional[str] = None,
+    site_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Every document id matching the filters, unpaged.
+
+    For "select all matching". Kept separate from the page so the caller can act
+    on the whole filtered set without transferring the records themselves.
+    """
+    rows = (
+        _filtered_documents_query(db, instance_id, status=status, site_id=site_id)
+        .with_entities(KBRegistryDocument.id)
+        .order_by(KBRegistryDocument.discovered_at.desc())
+        .all()
+    )
+    ids = [row[0] for row in rows]
+    return {"ids": ids, "total": len(ids)}
+
+
+def list_documents_page(
+    db: Session,
+    instance_id: str,
+    *,
+    status: Optional[str] = None,
+    site_id: Optional[str] = None,
+    include_content: bool = False,
+    limit: int = 200,
+    offset: int = 0,
+    sort: str = "discovered_at",
+    direction: str = "desc",
+) -> Dict[str, Any]:
+    """One page of documents plus the total that page belongs to.
+
+    The list used to be capped at 200 with no way to tell. A knowledge base with
+    1494 candidates returned 200 and said nothing, so the Candidates tab showed a
+    fraction of the review queue and looked complete — the worst kind of wrong,
+    because it silently hides most of the work.
+
+    ``total`` counts the same filters as the page, so "showing 200 of 1494" is
+    true rather than an estimate. It is a COUNT, not a fetch.
+
+    Ordering is applied here rather than in the browser for the same reason:
+    sorting a page sorts the page, so a column header would reorder the visible
+    200 and leave the rest untouched — which reads as "these are the oldest
+    documents" while they are only the oldest of an arbitrary slice.
+    """
+    total = _filtered_documents_query(
+        db, instance_id, status=status, site_id=site_id
+    ).count()
+    documents = list_documents(
+        db,
+        instance_id,
+        status=status,
+        site_id=site_id,
+        include_content=include_content,
+        limit=limit,
+        offset=offset,
+        sort=sort,
+        direction=direction,
+    )
+    return {
+        "documents": documents,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "returned": len(documents),
+        "truncated": offset + len(documents) < total,
+        "sort": sort,
+        "direction": direction,
+    }
+
+
+# The columns a list may be ordered by. A whitelist, not a passthrough: the
+# parameter arrives from the query string, and an unmapped attribute would be an
+# AttributeError at best.
+_DOCUMENT_SORT_COLUMNS = {
+    "title": KBRegistryDocument.title,
+    "type": KBRegistryDocument.content_type,
+    "status": KBRegistryDocument.status,
+    "publication_date": KBRegistryDocument.publication_date,
+    "discovered_at": KBRegistryDocument.discovered_at,
+}
+
+
+def list_documents(
+    db: Session,
+    instance_id: str,
+    *,
+    status: Optional[str] = None,
+    site_id: Optional[str] = None,
+    include_content: bool = False,
+    limit: Optional[int] = 200,
+    offset: int = 0,
+    sort: str = "discovered_at",
+    direction: str = "desc",
+) -> List[Dict[str, Any]]:
+    """Documents in one instance, optionally filtered.
+
+    ``site_id`` is how a curator answers "what did this source give us?" — asked
+    with an explicit sentinel, because "no filter" and "the null source" are
+    different questions and a missing parameter would answer the second one.
+    """
+    query = _filtered_documents_query(db, instance_id, status=status, site_id=site_id)
+    column = _DOCUMENT_SORT_COLUMNS.get(sort, KBRegistryDocument.discovered_at)
+    ordered = column.desc() if direction != "asc" else column.asc()
+    # Undated documents last in both directions: an empty date is not the oldest
+    # date, and putting it first reads as "the most recent".
+    rows = query.order_by(ordered.nulls_last(), KBRegistryDocument.id.asc())
+    if offset:
+        rows = rows.offset(max(0, offset))
+    if limit is not None:
+        rows = rows.limit(limit)
+    rows = rows.all()
     documents = [row.as_dict(include_content=include_content) for row in rows]
 
     # Attach the source lineage in one query rather than one per document: a list
