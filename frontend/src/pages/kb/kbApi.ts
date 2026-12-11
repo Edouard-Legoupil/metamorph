@@ -21,6 +21,45 @@ export async function kbGet<T = any>(path: string): Promise<T> {
   return parse<T>(await apiFetch(`${KB_BASE}${path}`));
 }
 
+/**
+ * Open a retained original in a new tab.
+ *
+ * The endpoint is authenticated with a header, so a plain `<a href>` cannot reach
+ * it — the browser would send no `X-API-Key` and get a 401. The file is fetched
+ * with the session's credentials and handed to the browser as a blob URL, which
+ * keeps the key out of the address bar, the history and any referrer.
+ *
+ * The blob URL is revoked shortly after the click. Revoking immediately races the
+ * new tab's own read of it and yields a blank page.
+ */
+export async function kbOpenOriginal(path: string, filename?: string | null): Promise<void> {
+  const resp = await apiFetch(`${KB_BASE}${path}`);
+  if (!resp.ok) {
+    let detail = `Could not open the original (${resp.status})`;
+    try {
+      const body = await resp.json();
+      detail = typeof body?.detail === "string" ? body.detail : detail;
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new Error(detail);
+  }
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const disposition = resp.headers.get("content-disposition") || "";
+  if (disposition.includes("attachment")) {
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = filename || "document";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  } else {
+    window.open(url, "_blank", "noopener");
+  }
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
 export async function kbPost<T = any>(path: string, body?: any): Promise<T> {
   return parse<T>(
     await apiFetch(`${KB_BASE}${path}`, {

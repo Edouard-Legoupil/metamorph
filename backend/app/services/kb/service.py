@@ -2409,6 +2409,185 @@ def list_document_ids(
     return {"ids": ids, "total": len(ids)}
 
 
+def needs_reconversion(document: "KBRegistryDocument") -> bool:
+    """Whether this document's text came from a converter that kept no structure.
+
+    Every document ingested before the Markdown converters existed holds text
+    that was flattened to one line, and its `parser_used` is absent because
+    nothing recorded one. That is the condition to detect — not "the text looks
+    flat", which would also match a genuinely short document.
+    """
+    return not ((document.crawl_metadata or {}).get("parser_used"))
+
+
+def upgrade_from_original(
+    db: Session,
+    instance: KBInstance,
+    document: "KBRegistryDocument",
+    data: bytes,
+    filename: str,
+    content_type: str,
+    *,
+    stored_name: Optional[str] = None,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Re-convert a document from its original bytes and re-ingest it.
+
+    Exists because the first version of the pipeline threw the originals away, so
+    the only way to give those documents structure is to see the file again. A
+    re-upload of the same archive therefore must not be reported as "duplicate, "
+    nothing to do" and discarded — that is the one action that can repair them.
+
+    The document keeps its id, its sources and its place in the registry: the
+    bytes did not change, only our ability to read them. Only the derived state
+    is replaced — text, hash, chunks, embeddings, extraction.
+    """
+    from app.services.kb import markdown as markdown_lib
+
+    markdown, parser_used, note = markdown_lib.to_markdown(data, content_type, filename)
+    if not markdown.strip():
+        return {"document_id": document.id, "upgraded": False, "reason": "no text recovered"}
+
+    previous_text = document.content_text or ""
+    previous_length = len(previous_text)
+    new_hash = content_hash(markdown)
+    if new_hash != document.content_hash:
+        # The hash is defined as the hash of the stored text, so it moves with it.
+        # A collision here would mean another document already holds this exact
+        # text — the same document by definition — and it must not be overwritten.
+        clash = (
+            db.query(KBRegistryDocument.id)
+            .filter(
+                KBRegistryDocument.instance_id == instance.id,
+                KBRegistryDocument.content_hash == new_hash,
+                KBRegistryDocument.id != document.id,
+            )
+            .first()
+        )
+        if clash is not None:
+            return {
+                "document_id": document.id,
+                "upgraded": False,
+                "reason": "another document already holds this text",
+            }
+
+    metadata = dict(document.crawl_metadata or {})
+    metadata.update(
+        {
+            "parser_used": parser_used,
+            "extraction_note": note,
+            "original_filename": metadata.get("original_filename") or filename,
+            "link_text": metadata.get("link_text") or filename,
+            "bytes": len(data),
+            "text_bytes": len(markdown),
+            # Cleared so `ingest_document` does not see "content unchanged" and
+            # skip the work: the content genuinely changed.
+            "ingested_hash": None,
+            "reconverted": True,
+            "previous_text_bytes": previous_length,
+        }
+    )
+    if stored_name:
+        metadata["originals_path"] = stored_name
+
+    document.content_text = markdown
+    document.content_hash = new_hash
+    document.crawl_metadata = metadata
+    db.flush()
+
+    outcome = ingest_document(db, instance, document, actor=actor)
+    _audit(
+        db,
+        instance.id,
+        "document_reconverted",
+        actor=actor,
+        target_type="document",
+        target_id=document.id,
+        detail={
+            "parser_used": parser_used,
+            "previous_text_bytes": previous_length,
+            "text_bytes": len(markdown),
+        },
+    )
+    db.commit()
+    return {
+        "document_id": document.id,
+        "upgraded": True,
+        "parser_used": parser_used,
+        "previous_text_bytes": previous_length,
+        "text_bytes": len(markdown),
+        "ingestion": outcome,
+    }
+
+
+def document_original_link(instance_id: str, document: "KBRegistryDocument") -> Dict[str, Any]:
+    """Where a reader can open this document's source.
+
+    Every document has one, and it is one of two shapes:
+
+    * a **website** — the canonical URL, opened directly;
+    * an **upload** — the retained original, served by this API, because the file
+      lives on the server and has no public address.
+
+    Returns ``label``, which is the page's own words for the file when the site
+    provided them: a curator searching the registry recognises "Kenya WASH
+    evaluation 2024" and not ``report-final-v3-2.pdf``.
+    """
+    meta = document.crawl_metadata or {}
+    url = (document.canonical_url or "").strip()
+    label = meta.get("link_text") or meta.get("original_filename") or document.title
+    if url.startswith("upload:"):
+        from app.services.kb import uploads
+
+        stored = meta.get("originals_path")
+        return {
+            "kind": "upload",
+            "label": label,
+            "filename": meta.get("original_filename") or document.title,
+            "available": bool(stored and uploads.original_path(instance_id, stored)),
+            # Served by this API rather than linked on disk: a browser cannot read
+            # a server path, and exposing one would leak the filesystem layout.
+            "url": f"/api/v1/kb/instances/{instance_id}/documents/{document.id}/original",
+            "stored_name": stored,
+        }
+    return {
+        "kind": "website",
+        "label": label,
+        "filename": None,
+        "available": bool(url),
+        "url": url or None,
+        "stored_name": None,
+    }
+
+
+def document_original(
+    db: Session, instance_id: str, document_id: str
+) -> Tuple[Optional[str], str, str]:
+    """Absolute path of a retained original, its filename, and its content type.
+
+    ``(None, …)`` when nothing is held: an upload imported before originals were
+    kept, or a document fetched from the web, whose "original" is its URL.
+    """
+    row = (
+        db.query(KBRegistryDocument)
+        .filter(
+            KBRegistryDocument.instance_id == instance_id,
+            KBRegistryDocument.id == document_id,
+        )
+        .first()
+    )
+    if row is None:
+        raise KeyError("Document not found")
+    from app.services.kb import uploads
+
+    meta = row.crawl_metadata or {}
+    path = uploads.original_path(instance_id, meta.get("originals_path") or "")
+    if path is None:
+        return None, "", row.content_type or "application/octet-stream"
+    filename = meta.get("original_filename") or os.path.basename(path)
+    return path, filename, row.content_type or "application/octet-stream"
+
+
 def document_detail(db: Session, instance_id: str, document_id: str) -> Dict[str, Any]:
     """One document with every piece of metadata the pipeline holds for it.
 
@@ -2630,6 +2809,7 @@ def document_detail(db: Session, instance_id: str, document_id: str) -> Dict[str
 
     return {
         "document": row.as_dict(include_content=True),
+        "original": document_original_link(instance_id, row),
         "metadata": {
             "inherited": [item for item in fields if item["group"] == "inherited"],
             "created": [item for item in fields if item["group"] == "created"],
@@ -2738,6 +2918,10 @@ def list_documents(
         rows = rows.limit(limit)
     rows = rows.all()
     documents = [row.as_dict(include_content=include_content) for row in rows]
+    # Every row carries where to open its source, so the table can always show a
+    # link — a website URL or the retained original of an upload.
+    for document, row in zip(documents, rows):
+        document["original"] = document_original_link(instance_id, row)
 
     # Attach the source lineage in one query rather than one per document: a list
     # of 200 would otherwise be 200 round trips, and the count is what tells a

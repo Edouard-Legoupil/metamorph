@@ -1162,6 +1162,10 @@ async def upload_documents(
         return {
             "imported": result["imported"],
             "duplicates": result["duplicates"],
+            # Documents re-converted from the file just uploaded because their
+            # original was never kept. Reported separately from "imported":
+            # nothing new entered the registry, but a document changed.
+            "upgraded": result.get("upgraded", 0),
             "unreadable": result["unreadable"],
             "problems": result["problems"],
             "site": result["site"],
@@ -1217,6 +1221,57 @@ def list_document_sources(
         return {
             "sources": service.document_sources(db, local.id, document_id)
         }
+
+
+@router.get("/instances/{instance_id}/documents/{document_id}/original")
+def get_original_document(
+    instance_id: str,
+    document_id: str,
+    api_key: str = Depends(get_api_key),
+):
+    """The file this document was created from.
+
+    Serves the retained original — the uploaded file as it arrived, or the bytes
+    of a fetched document — with ``Content-Disposition: inline`` when a browser
+    can render the type and ``attachment`` otherwise, so a PDF opens in the tab and
+    a DOCX downloads instead of being offered as an unreadable blob.
+
+    A document whose original was not retained (every upload before retention
+    existed) answers 404 with an explanation rather than an empty file: "the
+    original is not held" and "the original is empty" are different facts.
+    """
+    from fastapi.responses import FileResponse
+
+    with instance_session(instance_id) as (local, db):
+        stored, filename, content_type = _call(
+            service.document_original, db, local.id, document_id
+        )
+    if stored is None:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                "The original file is not held for this document. Uploads "
+                "imported before originals were retained cannot be served; "
+                "upload the file again to keep it."
+            ),
+        )
+    inline = (content_type or "").split(";")[0].strip().lower() in {
+        "application/pdf",
+        "text/plain",
+        "text/html",
+        "text/csv",
+        "application/json",
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+    }
+    return FileResponse(
+        stored,
+        media_type=content_type or "application/octet-stream",
+        filename=filename,
+        content_disposition_type="inline" if inline else "attachment",
+    )
 
 
 @router.get("/instances/{instance_id}/documents/{document_id}")

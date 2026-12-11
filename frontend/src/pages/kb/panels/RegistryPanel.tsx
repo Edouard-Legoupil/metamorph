@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import Markdown from "markdown-to-jsx";
-import { kbDelete, kbGet, kbPatch, kbPost, kbUploadWithProgress, statusTone, shortHash, formatDate } from "../kbApi";
+import { kbDelete, kbGet, kbPatch, kbPost, kbOpenOriginal, kbUploadWithProgress, statusTone, shortHash, formatDate } from "../kbApi";
 import { initialDirection, sortRows, typeLabel, type SortKey } from "../candidates";
 import type { KBInstance } from "../WorkspacePage";
 
@@ -89,6 +89,15 @@ interface Document {
   // so the same PDF on two sites is one row with two entries here.
   source_count?: number;
   sources?: { site_id: string | null; site_name: string | null; url: string | null }[];
+  /** Where the source of this document can be opened. Always present. */
+  original?: {
+    kind: "website" | "upload";
+    label: string;
+    filename: string | null;
+    available: boolean;
+    url: string | null;
+    stored_name: string | null;
+  };
 }
 
 interface DiscoveryRun {
@@ -572,6 +581,10 @@ export default function RegistryPanel({
           ? `transferred ${formatBytes(started.bytes_received)} at ${started.receive_mbps} MB/s`
           : "",
         detail.duplicates ? `${detail.duplicates} duplicate(s) skipped` : "",
+        // Not "imported": nothing new entered the registry, but documents whose
+        // original had never been kept were re-converted from the file just
+        // uploaded — the one action that repairs them.
+        detail.upgraded ? `${detail.upgraded} re-converted with structure` : "",
         detail.unreadable?.length ? `${detail.unreadable.length} unreadable` : "",
         detail.problems?.length ? `${detail.problems.length} problem(s)` : "",
       ].filter(Boolean);
@@ -1868,6 +1881,48 @@ export default function RegistryPanel({
                             {doc.snippet.length > 220 ? `${doc.snippet.slice(0, 220)}…` : doc.snippet}
                           </div>
                         )}
+                        {/* The original, always. A website opens directly; an
+                            upload is served from the retained file. The label is
+                            the page's own words for it when the site gave any,
+                            which is how a curator recognises the document. */}
+                        {doc.original && (
+                          <div className="ds-field__hint" style={{ marginTop: "2px" }}>
+                            {doc.original.kind === "website" && doc.original.url ? (
+                              <>
+                                <i className="fa-solid fa-arrow-up-right-from-square" aria-hidden="true" />{" "}
+                                <a href={doc.original.url} target="_blank" rel="noreferrer">
+                                  {doc.original.label}
+                                </a>
+                              </>
+                            ) : doc.original.available ? (
+                              <>
+                                <i className="fa-solid fa-file-arrow-down" aria-hidden="true" />{" "}
+                                <button
+                                  type="button"
+                                  className="ds-btn ds-btn--ghost ds-btn--sm"
+                                  style={{ padding: 0, minHeight: 0 }}
+                                  onClick={() =>
+                                    run(
+                                      () => kbOpenOriginal(`/instances/${instance.id}/documents/${doc.id}/original`, doc.original?.filename),
+                                      undefined
+                                    )
+                                  }
+                                  title="Open the file as it was uploaded"
+                                >
+                                  {doc.original.label}
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <i className="fa-solid fa-link-slash" aria-hidden="true" />{" "}
+                                {doc.original.label}{" "}
+                                <span className="ds-field__hint">
+                                  (original not retained — uploaded before files were kept)
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        )}
                         <div className="ds-field__hint">
                           {doc.content_type} · v{doc.version} · {doc.canonical_url}
                         </div>
@@ -2047,6 +2102,37 @@ export default function RegistryPanel({
                                 </>
                               ) : (
                                 <>
+                                  {doc.original && doc.original.url && (
+                                    <button
+                                      type="button"
+                                      className="ds-btn ds-btn--primary ds-btn--sm"
+                                      onClick={() => {
+                                        if (doc.original?.kind === "website") {
+                                          window.open(doc.original.url!, "_blank", "noopener");
+                                          return;
+                                        }
+                                        run(
+                                          () =>
+                                            kbOpenOriginal(
+                                              `/instances/${instance.id}/documents/${doc.id}/original`,
+                                              doc.original?.filename
+                                            ),
+                                          undefined
+                                        );
+                                      }}
+                                      disabled={doc.original.kind === "upload" && !doc.original.available}
+                                    >
+                                      <i
+                                        className={`fa-solid ${
+                                          doc.original.kind === "website"
+                                            ? "fa-arrow-up-right-from-square"
+                                            : "fa-file-arrow-down"
+                                        }`}
+                                        aria-hidden="true"
+                                      />{" "}
+                                      {doc.original.kind === "website" ? "Open the original page" : "Open the original file"}
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     className="ds-btn ds-btn--secondary ds-btn--sm"

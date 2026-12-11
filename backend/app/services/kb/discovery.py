@@ -617,6 +617,32 @@ def _is_document_url(url: str) -> bool:
     return any(hint in query for hint in DOCUMENT_QUERY_HINTS)
 
 
+_GENERIC_LINK_TEXT = {
+    # What a document link usually says when it does not name the document.
+    "download", "downloads", "download pdf", "download file", "pdf", "doc", "docx",
+    "here", "click here", "read more", "read", "more", "view", "open", "see",
+    "link", "file", "attachment", "document", "details", "full report", "english",
+    "en", "fr", "français", "french", "arabic", "ar",
+}
+
+
+def _link_label(text: Optional[str], title: Optional[str]) -> Optional[str]:
+    """The best human label available for one link.
+
+    Anchor text is usually the real label, but on a document link it is very often
+    generic — "Download", "PDF", "Read more" — while the `title` attribute names
+    the document. So a generic anchor text loses to a specific title, and a
+    specific anchor text wins.
+    """
+    text = _clean(text) if text else ""
+    title = _clean(title) if title else ""
+    if text and text.lower().strip(" .:\u2026") not in _GENERIC_LINK_TEXT:
+        return text
+    if title and title.lower().strip(" .:\u2026") not in _GENERIC_LINK_TEXT:
+        return title
+    return text or title or None
+
+
 def extract_targets(
     html: str,
     base_url: str,
@@ -625,6 +651,7 @@ def extract_targets(
     *,
     allow_offsite_documents: bool = True,
     document_hosts: Optional[Iterable[str]] = None,
+    labels: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[str], List[str], List[str]]:
     """Links in a page, split into crawlable pages and leaf documents.
 
@@ -658,7 +685,7 @@ def extract_targets(
     skipped_documents: List[str] = []
     seen: set = set()
 
-    def consider(href: Optional[str]) -> None:
+    def consider(href: Optional[str], text: Optional[str] = None) -> None:
         if not href:
             return
         raw = str(href).strip()
@@ -670,6 +697,13 @@ def extract_targets(
         # which is indistinguishable from a document with no content. The
         # resolution is shared with the legacy crawler.
         absolute = document_access.resolve_document_url(absolute)
+        # The page's own words for this link. "Download the 2024 evaluation" is
+        # what the site calls the document; the filename is an implementation
+        # detail that is often a slug, a UUID or a truncated title.
+        if labels is not None and text:
+            cleaned = _clean(text)
+            if cleaned and len(cleaned) <= 300:
+                labels.setdefault(absolute, cleaned)
         if absolute in seen:
             return
         lower = absolute.lower()
@@ -707,7 +741,12 @@ def extract_targets(
         target.append(absolute)
 
     for anchor in soup.find_all("a", href=True):
-        consider(anchor["href"])
+        # The visible label, not the href: that is what the page calls the
+        # document. A generic label loses to a descriptive `title`.
+        consider(
+            anchor["href"],
+            _link_label(anchor.get_text(" ", strip=True), anchor.get("title")),
+        )
     for tag, attribute in (
         ("iframe", "src"),
         ("embed", "src"),
@@ -1158,6 +1197,9 @@ def discover(
     # hotlink-blocked CDN answering 403 or 200.
     referer_for: Dict[str, str] = {}
     transient_retry_done: Dict[str, bool] = {}
+    # url -> the anchor text the page used for it. Filled by `absorb` as pages
+    # are read, consumed when the document is fetched.
+    link_labels: Dict[str, str] = {}
 
     def queue_page(url: str, depth: int) -> None:
         clean = document_access.resolve_document_url(urldefrag(url)[0])
@@ -1189,6 +1231,9 @@ def discover(
             patterns,
             allow_offsite_documents=allow_offsite_documents,
             document_hosts=document_hosts,
+            # The page's own link text, collected as the page is read so the
+            # label is available when the document is fetched later.
+            labels=link_labels,
         )
         for document in documents:
             referer_for.setdefault(document, page_url)
@@ -1409,12 +1454,22 @@ def discover(
 
         body = meta.get("content_text") or ""
         is_html = (meta.get("content_type") or "").startswith("text/html")
+        filename = url.rsplit("/", 1)[-1]
+        # The page's anchor text, when the document was reached from a link. A
+        # PDF usually has no title of its own (no <title>, no document metadata),
+        # so without this the registry shows "report-final-v3-2.pdf" where the
+        # site said "Kenya WASH evaluation 2024".
+        label = link_labels.get(url) or link_labels.get(final_url)
+        title = meta.get("title") or (label if label and not is_html else None) or filename
         return {
             "__html": response.text if is_html else "",
             "url": final_url,
             "requested_url": requested,
             "depth": depth,
-            "title": meta.get("title") or url.rsplit("/", 1)[-1],
+            "title": title,
+            # Kept even when it is not the title, so "open the original" can show
+            # the page's own words for the file next to the URL.
+            "link_text": label,
             "canonical_url": meta.get("canonical") or url,
             "snippet": meta.get("description"),
             "content_type": meta.get("content_type"),
@@ -1433,6 +1488,10 @@ def discover(
                 "extraction_note": meta.get("extraction_note"),
                 "parser_used": meta.get("parser_used"),
                 "canonical_ignored": meta.get("canonical_ignored"),
+                # The page's own label for the file, and the name it was served
+                # under. Both are shown when a curator opens the original.
+                "link_text": label,
+                "original_filename": None if is_html else filename,
             },
         }
 

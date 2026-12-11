@@ -259,3 +259,139 @@ def test_the_detail_links_the_documents_graph_entities(instance_env):
         graph = outcome["metadata"]["graph"]
         assert graph["entities_in_graph"] >= 1, outcome["metadata"]
         assert "Country" in graph["entity_types"], graph
+
+
+# ----------------------------------------------------------------------
+# Originals: retained, linked, re-converted
+# ----------------------------------------------------------------------
+
+
+def test_an_uploaded_original_is_retained_and_linked(instance_env, tmp_path, monkeypatch):
+    """The file survives the import, and the registry points at it."""
+    monkeypatch.setenv("KB_ORIGINALS_DIR", str(tmp_path))
+    instance, instance_session = instance_env
+    from app.services.kb import uploads
+
+    stored = uploads.store_original(
+        instance.id, "a" * 64, "Kenya review.docx", b"PK\x03\x04 pretend docx"
+    )
+    assert stored.startswith("a" * 32)
+    assert stored.endswith(".docx"), stored
+    path = uploads.original_path(instance.id, stored)
+    assert path and os.path.exists(path)
+    assert open(path, "rb").read() == b"PK\x03\x04 pretend docx"
+    # Content-addressed: storing the same bytes again does not make a second file.
+    again = uploads.store_original(
+        instance.id, "a" * 64, "Different name.docx", b"PK\x03\x04 pretend docx"
+    )
+    assert again == stored
+
+
+def test_the_original_link_distinguishes_a_website_from_an_upload(instance_env):
+    instance, instance_session = instance_env
+    from app.services.kb import service
+
+    with instance_session(instance.id) as (local, db):
+        web = service.upsert_candidate(
+            db,
+            local,
+            None,
+            {
+                "title": "Kenya overview",
+                "canonical_url": "https://example.org/kenya",
+                "content_type": "text/html",
+                "content_text": "Kenya is a country.",
+                "status": "candidate",
+            },
+            actor="test",
+        )
+        db.commit()
+        link = service.document_original_link(local.id, web)
+        assert link["kind"] == "website"
+        assert link["url"] == "https://example.org/kenya"
+        assert link["available"] is True
+
+    # An upload with no retained file: linked, but not available, and saying so.
+    with instance_session(instance.id) as (local, db):
+        up = service.upsert_candidate(
+            db,
+            local,
+            None,
+            {
+                "title": "Field note",
+                "canonical_url": "upload:shape/note.docx",
+                "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "content_text": "Field note body.",
+                "status": "candidate",
+            },
+            actor="test",
+        )
+        db.commit()
+        link = service.document_original_link(local.id, up)
+        assert link["kind"] == "upload"
+        assert link["available"] is False, "no file was ever retained for this row"
+        assert link["url"].endswith(f"/documents/{up.id}/original")
+
+
+def test_reconversion_replaces_flat_text_with_markdown(instance_env, tmp_path, monkeypatch):
+    """The repair path: given the file again, the document gains structure."""
+    monkeypatch.setenv("KB_ORIGINALS_DIR", str(tmp_path))
+    import io
+
+    from docx import Document as DocxDocument
+
+    instance, instance_session = instance_env
+    from app.services.kb import service
+
+    document = DocxDocument()
+    document.add_heading("Kenya WASH Review", level=1)
+    document.add_paragraph("Coverage rose.")
+    document.add_heading("Findings", level=2)
+    document.add_paragraph("Latrines +12%", style="List Bullet")
+    buffer = io.BytesIO()
+    document.save(buffer)
+    raw = buffer.getvalue()
+
+    with instance_session(instance.id) as (local, db):
+        # A document as the old pipeline would have stored it: flattened text,
+        # no parser recorded, ingested.
+        doc = service.upsert_candidate(
+            db,
+            local,
+            None,
+            {
+                "title": "Kenya WASH Review",
+                "canonical_url": "upload:shape/kenya-wash.docx",
+                "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "content_text": "Kenya WASH Review Coverage rose. Findings Latrines +12%",
+                "status": "validated",
+            },
+            actor="test",
+        )
+        db.commit()
+        assert service.needs_reconversion(doc) is True
+        document_id = doc.id
+
+        outcome = service.upgrade_from_original(
+            db,
+            local,
+            doc,
+            raw,
+            "kenya-wash.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            actor="test",
+        )
+        assert outcome["upgraded"] is True, outcome
+        assert outcome["parser_used"] == "docx"
+
+        db.expire_all()
+        upgraded_doc = db.get(service.KBRegistryDocument, document_id)
+        text = upgraded_doc.content_text or ""
+        assert text.startswith("# Kenya WASH Review"), text
+        assert "## Findings" in text
+        assert "- Latrines +12%" in text
+        # Identity is unchanged: same row, same sources, same place in the registry.
+        assert upgraded_doc.id == document_id
+        assert service.needs_reconversion(upgraded_doc) is False
+        # And it is genuinely re-ingested, not just re-texted.
+        assert upgraded_doc.status == "ingested"

@@ -44,11 +44,67 @@ from sqlalchemy.orm import Session
 
 from app.models.sql.kb import KBInstance, KBReferenceSite, KBRegistryDocument
 from app.services.kb import discovery
+from app.services.kb import service
 from app.services.kb.service import content_hash, upsert_candidate
 
 log = logging.getLogger(__name__)
 
 UPLOAD_SCHEME = "upload:"
+
+
+def originals_dir(instance_id: str) -> str:
+    """Where an instance's uploaded files are kept after import.
+
+    They used to be discarded: the bytes were parsed from a temp directory and
+    the directory was removed, so the registry held the text and nothing else.
+    Two consequences, both reported by a curator: the original could not be
+    opened, and a document that needed re-conversion could not be re-converted
+    because the file it came from no longer existed anywhere.
+
+    ``KB_ORIGINALS_DIR`` (mounted at ``/app/uploads`` in the deployed unit) holds
+    one directory per instance, and inside it one file per document named by the
+    first 32 characters of its content hash. Content-addressed on purpose: the
+    same PDF uploaded twice is one file, and a re-upload of changed bytes is a
+    new file rather than an overwrite of the evidence.
+    """
+    base = os.getenv("KB_ORIGINALS_DIR") or "/app/uploads"
+    path = os.path.join(base, instance_id)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def store_original(
+    instance_id: str, digest: str, filename: str, data: bytes
+) -> str:
+    """Keep one uploaded file, and return its path and stored name.
+
+    Returns a relative name (``<hash>.<ext>``) so the record survives the
+    directory being moved or mounted somewhere else; the absolute path is derived
+    at read time from ``originals_dir``.
+    """
+    suffix = os.path.splitext(filename)[1].lower()
+    # Only a plain extension survives sanitisation; anything odd is dropped rather
+    # than trusted into a filename.
+    if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix or ""):
+        suffix = ""
+    stored = f"{digest[:32]}{suffix}"
+    path = os.path.join(originals_dir(instance_id), stored)
+    if not os.path.exists(path):
+        # Write to a temporary name and rename, so a crash mid-write cannot leave a
+        # truncated file that looks like the original.
+        temporary = f"{path}.part"
+        with open(temporary, "wb") as handle:
+            handle.write(data)
+        os.replace(temporary, path)
+    return stored
+
+
+def original_path(instance_id: str, stored_name: str) -> Optional[str]:
+    """Absolute path of a retained original, or None when it is not there."""
+    if not stored_name:
+        return None
+    candidate = os.path.join(originals_dir(instance_id), os.path.basename(stored_name))
+    return candidate if os.path.exists(candidate) else None
 
 # An archive is untrusted. These bounds are generous for a real document bundle
 # and small enough that a zip bomb fails instead of exhausting the worker.
@@ -348,6 +404,7 @@ def import_uploads(
 
     created: List[Dict[str, Any]] = []
     duplicates = 0
+    upgraded = 0
     unreadable: List[str] = []
     problems: List[str] = []
     archive_summary: Dict[str, Any] = {}
@@ -407,6 +464,71 @@ def import_uploads(
                 # a 200 KB PDF, and the UI then labelled it "9 KB page".
                 file_bytes = len(data)
                 text_bytes = len(text or "")
+                # The hash is needed before the bytes are released: it names the
+                # retained original and identifies the document.
+                digest = content_hash(text)
+                # Keep the file itself. Without this the registry holds the text
+                # and nothing else, so the original cannot be opened and a
+                # document that needs re-conversion cannot be re-converted — the
+                # bytes it came from existed only in a temp directory that was
+                # deleted at the end of the import.
+                stored_name: Optional[str] = None
+                try:
+                    stored_name = store_original(instance.id, digest, shown, data)
+                except OSError as exc:  # a full disk must not lose the document
+                    problems.append(f"{shown}: original not retained ({type(exc).__name__})")
+                    log.warning("could not retain the original for %s: %s", shown, exc)
+
+                canonical = f"{site.url}/{shown.replace(' ', '-')}"
+                content_type = _CONTENT_TYPES.get(ext, "application/octet-stream")
+
+                # Re-uploading a file that is already registered: if the existing
+                # document was ingested by a converter that kept no structure,
+                # this upload is the only way to repair it — so upgrade in place
+                # rather than creating a second version of the same file.
+                #
+                # Matched by canonical URL, not by hash: the new converter
+                # produces different text, so the hash differs too, and a
+                # hash lookup would treat the same file as a new version and
+                # leave it `stale` for someone to validate by hand.
+                existing_same_name = (
+                    db.query(KBRegistryDocument)
+                    .filter(
+                        KBRegistryDocument.instance_id == instance.id,
+                        KBRegistryDocument.canonical_url == canonical,
+                    )
+                    .first()
+                )
+                if (
+                    existing_same_name is not None
+                    and service.needs_reconversion(existing_same_name)
+                ):
+                    try:
+                        # Not wrapped in a savepoint: re-conversion commits (it
+                        # re-ingests, which has its own transaction), and
+                        # committing inside a savepoint invalidates it. A failure
+                        # rolls the whole attempt back instead, leaving the
+                        # document exactly as it was.
+                        outcome = service.upgrade_from_original(
+                            db,
+                            instance,
+                            existing_same_name,
+                            data,
+                            shown,
+                            content_type,
+                            stored_name=stored_name,
+                            actor=actor,
+                        )
+                        if outcome.get("upgraded"):
+                            upgraded += 1
+                            del data
+                            continue
+                    except Exception as exc:  # noqa: BLE001 - one file, not the batch
+                        db.rollback()
+                        problems.append(
+                            f"{shown}: could not be re-converted ({type(exc).__name__})"
+                        )
+                        log.warning("upgrade of %s failed: %s", shown, exc)
                 # Released before the next member is read: one document in memory
                 # at a time is the point of streaming.
                 del data
@@ -424,11 +546,18 @@ def import_uploads(
                     "url": canonical,
                     "canonical_url": canonical,
                     "title": os.path.splitext(shown)[0],
-                    "content_type": _CONTENT_TYPES.get(ext, "application/octet-stream"),
+                    "content_type": content_type,
                     "content_text": text,
+                    "content_hash": digest,
                     "crawl_metadata": {
                         "kind": "upload",
+                        # The name the file was uploaded under. This is the
+                        # "original file label": a curator looking for the source
+                        # of a document should see the name they gave it, not a
+                        # slug derived from the title.
                         "original_filename": shown,
+                        "link_text": shown,
+                        "originals_path": stored_name,
                         "extraction_note": note,
                         "parser_used": parser_used,
                         "bytes": file_bytes,
@@ -445,7 +574,9 @@ def import_uploads(
                 # alone, is reported by name, and the rest commit.
                 try:
                     with db.begin_nested():
-                        digest = content_hash(text)
+                        # `digest` was computed above, before the bytes were
+                        # released: the retained original is named after it, so
+                        # the two must be the same value.
                         already = (
                             db.query(KBRegistryDocument.id)
                             .filter(
@@ -476,6 +607,7 @@ def import_uploads(
         "site": site.as_dict(),
         "imported": len(created),
         "duplicates": duplicates,
+        "upgraded": upgraded,
         "documents": [doc.as_dict() for doc in created],
         "unreadable": unreadable,
         "problems": problems,

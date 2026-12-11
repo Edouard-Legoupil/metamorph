@@ -156,7 +156,7 @@ def test_a_pdfjs_viewer_link_is_collected_as_its_document():
         '<html><body><a href="https://www.unhcr.org/media/1/pdf.js/web/viewer.html'
         '?file=/sites/default/files/2024-05/report.pdf">Report</a></body></html>'
     )
-    documents, pages, _ = disc.extract_targets(
+    documents, pages, _ = discovery.extract_targets(
         html,
         "https://www.unhcr.org/evaluation",
         "https://www.unhcr.org/evaluation",
@@ -176,7 +176,7 @@ def test_a_viewer_link_is_deduplicated_against_the_document_it_shows():
         '<a href="https://www.unhcr.org/a.pdf">direct</a>'
         '</body></html>'
     )
-    documents, _pages, _ = disc.extract_targets(
+    documents, _pages, _ = discovery.extract_targets(
         html, "https://www.unhcr.org/x", "https://www.unhcr.org/x", []
     )
     assert documents == ["https://www.unhcr.org/a.pdf"]
@@ -188,7 +188,7 @@ def test_a_download_endpoint_is_still_collected_unchanged():
     from app.services.kb import discovery as disc
 
     html = '<html><body><a href="/download?file=report.pdf">x</a></body></html>'
-    documents, _pages, _ = disc.extract_targets(
+    documents, _pages, _ = discovery.extract_targets(
         html, "https://site.example/i", "https://site.example/i", []
     )
     assert documents == ["https://site.example/download?file=report.pdf"]
@@ -379,7 +379,7 @@ HTML_PDF_SOURCES = """
 def _targets(html=HTML_PDF_SOURCES, seed="https://site.example/index.html", **kw):
     from app.services.kb import discovery as disc
 
-    return disc.extract_targets(html, seed, seed, [], **kw)
+    return discovery.extract_targets(html, seed, seed, [], **kw)
 
 
 def test_pdf_links_are_found_in_every_reference_style():
@@ -413,7 +413,7 @@ def test_document_links_are_ordered_before_pages():
     html += '<a href="/docs/late.pdf">doc</a></body></html>'
     from app.services.kb import discovery as disc
 
-    documents, pages, _ = disc.extract_targets(html, "https://site.example/i", "https://site.example/i", [])
+    documents, pages, _ = discovery.extract_targets(html, "https://site.example/i", "https://site.example/i", [])
     assert documents and "late.pdf" in documents[0]
 
 
@@ -421,7 +421,7 @@ def test_first_party_subdomain_document_is_allowed():
     from app.services.kb import discovery as disc
 
     html = '<html><body><a href="https://data.site.example/files/a.pdf">a</a></body></html>'
-    documents, _, skipped = disc.extract_targets(
+    documents, _, skipped = discovery.extract_targets(
         html, "https://site.example/i", "https://site.example/i", []
     )
     assert any("data.site.example" in d for d in documents)
@@ -432,7 +432,7 @@ def test_foreign_host_document_is_reported_not_dropped():
     from app.services.kb import discovery as disc
 
     html = '<html><body><a href="https://some-cdn.example.net/a.pdf">a</a></body></html>'
-    documents, _, skipped = disc.extract_targets(
+    documents, _, skipped = discovery.extract_targets(
         html, "https://site.example/i", "https://site.example/i", []
     )
     assert documents == []
@@ -443,7 +443,7 @@ def test_foreign_host_document_is_collected_when_allowlisted():
     from app.services.kb import discovery as disc
 
     html = '<html><body><a href="https://some-cdn.example.net/a.pdf">a</a></body></html>'
-    documents, _, skipped = disc.extract_targets(
+    documents, _, skipped = discovery.extract_targets(
         html,
         "https://site.example/i",
         "https://site.example/i",
@@ -458,7 +458,7 @@ def test_foreign_host_page_is_never_crawled():
     from app.services.kb import discovery as disc
 
     html = '<html><body><a href="https://other.example/page.html">x</a></body></html>'
-    documents, pages, _ = disc.extract_targets(
+    documents, pages, _ = discovery.extract_targets(
         html, "https://site.example/i", "https://site.example/i", []
     )
     assert documents == []
@@ -640,3 +640,41 @@ def test_resume_covers_the_site_across_chunks():
         assert len(found) == 6, f"expected 6 PDFs across chunks, got {len(found)}"
     finally:
         server.shutdown()
+
+
+def test_a_link_label_is_captured_for_documents():
+    """The page's own words for a file are kept, not just its URL.
+
+    A PDF has no title of its own — no <title>, often no document metadata — so
+    the registry fell back to the filename, which on a real site is a slug or a
+    UUID. "Kenya WASH evaluation 2024" is what a curator recognises.
+    """
+    html = """
+    <html><body>
+      <a href="/files/report-final-v3-2.pdf">Kenya WASH evaluation 2024</a>
+      <a href="/files/brochure.pdf"><img src="x.png" alt=""/></a>
+      <a href="/files/titled.pdf" title="Annual review">Download</a>
+    </body></html>
+    """
+    labels: dict = {}
+    documents, _pages, _skipped = discovery.extract_targets(
+        html, "https://site.example/", "https://site.example/", [], labels=labels
+    )
+    assert "https://site.example/files/report-final-v3-2.pdf" in documents
+    assert labels["https://site.example/files/report-final-v3-2.pdf"] == "Kenya WASH evaluation 2024"
+    # An image-only link has no text, so `title` is used instead.
+    assert labels.get("https://site.example/files/titled.pdf") == "Annual review"
+    # An image-only link with no title simply has no label; nothing is invented.
+    assert "https://site.example/files/brochure.pdf" not in labels or not labels[
+        "https://site.example/files/brochure.pdf"
+    ]
+
+
+def test_labels_are_optional_and_do_not_change_the_old_contract():
+    """Ten call sites unpack three values; adding labels must not break them."""
+    html = '<a href="/a.pdf">Label</a>'
+    documents, pages, skipped = discovery.extract_targets(
+        html, "https://site.example/", "https://site.example/", []
+    )
+    assert documents == ["https://site.example/a.pdf"]
+    assert pages == [] and skipped == []
