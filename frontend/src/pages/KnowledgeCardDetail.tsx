@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { kbGet, statusTone, formatDate } from "./kb/kbApi";
+import { kbGet, kbPost, statusTone, formatDate } from "./kb/kbApi";
 import { resolveActiveInstance, type InstanceSummary } from "./kb/activeInstance";
 
 interface Section {
@@ -43,6 +43,8 @@ export default function KnowledgeCardDetail() {
   const { cardId = "" } = useParams();
   const [instance, setInstance] = useState<InstanceSummary | null>(null);
   const [page, setPage] = useState<Page | null>(null);
+  const [regenerating, setRegenerating] = useState(false);
+  const [regenStatus, setRegenStatus] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -65,6 +67,61 @@ export default function KnowledgeCardDetail() {
       }
     })();
   }, [cardId]);
+
+  /**
+   * Regenerate the whole card as a server job and follow it.
+   *
+   * The request returns a job id immediately; the work happens in the API
+   * process, so closing this tab or following a link does not stop it. That was
+   * the gap: only per-section regeneration existed here, and the whole-card
+   * button on the workspace ran a loop in the browser that died with the page.
+   */
+  const regenerateCard = async () => {
+    if (!page || !instance) return;
+    const manual = page.user_edited_sections?.length ?? 0;
+    const message = manual
+      ? `Regenerate the whole card from current evidence? ${manual} hand-edited section(s) will be kept.`
+      : "Regenerate all sections of this card from the current evidence? It runs on the server and takes a minute or two.";
+    if (!window.confirm(message)) return;
+
+    setRegenerating(true);
+    setRegenStatus("Starting…");
+    try {
+      const started = await kbPost<{ job_id: string }>(
+        `/instances/${instance.id}/pages/${page.id}/regenerate?background=true`,
+        { force: false }
+      );
+      const deadline = Date.now() + 60 * 60 * 1000;
+      for (;;) {
+        const { job } = await kbGet<{ job: any }>(
+          `/instances/${instance.id}/jobs/${started.job_id}`
+        );
+        if (job.stage) setRegenStatus(`${job.stage}…`);
+        if (job.status === "complete") {
+          const detail = job.detail || {};
+          setRegenStatus(
+            `Regenerated ${detail.sections ?? "all"} section(s)` +
+              (detail.skipped_manual_edit ? `, ${detail.skipped_manual_edit} kept as edited` : "") +
+              "."
+          );
+          const fresh = await kbGet<Page>(`/instances/${instance.id}/pages/${page.id}`);
+          setPage(fresh);
+          break;
+        }
+        if (job.status === "failed") throw new Error(job.error || "The job failed.");
+        if (Date.now() > deadline) {
+          setRegenStatus("Still running on the server — reload to see the result.");
+          break;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 2500));
+      }
+    } catch (err: any) {
+      setError(err.message);
+      setRegenStatus(null);
+    } finally {
+      setRegenerating(false);
+    }
+  };
 
   if (loading) return <div className="ds-skeleton" style={{ height: "12rem" }} />;
 
@@ -121,7 +178,24 @@ export default function KnowledgeCardDetail() {
               {page.approved_at ? ` · approved ${formatDate(page.approved_at)} by ${page.approved_by}` : ""}
             </p>
           </div>
-          <span className={`ds-badge ${statusTone(page.status)}`}>{page.status}</span>
+          <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-1)", alignItems: "flex-end" }}>
+            <span className={`ds-badge ${statusTone(page.status)}`}>{page.status}</span>
+            {/* Regenerating the whole card, not one section at a time. The server
+                runs it as a job, so leaving this page does not interrupt it. */}
+            <button
+              type="button"
+              className="ds-btn ds-btn--secondary ds-btn--sm"
+              onClick={regenerateCard}
+              disabled={regenerating}
+            >
+              {regenerating ? "Regenerating…" : "Regenerate whole card"}
+            </button>
+            {regenStatus && (
+              <span className="ds-field__hint" style={{ margin: 0, textAlign: "right", maxWidth: "18rem" }}>
+                {regenStatus}
+              </span>
+            )}
+          </div>
         </div>
       </div>
 

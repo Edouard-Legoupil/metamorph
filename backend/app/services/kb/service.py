@@ -3641,7 +3641,20 @@ def ingest_document(
     }
 
 
-def ingest_validated(db: Session, instance: KBInstance, *, actor: str = ACTOR_DEFAULT) -> Dict[str, Any]:
+def ingest_validated(
+    db: Session,
+    instance: KBInstance,
+    *,
+    actor: str = ACTOR_DEFAULT,
+    on_progress: Optional[Callable[[str, int, int], None]] = None,
+) -> Dict[str, Any]:
+    """Ingest every validated document, reporting progress one document at a time.
+
+    `on_progress(stage, done, total)` fires after each document, not at the end.
+    The stage-level reporting this replaced left a 2,675-document pipeline sitting
+    at "0 of 2675" for hours — long enough to be indistinguishable from a hang,
+    which is exactly how it was reported.
+    """
     instance_id = instance.id
     docs = (
         db.query(KBRegistryDocument)
@@ -3651,9 +3664,13 @@ def ingest_validated(db: Session, instance: KBInstance, *, actor: str = ACTOR_DE
         )
         .all()
     )
+    total = len(docs)
+    if on_progress:
+        on_progress(f"ingesting {total} document(s)", 0, total)
     results = []
-    for doc in docs:
+    for position, doc in enumerate(docs, start=1):
         doc_id = doc.id
+        title = (doc.title or "")[:60]
         try:
             results.append(ingest_document(db, instance, doc, actor=actor))
         except Exception as exc:
@@ -3683,6 +3700,10 @@ def ingest_validated(db: Session, instance: KBInstance, *, actor: str = ACTOR_DE
             results.append(
                 {"document_id": doc_id, "status": "failed", "error": str(exc)[:1000]}
             )
+        if on_progress:
+            # After every document, success or failure: a bar that only moves on
+            # success would stall on a run that is failing every document.
+            on_progress(f"ingested {position} of {total} — {title}", position, total)
     return {"ingested": len([r for r in results if r.get("status") == "ingested"]), "results": results}
 
 
@@ -4173,7 +4194,13 @@ def _record_unmapped(
     db.flush()
 
 
-def index_ingested(db: Session, instance: KBInstance, *, actor: str = ACTOR_DEFAULT) -> Dict[str, Any]:
+def index_ingested(
+    db: Session,
+    instance: KBInstance,
+    *,
+    actor: str = ACTOR_DEFAULT,
+    on_progress: Optional[Callable[[str, int, int], None]] = None,
+) -> Dict[str, Any]:
     docs = (
         db.query(KBRegistryDocument)
         .filter(
@@ -4182,8 +4209,11 @@ def index_ingested(db: Session, instance: KBInstance, *, actor: str = ACTOR_DEFA
         )
         .all()
     )
+    total = len(docs)
+    if on_progress:
+        on_progress(f"indexing {total} document(s)", 0, total)
     results = []
-    for doc in docs:
+    for position, doc in enumerate(docs, start=1):
         try:
             if (doc.extraction_state or "pending") != "extracted" and (
                 doc.content_text or doc.snippet
@@ -4202,6 +4232,10 @@ def index_ingested(db: Session, instance: KBInstance, *, actor: str = ACTOR_DEFA
             )
             db.commit()
             results.append({"document_id": doc.id, "skipped": True, "error": str(exc)})
+        if on_progress:
+            on_progress(
+                f"indexed {position} of {total} — {(doc.title or '')[:60]}", position, total
+            )
     return {
         "indexed": len([r for r in results if not r.get("skipped")]),
         "results": results,
@@ -6111,11 +6145,19 @@ def regenerate_page(
     *,
     force: bool = False,
     actor: str = ACTOR_DEFAULT,
+    on_progress: Optional[Callable[[str, int, int], None]] = None,
 ) -> Dict[str, Any]:
-    """Regenerate every section of a card.
+    """Regenerate every section of a card, as one operation.
 
-    Runs section by section so one failure does not cost the whole card, and
-    returns a per-section report. Manual edits are skipped unless ``force``.
+    Runs section by section internally so one failure does not cost the whole
+    card, and returns a per-section report. Manual edits are skipped unless
+    ``force``.
+
+    This is the whole-card primitive. The interface used to have only a
+    browser-side loop of one request per section, which stopped the moment the
+    curator changed page — the same failure as a long upload held in a request.
+    Exposed through a job, it reports ``on_progress(stage, done, total)`` per
+    section and finishes whether or not anyone is watching.
     """
     row = db.get(KBWikiPage, page_id)
     if row is None or row.instance_id != instance.id:
@@ -6147,12 +6189,21 @@ def regenerate_page(
             log.warning("Evidence assignment failed: %s", exc)
             assigned = {}
 
+    position = 0
+
     for definition in definitions:
         key = definition.get("key")
         if not key:
             continue
         if key not in sections and not template:
             continue
+        position += 1
+        if on_progress:
+            on_progress(
+                f"{(definition.get('name') or key)} — {position} of {len(definitions)}",
+                position,
+                len(definitions),
+            )
         if key in edited and not force:
             report.append({"key": key, "status": "skipped_manual_edit"})
             continue
@@ -6201,6 +6252,137 @@ def regenerate_page(
     db.commit()
     db.refresh(row)
     return {"page": row.as_dict(), "report": report}
+
+
+def cards_needing_refresh(
+    db: Session, instance_id: str
+) -> List[Dict[str, Any]]:
+    """Cards whose evidence has grown since they were last built.
+
+    "Needs regeneration" is a specific, checkable condition, not a guess: the
+    documents that inform a card's entity are now a superset of the ones the card
+    cites. That is the same test the `card_update` suggestion uses, asked directly
+    instead of waiting for a curator to accept a proposal.
+
+    Two things are deliberately excluded:
+
+    * a card a human has signed off — approval is the one thing an automatic pass
+      must not quietly overwrite, so an approved card with new evidence is
+      reported as needing review rather than rewritten;
+    * a card with nothing new — regenerating it spends model time to produce the
+      same text.
+    """
+    pages = (
+        db.query(KBWikiPage)
+        .filter(KBWikiPage.instance_id == instance_id)
+        .all()
+    )
+    out: List[Dict[str, Any]] = []
+    for page in pages:
+        if not page.entity_id:
+            continue
+        entity = db.get(KBEntity, page.entity_id)
+        if entity is None:
+            continue
+        # Provenance, not textual mentions. `_evidence_document_ids` also greps
+        # every document for the entity's name, which is right for scoring a
+        # suggestion and wrong here twice over: it is an ILIKE scan per card (too
+        # slow for a check the interface runs on every load), and "a document
+        # mentions this name" is not "this document informs this card". A fact
+        # attributed to the entity in the graph is.
+        evidence = set(_docs_for_entity(db, instance_id, entity))
+        cited = set(page.source_document_ids or [])
+        new_ids = evidence - cited
+        if not new_ids:
+            continue
+        out.append(
+            {
+                "page_id": page.id,
+                "title": page.title,
+                "approved": (page.status or "") == "approved",
+                "new_documents": len(new_ids),
+                "document_ids": sorted(new_ids)[:20],
+            }
+        )
+    return out
+
+
+def refresh_stale_cards(
+    db: Session,
+    instance: KBInstance,
+    *,
+    actor: str = "auto-refresh",
+    limit: int = 25,
+    on_progress: Optional[Callable[[str, int, int], None]] = None,
+) -> Dict[str, Any]:
+    """Regenerate the draft cards whose evidence has changed.
+
+    Called at the end of the pipeline, so a curator who ingests documents and
+    walks away comes back to cards that already reflect them — instead of a queue
+    of `card_update` suggestions each requiring a decision to reach the same
+    result.
+
+    Draft cards are rewritten in place. Approved cards are left untouched and
+    returned in ``needs_review``: an approval is a human's statement that the
+    card is correct, and silently replacing the text under it would make that
+    statement meaningless. The existing suggestion path still offers those.
+
+    Bounded by ``limit``: a corpus that suddenly gained a thousand documents
+    should not turn one pipeline run into an hour of model calls. Whatever is left
+    is picked up next time.
+    """
+    candidates = cards_needing_refresh(db, instance.id)
+    needs_review = [item for item in candidates if item["approved"]]
+    drafts = [item for item in candidates if not item["approved"]][: max(0, limit)]
+
+    refreshed: List[Dict[str, Any]] = []
+    failed: List[Dict[str, Any]] = []
+    for position, item in enumerate(drafts, start=1):
+        if on_progress:
+            on_progress(
+                f"refreshing {item['title'][:50]} — {position} of {len(drafts)}",
+                position,
+                len(drafts),
+            )
+        try:
+            result = regenerate_page(
+                db, instance, item["page_id"], force=False, actor=actor
+            )
+            refreshed.append(
+                {
+                    "page_id": item["page_id"],
+                    "title": item["title"],
+                    "version": (result.get("page") or {}).get("version"),
+                    "new_documents": item["new_documents"],
+                }
+            )
+        except Exception as exc:  # one card must not stop the sweep
+            failed.append({"page_id": item["page_id"], "error": str(exc)[:200]})
+            log.warning("auto-refresh failed for %s: %s", item["page_id"], exc)
+
+    return {
+        "refreshed": len(refreshed),
+        "cards": refreshed,
+        "needs_review": [
+            {"page_id": i["page_id"], "title": i["title"], "new_documents": i["new_documents"]}
+            for i in needs_review
+        ],
+        "deferred": max(0, len(candidates) - len(needs_review) - len(refreshed)),
+        "failed": failed,
+    }
+
+
+def cards_needing_refresh_endpoint_payload(
+    db: Session, instance_id: str
+) -> Dict[str, Any]:
+    """What the UI shows: which cards are out of date, and which need a human."""
+    candidates = cards_needing_refresh(db, instance_id)
+    return {
+        "stale": len(candidates),
+        "refreshable": len([item for item in candidates if not item["approved"]]),
+        "needs_review": len([item for item in candidates if item["approved"]]),
+        "cards": candidates,
+    }
 
 
 def edit_page_section(
@@ -6849,21 +7031,51 @@ def run_pipeline(
     total = pending + unindexed + 2  # plus suggestions and auto-accept
     report("starting", 0, total)
 
-    ingestion = ingest_validated(db, instance, actor=actor)
+    # Per-document callbacks, offset so the bar advances across the whole run
+    # rather than resetting at each stage. Without this the pipeline sat at
+    # "0 of 2675" until ingestion finished — hours of a UI that looked hung.
+    def ingest_progress(stage: str, done: int, _total: int) -> None:
+        report(stage, min(done, pending), total)
+
+    ingestion = ingest_validated(db, instance, actor=actor, on_progress=ingest_progress)
     report(f"ingested {ingestion.get('ingested', 0)}", pending, total)
 
-    indexing = index_ingested(db, instance, actor=actor)
+    def index_progress(stage: str, done: int, _total: int) -> None:
+        report(stage, min(pending + done, pending + unindexed), total)
+
+    indexing = index_ingested(db, instance, actor=actor, on_progress=index_progress)
     report(f"indexed {indexing.get('indexed', 0)}", pending + unindexed, total)
 
     suggestions = generate_suggestions(db, instance, actor=actor)
     report(f"{len(suggestions)} suggestion(s)", pending + unindexed + 1, total)
 
     auto = auto_accept(db, instance, actor=actor)
-    report("finished", total, total)
+
+    # Last, and automatically: a card that predates the documents just ingested
+    # is out of date the moment the run finishes. Regenerating here means a
+    # curator who ingests and walks away returns to cards that already reflect the
+    # new evidence, rather than to a queue of proposals that would reach the same
+    # result one approval at a time.
+    def refresh_progress(stage: str, done: int, _total: int) -> None:
+        # The refresh count is not known until the candidates are computed, so
+        # the bar sits at the last step while this stage runs. The stage text
+        # carries the per-card position, which is what a reader actually reads.
+        report(stage, total - 1, total)
+
+    refresh = refresh_stale_cards(
+        db, instance, actor="auto-refresh", on_progress=refresh_progress
+    )
+    report(
+        f"refreshed {refresh['refreshed']} card(s)",
+        total,
+        total,
+    )
 
     return {
         "ingestion": ingestion,
         "indexing": indexing,
         "suggestions_created": suggestions,
         "auto_accept": auto,
+        "cards_refreshed": refresh["refreshed"],
+        "cards_needing_review": len(refresh["needs_review"]),
     }

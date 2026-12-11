@@ -2400,18 +2400,119 @@ def regenerate_page(
     instance_id: str,
     page_id: str,
     payload: Optional[RegenerateRequest] = None,
+    background: bool = Query(
+        False, description="Return a job id immediately instead of waiting"
+    ),
     api_key: str = Depends(get_api_key),
 ) -> Dict[str, Any]:
-    """Rewrite every section of a card, reporting per-section status."""
+    """Rewrite every section of a card, as one operation.
+
+    Section by section internally, so one failure does not cost the whole card,
+    and with a per-section report. With ``background=true`` it returns a job id to
+    poll: a card takes minutes on a real model, and a request that long is held
+    open by the browser — navigate away and, before this, the work stopped.
+    """
+    force = bool(payload.force) if payload else False
+
+    if not background:
+        with instance_session(instance_id) as (local, db):
+            return _call(
+                service.regenerate_page, db, local, page_id, force=force, actor=api_key
+            )
+
     with instance_session(instance_id) as (local, db):
-        return _call(
-            service.regenerate_page,
-            db,
-            local,
-            page_id,
-            force=bool(payload.force) if payload else False,
-            actor=api_key,
+        local_id = local.id
+        job = jobs.create(
+            db, local_id, kind=jobs.KIND_PIPELINE, stage="regenerating card", actor=api_key
         )
+        job_id = job.id
+
+    def work(db, job: str) -> Dict[str, Any]:
+        instance = db.get(service.KBInstance, local_id)
+        result = service.regenerate_page(
+            db,
+            instance,
+            page_id,
+            force=force,
+            actor=api_key,
+            on_progress=lambda stage, done, total: jobs.progress(
+                local_id, job, stage=stage, done=done, total=total
+            ),
+        )
+        report = result.get("report") or []
+        return {
+            "sections": len(report),
+            "skipped_manual_edit": len(
+                [item for item in report if item.get("status") == "skipped_manual_edit"]
+            ),
+            "version": (result.get("page") or {}).get("version"),
+        }
+
+    jobs.submit(local_id, job_id, work)
+    return {
+        "job_id": job_id,
+        "status": "queued",
+        "poll": f"/instances/{instance_id}/jobs/{job_id}",
+    }
+
+
+@router.get("/instances/{instance_id}/cards/staleness")
+def card_staleness(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Which cards predate the evidence they are built on.
+
+    A card is out of date when the documents informing its entity are a superset
+    of the ones it cites. Drafts can be regenerated automatically; approved cards
+    are reported as needing review, because rewriting a signed-off card would
+    destroy the thing the signature means.
+    """
+    with instance_session(instance_id) as (local, db):
+        return service.cards_needing_refresh_endpoint_payload(db, local.id)
+
+
+@router.post("/instances/{instance_id}/cards/refresh")
+def refresh_cards(
+    instance_id: str,
+    background: bool = Query(False),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Regenerate every draft card whose evidence has changed.
+
+    Runs automatically at the end of the pipeline too; this is the on-demand form
+    for a curator who has just validated documents and does not want to wait for
+    the next run.
+    """
+    if not background:
+        with instance_session(instance_id) as (local, db):
+            return service.refresh_stale_cards(db, local, actor=api_key)
+
+    with instance_session(instance_id) as (local, db):
+        local_id = local.id
+        job = jobs.create(
+            db, local_id, kind=jobs.KIND_PIPELINE, stage="refreshing cards", actor=api_key
+        )
+        job_id = job.id
+
+    def work(db, job: str) -> Dict[str, Any]:
+        instance = db.get(service.KBInstance, local_id)
+        result = service.refresh_stale_cards(
+            db,
+            instance,
+            actor=api_key,
+            on_progress=lambda stage, done, total: jobs.progress(
+                local_id, job, stage=stage, done=done, total=total
+            ),
+        )
+        return {
+            "refreshed": result["refreshed"],
+            "needs_review": len(result["needs_review"]),
+            "deferred": result["deferred"],
+        }
+
+    jobs.submit(local_id, job_id, work)
+    return {"job_id": job_id, "status": "queued"}
 
 
 @router.post("/instances/{instance_id}/pages/{page_id}/approve")

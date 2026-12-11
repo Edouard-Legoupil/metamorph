@@ -131,6 +131,16 @@ const OUTCOME_LABEL: Record<string, { text: string; tone: string; hint: string }
 
 const STATUS_FILTERS = ["all", "candidate", "validated", "ingested", "rejected", "stale", "failed"];
 
+/**
+ * Polling budget for a job that legitimately runs for hours.
+ *
+ * A pipeline over thousands of documents takes as long as it takes; this only
+ * caps how long the browser keeps polling, and the work continues on the server
+ * either way. Twelve hours is the point at which a tab that has been open all
+ * day should stop asking.
+ */
+const LONG_RUN = { intervalMs: 3000, timeoutMs: 12 * 60 * 60 * 1000 };
+
 interface MetadataField {
   key: string;
   label: string;
@@ -497,12 +507,15 @@ export default function RegistryPanel({
         `/instances/${instance.id}/pipeline?background=true`,
         {}
       );
-      const job = await pollJob(started.job_id, (update) =>
-        setPipelineProgress({
-          stage: update.stage || "working",
-          done: update.done,
-          total: update.total,
-        })
+      const job = await pollJob(
+        started.job_id,
+        (update) =>
+          setPipelineProgress({
+            stage: update.stage || "working",
+            done: update.done,
+            total: update.total,
+          }),
+        LONG_RUN
       );
       const detail = job?.detail || {};
       setNotice(
@@ -612,6 +625,10 @@ export default function RegistryPanel({
     onTick?: (job: any) => void,
     { intervalMs = 1500, timeoutMs = 30 * 60 * 1000 } = {}
   ): Promise<any> => {
+    // The timeout only stops *polling*, never the work: the job runs on the
+    // server regardless. It exists so a closed tab stops spinning. A pipeline
+    // over thousands of documents legitimately runs for hours, so the callers
+    // that follow one pass LONG_RUN below.
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       const { job } = await kbGet<{ job: any }>(`/instances/${instance.id}/jobs/${jobId}`);
@@ -626,6 +643,54 @@ export default function RegistryPanel({
       await new Promise((resolve) => window.setTimeout(resolve, intervalMs));
     }
   };
+
+  /**
+   * Reattach to a job already running on the server.
+   *
+   * Work runs in a server thread, so changing page never stopped it — but the
+   * interface forgot it existed, and a curator who came back saw no sign that
+   * anything was happening. This looks for a live job on mount and on every
+   * instance change, and follows it to completion.
+   *
+   * It matters most after the progress fix: the bar used to sit at "0 of 2675"
+   * for hours during ingestion, which is indistinguishable from a hang, and it
+   * was the only thing on screen. Now the stage line says which document is being
+   * read, and leaving and returning keeps it visible.
+   */
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const data = await kbGet<{ jobs: any[] }>(`/instances/${instance.id}/jobs?limit=5`);
+        const live = (data.jobs || []).find(
+          (job) => job.status === "running" || job.status === "queued"
+        );
+        if (!live || cancelled) return;
+        setPipelineProgress({ stage: live.stage || "running", done: live.done, total: live.total });
+        await pollJob(
+          live.id,
+          (job) =>
+            setPipelineProgress({
+              stage: job.stage || "running",
+              done: job.done,
+              total: job.total,
+            }),
+          LONG_RUN
+        );
+        if (cancelled) return;
+        setNotice("The background run on the server finished.");
+        setPipelineProgress(null);
+        await load();
+      } catch {
+        // A job that ended while we were attaching, or no job at all: not an error.
+        if (!cancelled) setPipelineProgress(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [instance.id]);
 
   /**
    * Start discovery and watch the job.
@@ -1734,7 +1799,8 @@ export default function RegistryPanel({
               aria-label="Pipeline progress"
             />
             <span className="ds-field__hint">
-              {pipelineProgress.stage}
+              <i className="fa-solid fa-circle-notch fa-spin" aria-hidden="true" /> Running on the server — this
+              continues if you change page. {pipelineProgress.stage}
               {pipelineProgress.total
                 ? ` — ${pipelineProgress.done ?? 0} of ${pipelineProgress.total}`
                 : ""}

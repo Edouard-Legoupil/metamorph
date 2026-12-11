@@ -122,6 +122,13 @@ export default function WikiPanel({
   const [busy, setBusy] = useState(false);
   const [regenerating, setRegenerating] = useState<string | null>(null);
   const [regenerateReport, setRegenerateReport] = useState<string | null>(null);
+  // Which cards predate the evidence they are built on. Computed server-side from
+  // "documents informing this entity ⊄ documents this card cites", not guessed.
+  const [staleness, setStaleness] = useState<{
+    stale: number;
+    refreshable: number;
+    needs_review: number;
+  } | null>(null);
   const [search, setSearch] = useState("");
   const [view, setView] = useState<"cards" | "graph" | "search">("cards");
   const [editing, setEditing] = useState<{ key: string; content: string } | null>(null);
@@ -166,6 +173,19 @@ export default function WikiPanel({
     try {
       const data = await kbGet<{ pages: Page[] }>(`/instances/${instance.id}/pages`);
       setPages(data.pages);
+      // Counts only: enough to show a banner and offer the refresh, without
+      // walking every card's evidence on each render.
+      kbGet<{ stale: number; refreshable: number; needs_review: number }>(
+        `/instances/${instance.id}/cards/staleness`
+      )
+        .then((info) =>
+          setStaleness({
+            stale: info.stale ?? 0,
+            refreshable: info.refreshable ?? 0,
+            needs_review: info.needs_review ?? 0,
+          })
+        )
+        .catch(() => setStaleness(null));
       // Follow the URL when it names a card; otherwise keep the current choice,
       // then the first card.
       const preferred =
@@ -357,6 +377,15 @@ export default function WikiPanel({
     }
   };
 
+  /**
+   * Rewrite the whole card, as one job.
+   *
+   * This used to be a loop of one request per section, run in the browser. That
+   * worked until the curator changed page: the loop lived in a component that no
+   * longer existed, so a card half-regenerated itself and stopped with nothing
+   * said. The server now does the whole card in one job, reports each section as
+   * it finishes, and finishes whether or not a tab is open.
+   */
   const regenerateAll = async () => {
     if (!page) return;
     const keys = Object.keys(page.sections);
@@ -364,8 +393,8 @@ export default function WikiPanel({
     if (
       !window.confirm(
         manual
-          ? `Summarise every section from the current evidence? ${manual} hand-edited section(s) will be kept as they are.`
-          : `Summarise all ${keys.length} sections from the current evidence? This rewrites the whole card and takes a minute or two.`
+          ? `Regenerate the whole card from the current evidence? ${manual} hand-edited section(s) will be kept as they are.`
+          : `Regenerate all ${keys.length} sections from the current evidence? This runs on the server and takes a minute or two; you can leave this page.`
       )
     ) {
       return;
@@ -373,43 +402,93 @@ export default function WikiPanel({
     setBusy(true);
     setError(null);
     setNotice(null);
-    setRegenerateReport(null);
+    setRegenerateReport("Starting…");
 
-    // One request per section rather than one for the card: a single call takes
-    // minutes on this model and would sit on a proxy timeout with no feedback.
-    // Section by section gives a progress count and survives one slow section.
-    const tally = { narrative: 0, gap: 0, evidence: 0, skipped: 0, failed: 0 };
-    for (let index = 0; index < keys.length; index += 1) {
-      const key = keys[index];
-      setRegenerateReport(`Summarising ${index + 1} of ${keys.length} — ${page.sections[key].name}…`);
-      if (page.user_edited_sections?.includes(key)) {
-        tally.skipped += 1;
-        continue;
-      }
-      try {
-        const result = await kbPost<{ section: PageSection }>(
-          `/instances/${instance.id}/pages/${page.id}/sections/${key}/regenerate`,
-          { force: false }
+    try {
+      const started = await kbPost<{ job_id: string }>(
+        `/instances/${instance.id}/pages/${page.id}/regenerate?background=true`,
+        { force: false }
+      );
+      const deadline = Date.now() + 60 * 60 * 1000;
+      for (;;) {
+        const { job } = await kbGet<{ job: any }>(
+          `/instances/${instance.id}/jobs/${started.job_id}`
         );
-        const mode = result.section?.mode || "evidence";
-        if (mode === "narrative") tally.narrative += 1;
-        else if (mode === "gap") tally.gap += 1;
-        else tally.evidence += 1;
-      } catch {
-        tally.failed += 1;
+        if (job.stage) setRegenerateReport(`${job.stage}…`);
+        if (job.status === "complete") {
+          const detail = job.detail || {};
+          const skipped = detail.skipped_manual_edit ?? 0;
+          setRegenerateReport(
+            `Card regenerated — ${detail.sections ?? keys.length} section(s)` +
+              (skipped ? `, ${skipped} kept as hand-edited` : "") +
+              ". It runs on the server, so leaving this page does not stop it."
+          );
+          break;
+        }
+        if (job.status === "failed") throw new Error(job.error || "The job failed.");
+        if (Date.now() > deadline) {
+          throw new Error(
+            "Still running on the server. Leaving this page will not stop it — come back to see the result."
+          );
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 2500));
       }
+      await reloadPage();
+      await load();
+      await onChanged();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
     }
+  };
 
-    await reloadPage();
-    setRegenerateReport(
-      `${tally.narrative} section(s) summarised` +
-        (tally.skipped ? `, ${tally.skipped} kept as edited` : "") +
-        (tally.gap ? `, ${tally.gap} with no evidence` : "") +
-        (tally.evidence ? `, ${tally.evidence} left as facts (model unavailable)` : "") +
-        (tally.failed ? `, ${tally.failed} failed` : "") +
-        "."
-    );
-    setBusy(false);
+  /**
+   * Regenerate every draft card whose evidence has changed, as one job.
+   *
+   * The per-card button fixes one card; this fixes the set, which is the state a
+   * curator is in after ingesting a batch: dozens of cards, all now incomplete in
+   * the same way.
+   */
+  const refreshAllCards = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    setRegenerateReport("Starting…");
+    try {
+      const started = await kbPost<{ job_id: string }>(
+        `/instances/${instance.id}/cards/refresh?background=true`
+      );
+      const deadline = Date.now() + 2 * 60 * 60 * 1000;
+      for (;;) {
+        const { job } = await kbGet<{ job: any }>(
+          `/instances/${instance.id}/jobs/${started.job_id}`
+        );
+        if (job.stage) setRegenerateReport(`${job.stage}…`);
+        if (job.status === "complete") {
+          const detail = job.detail || {};
+          setRegenerateReport(
+            `Regenerated ${detail.refreshed ?? 0} card(s)` +
+              (detail.needs_review ? `; ${detail.needs_review} approved card(s) need review` : "") +
+              (detail.deferred ? `; ${detail.deferred} left for a later run` : "") +
+              "."
+          );
+          break;
+        }
+        if (job.status === "failed") throw new Error(job.error || "The job failed.");
+        if (Date.now() > deadline) {
+          setRegenerateReport("Still running on the server — reload to see the progress.");
+          break;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 2500));
+      }
+      await load({ silent: true });
+      await onChanged();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const approve = async () => {
@@ -578,6 +657,34 @@ export default function WikiPanel({
                   <i className="fa-solid fa-angles-right" aria-hidden="true" /> Show cards ({pages.length})
                 </button>
                 {page && <span className="ds-field__hint">{page.title}</span>}
+              </div>
+            )}
+
+            {/* Cards whose evidence has grown since they were built. Drafts can be
+                refreshed in one go; approved cards are named, not rewritten —
+                silently replacing text under an approval voids it. */}
+            {staleness && staleness.stale > 0 && (
+              <div className="ds-alert ds-alert--info" role="status" style={{ marginBottom: "var(--space-2)" }}>
+                <p className="ds-alert__body">
+                  <strong>{staleness.stale}</strong> card(s) predate the documents that now inform them.{" "}
+                  {staleness.refreshable > 0
+                    ? `${staleness.refreshable} draft(s) can be regenerated now.`
+                    : "No drafts — the rest are approved."}
+                  {staleness.needs_review > 0
+                    ? ` ${staleness.needs_review} approved card(s) need a curator's review.`
+                    : ""}
+                </p>
+                {staleness.refreshable > 0 && (
+                  <button
+                    type="button"
+                    className="ds-btn ds-btn--brand ds-btn--sm"
+                    style={{ marginTop: "var(--space-1)" }}
+                    onClick={refreshAllCards}
+                    disabled={busy}
+                  >
+                    <i className="fa-solid fa-rotate" aria-hidden="true" /> Regenerate {staleness.refreshable} out-of-date card(s)
+                  </button>
+                )}
               </div>
             )}
             {!page ? (
