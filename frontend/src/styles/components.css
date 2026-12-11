@@ -657,3 +657,84 @@ th[aria-sort="ascending"] .ds-sort,
 th[aria-sort="descending"] .ds-sort { font-weight: 700; }
 th[aria-sort="ascending"] .ds-sort__caret,
 th[aria-sort="descending"] .ds-sort__caret { opacity: 1; }
+
+/* ---- Rendered Markdown -------------------------------------------------- */
+/* Extracted content is Markdown, so it must look like the document it came
+   from: heading levels are the outline, a list is a list, a table is a table.
+   Without these rules the block is unstyled prose and the structure the
+   converter worked to recover is invisible again. */
+.ds-markdown {
+  max-height: 32rem;
+  overflow: auto;
+  padding: var(--space-2) var(--space-3);
+  border: var(--border-width) solid var(--color-border);
+  background: var(--color-surface);
+  font-size: var(--text-body);
+  line-height: var(--line-height-relaxed, 1.6);
+}
+.ds-markdown > *:first-child { margin-top: 0; }
+.ds-markdown > *:last-child { margin-bottom: 0; }
+.ds-markdown h1, .ds-markdown h2, .ds-markdown h3,
+.ds-markdown h4, .ds-markdown h5, .ds-markdown h6 {
+  margin: var(--space-4) 0 var(--space-2);
+  line-height: 1.25;
+}
+.ds-markdown h1 { font-size: var(--text-h3); }
+.ds-markdown h2 { font-size: var(--text-h4); }
+.ds-markdown h3 { font-size: var(--text-lead); }
+.ds-markdown h4, .ds-markdown h5, .ds-markdown h6 { font-size: var(--text-body); }
+.ds-markdown p { margin: 0 0 var(--space-2); }
+.ds-markdown ul, .ds-markdown ol { margin: 0 0 var(--space-2); padding-left: 1.4rem; }
+.ds-markdown ul { list-style: disc; }
+.ds-markdown ol { list-style: decimal; }
+.ds-markdown li { margin-bottom: 0.25rem; }
+.ds-markdown table {
+  width: 100%;
+  margin: 0 0 var(--space-2);
+  border-collapse: collapse;
+  font-size: var(--text-caption);
+}
+.ds-markdown th, .ds-markdown td {
+  border: var(--border-width) solid var(--color-border);
+  padding: 0.35rem 0.5rem;
+  text-align: left;
+  vertical-align: top;
+}
+.ds-markdown th { background: var(--color-surface-raised); font-weight: 600; }
+.ds-markdown blockquote {
+  margin: 0 0 var(--space-2);
+  padding-left: var(--space-3);
+  border-left: 3px solid var(--color-border-strong);
+  color: var(--color-text-secondary);
+}
+.ds-markdown code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9em;
+  background: var(--color-surface-raised);
+  padding: 0.1em 0.3em;
+}
+.ds-markdown pre {
+  overflow: auto;
+  padding: var(--space-2);
+  background: var(--color-surface-raised);
+  border: var(--border-width) solid var(--color-border);
+}
+.ds-markdown pre code { background: none; padding: 0; }
+.ds-markdown a { color: var(--color-brand); text-decoration: underline; }
+.ds-markdown hr { border: 0; border-top: var(--border-width) solid var(--color-border); margin: var(--space-3) 0; }
+
+/* Metadata list: a two-column definition table that wraps on narrow screens. */
+.ds-meta {
+  display: grid;
+  grid-template-columns: minmax(10rem, max-content) 1fr;
+  gap: 0.35rem var(--space-3);
+  margin: 0;
+  font-size: var(--text-caption);
+}
+.ds-meta dt { color: var(--color-text-secondary); margin: 0; }
+.ds-meta dd { margin: 0; overflow-wrap: anywhere; }
+.ds-meta dd code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.95em; }
+@media (max-width: 639px) {
+  .ds-meta { grid-template-columns: 1fr; gap: 0 0; }
+  .ds-meta dt { margin-top: var(--space-1); }
+}

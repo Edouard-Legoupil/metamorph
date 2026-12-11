@@ -1225,18 +1225,15 @@ def get_document(
     document_id: str,
     api_key: str = Depends(get_api_key),
 ) -> Dict[str, Any]:
+    """One document, its Markdown body, and every metadata field held for it.
+
+    ``metadata`` carries two groups — what was received (inherited) and what the
+    pipeline derived (created) — plus the reference links and the graph facts, so
+    the preview can show everything a curator needs to judge the document instead
+    of a snippet and three badges.
+    """
     with instance_session(instance_id) as (local, db):
-        row = (
-            db.query(service.KBRegistryDocument)
-            .filter(
-                service.KBRegistryDocument.instance_id == local.id,
-                service.KBRegistryDocument.id == document_id,
-            )
-            .first()
-        )
-        if row is None:
-            raise HTTPException(status_code=404, detail="Document not found")
-        return {"document": row.as_dict(include_content=True)}
+        return _call(service.document_detail, db, local.id, document_id)
 
 
 @router.patch("/instances/{instance_id}/documents/{document_id}")

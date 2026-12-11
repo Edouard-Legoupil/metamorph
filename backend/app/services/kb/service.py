@@ -2409,6 +2409,240 @@ def list_document_ids(
     return {"ids": ids, "total": len(ids)}
 
 
+def document_detail(db: Session, instance_id: str, document_id: str) -> Dict[str, Any]:
+    """One document with every piece of metadata the pipeline holds for it.
+
+    The preview showed a snippet and a handful of badges. A curator deciding
+    whether to trust a document needs the rest, and it was all already stored —
+    split between columns, `crawl_metadata`, the graph and the chunk table. Two
+    groups, because they answer different questions:
+
+    * **inherited** — what we received: where it came from, what it is, when it was
+      published and discovered, how it was converted.
+    * **created** — what we derived from it: chunks, embeddings, section types,
+      extraction version, the facts written to the graph.
+
+    Every value is read, never inferred. A key that was never recorded is absent
+    rather than shown as zero, because "0 chunks" and "chunks never counted" are
+    different facts and the second one is a bug.
+    """
+    row = (
+        db.query(KBRegistryDocument)
+        .filter(
+            KBRegistryDocument.instance_id == instance_id,
+            KBRegistryDocument.id == document_id,
+        )
+        .first()
+    )
+    if row is None:
+        raise KeyError("Document not found")
+
+    meta = row.crawl_metadata or {}
+    site = db.get(KBReferenceSite, row.site_id) if row.site_id else None
+
+    links = (
+        db.query(KBDocumentSource, KBReferenceSite)
+        .outerjoin(KBReferenceSite, KBReferenceSite.id == KBDocumentSource.site_id)
+        .filter(
+            KBDocumentSource.instance_id == instance_id,
+            KBDocumentSource.document_id == row.id,
+        )
+        .all()
+    )
+    sources = [
+        {
+            "site_id": link.site_id,
+            "site_name": site_row.name if site_row else None,
+            "url": link.url,
+            "first_seen_at": iso(link.first_seen_at),
+            "last_seen_at": iso(link.last_seen_at),
+            "reference_kind": reference_kind(site_row.url) if site_row else None,
+        }
+        for link, site_row in links
+    ]
+
+    # What this document put into the graph. Provenance on the entity records the
+    # document it came from, so this is exact rather than a guess from the text.
+    # One query over (id, type, provenance), filtered in Python: reading each
+    # entity individually would be one round-trip per node in the graph.
+    graph_entities = [
+        (entity_id, entity_type)
+        for entity_id, entity_type, provenance in db.query(
+            KBEntity.id, KBEntity.entity_type, KBEntity.provenance
+        ).filter(
+            KBEntity.instance_id == instance_id,
+            KBEntity.status != "rejected",
+        )
+        if row.id in ((provenance or {}).get("documents") or [])
+    ]
+    extraction = meta.get("extraction") or {}
+    extraction_stats = extraction.get("stats") or {}
+
+    def inherited(key: str, label: str, value: Any, **extra: Any) -> Dict[str, Any]:
+        return {"key": key, "label": label, "value": value, "group": "inherited", **extra}
+
+    def created(key: str, label: str, value: Any, **extra: Any) -> Dict[str, Any]:
+        return {"key": key, "label": label, "value": value, "group": "created", **extra}
+
+    fields: List[Dict[str, Any]] = []
+
+    # -- inherited ------------------------------------------------------
+    fields.append(inherited("title", "Title", row.title))
+    fields.append(
+        inherited(
+            "canonical_url",
+            "Source location",
+            row.canonical_url,
+            link=row.canonical_url if str(row.canonical_url).startswith(("http",)) else None,
+        )
+    )
+    if meta.get("original_filename"):
+        fields.append(inherited("original_filename", "Original filename", meta["original_filename"]))
+    fields.append(inherited("content_type", "Content type", row.content_type))
+    fields.append(inherited("language", "Language", meta.get("language")))
+    fields.append(inherited("publication_date", "Publication date", iso(row.publication_date)))
+    fields.append(inherited("discovered_at", "Discovered", iso(row.discovered_at)))
+    fields.append(inherited("validated_at", "Validated", iso(row.validated_at)))
+    fields.append(inherited("ingested_at", "Ingested", iso(row.ingested_at)))
+    fields.append(inherited("status", "Status", row.status))
+    fields.append(inherited("version", "Content version", row.version))
+    fields.append(
+        inherited(
+            "sources",
+            "Reference(s)",
+            ", ".join(item["site_name"] or "no source" for item in sources) or None,
+            detail=sources,
+        )
+    )
+    fields.append(inherited("content_hash", "Content hash", row.content_hash, mono=True))
+    if meta.get("bytes") is not None:
+        fields.append(
+            inherited(
+                "bytes",
+                "File size",
+                meta["bytes"],
+                detail="bytes" if meta.get("bytes") else None,
+            )
+        )
+    if meta.get("text_bytes") is not None:
+        fields.append(inherited("text_bytes", "Extracted text", meta["text_bytes"], detail="bytes"))
+    if meta.get("http_status") is not None:
+        fields.append(inherited("http_status", "HTTP status", meta["http_status"]))
+    if meta.get("fetched_at"):
+        fields.append(inherited("fetched_at", "Fetched", meta["fetched_at"]))
+    if meta.get("kind"):
+        fields.append(inherited("kind", "Received as", meta["kind"]))
+    if meta.get("parser_used"):
+        fields.append(
+            inherited(
+                "parser_used",
+                "Converter",
+                meta["parser_used"],
+                detail="which extractor produced the Markdown above",
+            )
+        )
+    if meta.get("uploaded_by"):
+        fields.append(inherited("uploaded_by", "Uploaded by", meta["uploaded_by"]))
+    if meta.get("extraction_note"):
+        fields.append(inherited("extraction_note", "Converter note", meta["extraction_note"]))
+    if meta.get("canonical_ignored"):
+        fields.append(
+            inherited(
+                "canonical_ignored",
+                "Declared canonical ignored",
+                meta["canonical_ignored"],
+                detail="a canonical pointing off this site is not trusted",
+            )
+        )
+    if meta.get("depth") is not None:
+        fields.append(inherited("depth", "Crawl depth", meta["depth"]))
+    if row.rejection_reason:
+        fields.append(inherited("rejection_reason", "Rejection reason", row.rejection_reason))
+
+    # -- created --------------------------------------------------------
+    fields.append(created("extraction_state", "Extraction state", row.extraction_state))
+    fields.append(created("extraction_version", "Extraction version", row.extraction_version))
+    if row.extraction_error:
+        fields.append(created("extraction_error", "Extraction error", row.extraction_error))
+    if meta.get("chunks") is not None:
+        fields.append(created("chunks", "Chunks", meta["chunks"]))
+    if meta.get("embedded") is not None:
+        fields.append(created("embedded", "Embedded chunks", meta["embedded"]))
+    if meta.get("chunk_tokens") is not None:
+        fields.append(created("chunk_tokens", "Chunk tokens", meta["chunk_tokens"]))
+    if meta.get("embedding_errors"):
+        fields.append(
+            created(
+                "embedding_errors",
+                "Embedding errors",
+                len(meta["embedding_errors"]),
+                detail=meta["embedding_errors"][:3],
+            )
+        )
+    if meta.get("sections"):
+        fields.append(
+            created(
+                "sections",
+                "Section types",
+                ", ".join(f"{name} ×{count}" for name, count in sorted(meta["sections"].items())),
+                detail="how each chunk was classified for filtering and card sections",
+            )
+        )
+    if meta.get("footnotes_inlined") is not None:
+        fields.append(created("footnotes_inlined", "Footnotes attached", meta["footnotes_inlined"]))
+    if extraction:
+        fields.append(created("extraction_method", "Extraction method", extraction.get("method")))
+        fields.append(
+            created(
+                "ontology_version",
+                "Ontology version used",
+                extraction.get("ontology_version") or meta.get("ontology_version"),
+            )
+        )
+        fields.append(created("entities", "Entities extracted", extraction_stats.get("entities")))
+        fields.append(created("triples", "Triples extracted", extraction_stats.get("triples")))
+        fields.append(
+            created("properties_extracted", "Property facts", extraction_stats.get("properties"))
+        )
+        if extraction_stats.get("unmapped"):
+            fields.append(
+                created(
+                    "unmapped",
+                    "Unmapped signals",
+                    extraction_stats["unmapped"],
+                    detail="facts the ontology has no type for; they feed the refinement queue",
+                )
+            )
+        if extraction.get("degraded"):
+            fields.append(created("degraded", "Extraction degraded", extraction["degraded"]))
+    if meta.get("indexed") is not None:
+        fields.append(created("indexed", "Written to the graph", bool(meta["indexed"])))
+    if meta.get("ingested_hash"):
+        fields.append(
+            created(
+                "ingested_hash",
+                "Hash at ingestion",
+                meta["ingested_hash"],
+                mono=True,
+                detail="compared next time to decide whether re-embedding could change anything",
+            )
+        )
+
+    return {
+        "document": row.as_dict(include_content=True),
+        "metadata": {
+            "inherited": [item for item in fields if item["group"] == "inherited"],
+            "created": [item for item in fields if item["group"] == "created"],
+            "sources": sources,
+            "site": site.name if site else None,
+            "graph": {
+                "entities_in_graph": len(graph_entities),
+                "entity_types": sorted({entity_type for _id, entity_type in graph_entities}),
+            },
+        },
+    }
+
+
 def list_documents_page(
     db: Session,
     instance_id: str,

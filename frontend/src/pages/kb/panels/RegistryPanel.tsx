@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import Markdown from "markdown-to-jsx";
 import { kbDelete, kbGet, kbPatch, kbPost, kbUploadWithProgress, statusTone, shortHash, formatDate } from "../kbApi";
 import { initialDirection, sortRows, typeLabel, type SortKey } from "../candidates";
 import type { KBInstance } from "../WorkspacePage";
@@ -121,6 +122,19 @@ const OUTCOME_LABEL: Record<string, { text: string; tone: string; hint: string }
 
 const STATUS_FILTERS = ["all", "candidate", "validated", "ingested", "rejected", "stale", "failed"];
 
+interface MetadataField {
+  key: string;
+  label: string;
+  value: unknown;
+  group: "inherited" | "created";
+  /** A value that is already a URL and should render as a link. */
+  link?: string | null;
+  /** Render in a monospace face — hashes and identifiers. */
+  mono?: boolean;
+  /** A short explanation of what the field means or where it came from. */
+  detail?: unknown;
+}
+
 export default function RegistryPanel({
   instance,
   onChanged,
@@ -176,6 +190,28 @@ export default function RegistryPanel({
   const [reason, setReason] = useState("");
   const [openDoc, setOpenDoc] = useState<string | null>(null);
   const [openContent, setOpenContent] = useState<Record<string, Document & { content_text?: string }>>({});
+  // Metadata for the open document: what was received and what the pipeline
+  // derived, fetched with the content rather than assembled from the list row,
+  // which carries only the summary fields.
+  const [openMeta, setOpenMeta] = useState<
+    Record<
+      string,
+      {
+        inherited: MetadataField[];
+        created: MetadataField[];
+        sources: Array<{
+          site_id: string | null;
+          site_name: string | null;
+          url: string | null;
+          first_seen_at?: string | null;
+          last_seen_at?: string | null;
+          reference_kind?: string | null;
+        }>;
+        site: string | null;
+        graph: { entities_in_graph: number; entity_types: string[] };
+      }
+    >
+  >({});
   const [siteForm, setSiteForm] = useState({
     name: "", url: "", discovery_mode: "one_shot", schedule: "", patterns: "", scope_depth: 2,
     document_hosts: "",
@@ -738,10 +774,27 @@ export default function RegistryPanel({
     setOpenDoc(doc.id);
     if (!openContent[doc.id]) {
       try {
-        const data = await kbGet<{ document: Document & { content_text?: string } }>(
-          `/instances/${instance.id}/documents/${doc.id}`
-        );
+        const data = await kbGet<{
+          document: Document & { content_text?: string };
+          metadata: {
+            inherited: MetadataField[];
+            created: MetadataField[];
+            sources: Array<{
+              site_id: string | null;
+              site_name: string | null;
+              url: string | null;
+              first_seen_at?: string | null;
+              last_seen_at?: string | null;
+              reference_kind?: string | null;
+            }>;
+            site: string | null;
+            graph: { entities_in_graph: number; entity_types: string[] };
+          };
+        }>(`/instances/${instance.id}/documents/${doc.id}`);
         setOpenContent((prev) => ({ ...prev, [doc.id]: data.document }));
+        if (data.metadata) {
+          setOpenMeta((prev) => ({ ...prev, [doc.id]: data.metadata }));
+        }
       } catch (err: any) {
         setError(err.message);
       }
@@ -1872,35 +1925,115 @@ export default function RegistryPanel({
                             {doc.status === "rejected" && doc.rejection_reason && (
                               <p className="ds-field__hint">Rejection reason: {doc.rejection_reason}</p>
                             )}
-                            {doc.crawl_metadata?.indexed && <span className="ds-badge ds-badge--success">indexed</span>}{" "}
-                            {doc.crawl_metadata?.chunks != null && <span className="ds-badge">{doc.crawl_metadata.chunks} chunks</span>}{" "}
-                            {doc.crawl_metadata?.embedded != null && <span className="ds-badge">{doc.crawl_metadata.embedded} embedded</span>}
-                            {(doc.sources?.length ?? 0) > 0 && (
-                              <div className="ds-field__hint" style={{ marginTop: "var(--space-2)" }}>
-                                <strong>Sources:</strong>{" "}
-                                {doc.sources!.map((src, index) => (
-                                  <span key={`${src.site_id ?? "none"}-${index}`}>
-                                    {index > 0 && " · "}
-                                    {src.site_name || "no source"}
-                                    {src.url && src.url !== doc.canonical_url ? ` (${src.url})` : ""}
-                                  </span>
-                                ))}
+
+                            {/* Every metadata field held for this document,
+                                grouped by what we received and what we derived.
+                                Both were already stored; neither was shown. */}
+                            {openMeta[doc.id] && (
+                              <div style={{ marginTop: "var(--space-3)" }}>
+                                {(
+                                  [
+                                    ["inherited", "Inherited from the source"],
+                                    ["created", "Created by the pipeline"],
+                                  ] as Array<["inherited" | "created", string]>
+                                ).map(([group, heading]) => {
+                                  const fields = openMeta[doc.id][group] || [];
+                                  if (fields.length === 0) return null;
+                                  return (
+                                    <section key={group} style={{ marginBottom: "var(--space-3)" }}>
+                                      <h4 style={{ margin: "0 0 var(--space-1)", fontSize: "var(--text-caption)" }}>
+                                        {heading}
+                                      </h4>
+                                      <dl className="ds-meta">
+                                        {fields.map((field) => (
+                                          <React.Fragment key={field.key}>
+                                            <dt title={typeof field.detail === "string" ? field.detail : undefined}>
+                                              {field.label}
+                                            </dt>
+                                            <dd>
+                                              {field.value === null || field.value === undefined || field.value === "" ? (
+                                                <span className="ds-field__hint">not recorded</span>
+                                              ) : field.link ? (
+                                                <a href={field.link} target="_blank" rel="noreferrer">
+                                                  {String(field.value)}
+                                                </a>
+                                              ) : typeof field.value === "boolean" ? (
+                                                <span className={`ds-badge ${field.value ? "ds-badge--success" : "ds-badge--warning"}`}>
+                                                  {field.value ? "yes" : "no"}
+                                                </span>
+                                              ) : field.mono ? (
+                                                <code title={String(field.value)}>{String(field.value).slice(0, 24)}…</code>
+                                              ) : (
+                                                String(field.value)
+                                              )}
+                                              {typeof field.detail === "string" && (
+                                                <div className="ds-field__hint">{field.detail}</div>
+                                              )}
+                                            </dd>
+                                          </React.Fragment>
+                                        ))}
+                                      </dl>
+                                    </section>
+                                  );
+                                })}
+
+                                {openMeta[doc.id].graph.entities_in_graph > 0 && (
+                                  <p className="ds-field__hint" style={{ marginBottom: "var(--space-2)" }}>
+                                    <i className="fa-solid fa-diagram-project" aria-hidden="true" />{" "}
+                                    {openMeta[doc.id].graph.entities_in_graph} entity(s) in the graph come from this
+                                    document
+                                    {openMeta[doc.id].graph.entity_types.length > 0
+                                      ? ` (${openMeta[doc.id].graph.entity_types.slice(0, 8).join(", ")}` +
+                                        (openMeta[doc.id].graph.entity_types.length > 8 ? ", …)" : ")")
+                                      : ""}
+                                  </p>
+                                )}
+
+                                {(openMeta[doc.id].sources || []).length > 0 && (
+                                  <p className="ds-field__hint" style={{ marginBottom: 0 }}>
+                                    <strong>Reference(s):</strong>{" "}
+                                    {openMeta[doc.id].sources.map((src, index) => (
+                                      <span key={`${src.site_id ?? "none"}-${index}`}>
+                                        {index > 0 && " · "}
+                                        {src.site_name || "no source"}
+                                        {src.reference_kind ? ` (${src.reference_kind})` : ""}
+                                        {src.url && src.url !== doc.canonical_url ? ` — ${src.url}` : ""}
+                                      </span>
+                                    ))}
+                                  </p>
+                                )}
                               </div>
                             )}
+
                             {doc.crawl_metadata?.diff && (
                               <details style={{ marginTop: "var(--space-2)" }}>
                                 <summary style={{ cursor: "pointer" }}>Diff against the previous version</summary>
                                 <pre style={{ whiteSpace: "pre-wrap", fontSize: "var(--text-caption)" }}>{doc.crawl_metadata.diff}</pre>
                               </details>
                             )}
-                            {openContent[doc.id]?.content_text && editingContent?.docId !== doc.id && (
-                              <details style={{ marginTop: "var(--space-2)" }}>
-                                <summary style={{ cursor: "pointer" }}>Extracted content</summary>
-                                <pre style={{ whiteSpace: "pre-wrap", maxHeight: "16rem", overflow: "auto", fontSize: "var(--text-caption)" }}>
-                                  {openContent[doc.id].content_text}
-                                </pre>
-                              </details>
-                            )}
+                            {(() => {
+                              const opened = openContent[doc.id];
+                              if (!opened?.content_text || editingContent?.docId === doc.id) return null;
+                              const parser = opened.crawl_metadata?.parser_used;
+                              return (
+                                <details style={{ marginTop: "var(--space-2)" }}>
+                                  <summary style={{ cursor: "pointer" }}>
+                                    Extracted content{" "}
+                                    <span className="ds-field__hint">
+                                      Markdown, {opened.content_text.length.toLocaleString()} characters
+                                      {parser ? ` · converted by ${parser}` : ""}
+                                    </span>
+                                  </summary>
+                                  {/* Rendered, not a <pre>: the converter recovered
+                                      headings, lists and tables, and showing the
+                                      raw source put the reader back in front of
+                                      the wall of text this replaced. */}
+                                  <div className="ds-markdown" style={{ marginTop: "var(--space-2)" }}>
+                                    <Markdown>{opened.content_text}</Markdown>
+                                  </div>
+                                </details>
+                              );
+                            })()}
 
                             <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap", marginTop: "var(--space-2)" }}>
                               {editingContent?.docId === doc.id ? (
