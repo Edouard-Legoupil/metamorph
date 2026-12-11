@@ -2448,13 +2448,53 @@ def upgrade_from_original(
     if not markdown.strip():
         return {"document_id": document.id, "upgraded": False, "reason": "no text recovered"}
 
-    previous_text = document.content_text or ""
-    previous_length = len(previous_text)
+    outcome = _replace_document_text(
+        db,
+        instance,
+        document,
+        markdown,
+        parser_used=parser_used,
+        note=note,
+        filename=filename,
+        byte_count=len(data),
+        stored_name=stored_name,
+        actor=actor,
+    )
+    if not outcome.get("upgraded"):
+        return outcome
+    return {**outcome, "ingestion": outcome.pop("_ingestion", None)}
+
+
+def _replace_document_text(
+    db: Session,
+    instance: KBInstance,
+    document: "KBRegistryDocument",
+    markdown: str,
+    *,
+    parser_used: str,
+    note: Optional[str],
+    filename: Optional[str],
+    byte_count: Optional[int],
+    stored_name: Optional[str],
+    actor: str,
+    source: str = "original",
+) -> Dict[str, Any]:
+    """Swap a document's text for a better conversion and re-ingest it.
+
+    The one place that knows how to update a document in place, shared by the two
+    ways a better conversion can arrive: the original file (a re-upload) and a
+    re-fetch of its source URL.
+
+    The document keeps its id, its sources and its place in the registry. Only the
+    derived state is replaced — text, hash, chunks, embeddings, extraction —
+    because what changed is our ability to read the bytes, not the bytes.
+    """
+    previous_length = len(document.content_text or "")
     new_hash = content_hash(markdown)
     if new_hash != document.content_hash:
-        # The hash is defined as the hash of the stored text, so it moves with it.
-        # A collision here would mean another document already holds this exact
-        # text — the same document by definition — and it must not be overwritten.
+        # The hash is the hash of the stored text, so it moves with it. A clash
+        # means another document already holds this exact text — the same document
+        # by definition — and it must not be overwritten.
         clash = (
             db.query(KBRegistryDocument.id)
             .filter(
@@ -2476,17 +2516,20 @@ def upgrade_from_original(
         {
             "parser_used": parser_used,
             "extraction_note": note,
-            "original_filename": metadata.get("original_filename") or filename,
-            "link_text": metadata.get("link_text") or filename,
-            "bytes": len(data),
-            "text_bytes": len(markdown),
+            "reconverted": True,
+            "reconverted_from": source,
+            "previous_text_bytes": previous_length,
             # Cleared so `ingest_document` does not see "content unchanged" and
             # skip the work: the content genuinely changed.
             "ingested_hash": None,
-            "reconverted": True,
-            "previous_text_bytes": previous_length,
         }
     )
+    if filename:
+        metadata["original_filename"] = metadata.get("original_filename") or filename
+        metadata["link_text"] = metadata.get("link_text") or filename
+    if byte_count is not None:
+        metadata["bytes"] = byte_count
+    metadata["text_bytes"] = len(markdown)
     if stored_name:
         metadata["originals_path"] = stored_name
 
@@ -2495,7 +2538,13 @@ def upgrade_from_original(
     document.crawl_metadata = metadata
     db.flush()
 
-    outcome = ingest_document(db, instance, document, actor=actor)
+    # Only a document that is in the knowledge base gets chunked and embedded. A
+    # candidate has not been validated yet, and embedding it here would put an
+    # unapproved document into search — the one decision validation exists to
+    # make. Its text is improved now and ingested when a curator accepts it.
+    ingestion: Optional[Dict[str, Any]] = None
+    if document.status in {"ingested", "validated", "stale"}:
+        ingestion = ingest_document(db, instance, document, actor=actor)
     _audit(
         db,
         instance.id,
@@ -2505,6 +2554,7 @@ def upgrade_from_original(
         target_id=document.id,
         detail={
             "parser_used": parser_used,
+            "source": source,
             "previous_text_bytes": previous_length,
             "text_bytes": len(markdown),
         },
@@ -2516,8 +2566,88 @@ def upgrade_from_original(
         "parser_used": parser_used,
         "previous_text_bytes": previous_length,
         "text_bytes": len(markdown),
-        "ingestion": outcome,
+        "reingested": ingestion is not None,
+        "_ingestion": ingestion,
     }
+
+
+def reconvert_from_source(
+    db: Session, instance: KBInstance, document: "KBRegistryDocument", *, actor: str = ACTOR_DEFAULT
+) -> Dict[str, Any]:
+    """Re-fetch a crawled document from its URL and re-convert it.
+
+    The counterpart of `upgrade_from_original` for documents that came from the
+    web: their "original" is a URL, and it can be fetched again — through the
+    outbound policy, robots.txt, the site's crawl profile and its crawl-delay, not
+    a bare GET.
+
+    Refuses uploads, whose source is not addressable, and documents whose URL is
+    not http(s). Reports a robots denial rather than working around it.
+    """
+    from app.services.kb import discovery
+
+    url = (document.canonical_url or "").strip()
+    if not url.startswith(("http://", "https://")):
+        return {
+            "document_id": document.id,
+            "upgraded": False,
+            "reason": "this document has no fetchable source URL",
+        }
+
+    site = db.get(KBReferenceSite, document.site_id) if document.site_id else None
+    fetched = discovery.refetch_document(
+        url,
+        profile=getattr(site, "crawl_profile", None),
+        # The Accept header must match the URL's actual kind. A crawler asks for a
+        # document with `Accept: application/pdf`; asking that of a page is a
+        # header no browser sends on navigation, and some CDNs answer it with
+        # something that converts to nothing.
+        expect_document=not (document.content_type or "").startswith("text/html"),
+        # The site's own Access credentials, or the deployment's: a protected site
+        # answers 403 without them, and re-reading a document we hold is not a
+        # reason to bypass the authentication the crawl had to present.
+        cf_access_client_id=getattr(site, "cf_access_client_id", None),
+        cf_access_client_secret=getattr(site, "cf_access_client_secret", None),
+        cf_token_url=getattr(site, "cf_token_url", None),
+    )
+    if "error" in fetched:
+        return {"document_id": document.id, "upgraded": False, "error": fetched["error"]}
+
+    from app.services.kb import markdown as markdown_lib
+
+    filename = url.rsplit("/", 1)[-1] or document.title
+    markdown, parser_used, note = markdown_lib.to_markdown(
+        fetched["content"], fetched.get("content_type", ""), filename
+    )
+    if not markdown.strip() and "pdf" in (fetched.get("content_type") or "").lower():
+        # A scanned PDF has no text layer. The old pipeline recovered those with
+        # tesseract, so a document that had text before must not come back empty:
+        # OCR is the last step of the ingestion cascade, and re-conversion has to
+        # walk the same one.
+        ocr_text, ocr_note = discovery.ocr_pdf(fetched["content"])
+        if ocr_text:
+            markdown = discovery.plain_text_to_markdown(ocr_text)
+            parser_used = "ocr"
+            note = ocr_note
+    if not markdown.strip():
+        return {"document_id": document.id, "upgraded": False, "reason": "no text recovered"}
+
+    outcome = _replace_document_text(
+        db,
+        instance,
+        document,
+        markdown,
+        parser_used=parser_used,
+        note=note,
+        filename=None,
+        byte_count=len(fetched["content"]),
+        stored_name=None,
+        actor=actor,
+        source="refetch",
+    )
+    if not outcome.get("upgraded"):
+        return outcome
+    return {**outcome, "ingestion": outcome.pop("_ingestion", None)}
 
 
 def document_original_link(instance_id: str, document: "KBRegistryDocument") -> Dict[str, Any]:

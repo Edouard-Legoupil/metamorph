@@ -395,3 +395,67 @@ def test_reconversion_replaces_flat_text_with_markdown(instance_env, tmp_path, m
         assert service.needs_reconversion(upgraded_doc) is False
         # And it is genuinely re-ingested, not just re-texted.
         assert upgraded_doc.status == "ingested"
+
+
+def test_a_feed_is_converted_rather_than_dropped():
+    """`application/rss+xml` had no converter, so every feed stayed flat.
+
+    A site's RSS index is ingested as a document by design — it is how the
+    crawler mines a site's own publication list — and it is neither `text/*` nor a
+    PDF, so it matched no branch and returned empty. 22 documents in the live
+    registry were in that state.
+    """
+    feed = b"""<?xml version="1.0" encoding="utf-8"?>
+    <rss version="2.0"><channel>
+      <title>ReliefWeb - Disasters</title>
+      <description>Latest disaster updates</description>
+      <item><title>Floods in Niger</title><link>https://example.org/1</link></item>
+    </channel></rss>"""
+    out, parser, note = md.to_markdown(feed, "application/rss+xml", "disasters.xml")
+    assert parser == "text"
+    assert note is None
+    assert "ReliefWeb - Disasters" in out
+    assert "Floods in Niger" in out
+
+
+def test_needs_reconversion_is_about_the_recorded_converter(instance_env):
+    """The condition is "no parser was recorded", not "the text looks flat".
+
+    Every document ingested before the Markdown converters has no `parser_used`.
+    Testing the text instead would also match a genuinely short document, and
+    would re-fetch documents that were always fine.
+    """
+    instance, instance_session = instance_env
+    from app.services.kb import service
+
+    with instance_session(instance.id) as (local, db):
+        legacy = service.upsert_candidate(
+            db,
+            local,
+            None,
+            {
+                "title": "Legacy",
+                "canonical_url": "upload:shape/legacy.html",
+                "content_type": "text/html",
+                "content_text": "One flat line of old text.",
+                "status": "candidate",
+            },
+            actor="test",
+        )
+        modern = service.upsert_candidate(
+            db,
+            local,
+            None,
+            {
+                "title": "Modern",
+                "canonical_url": "upload:shape/modern.html",
+                "content_type": "text/html",
+                "content_text": "# Heading\n\nBody.",
+                "status": "candidate",
+                "crawl_metadata": {"parser_used": "html"},
+            },
+            actor="test",
+        )
+        db.commit()
+        assert service.needs_reconversion(legacy) is True
+        assert service.needs_reconversion(modern) is False

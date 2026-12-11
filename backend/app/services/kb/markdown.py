@@ -336,6 +336,35 @@ _HEADING_RATIO = 1.12
 MAX_PAGES = 400
 
 
+def pdf_to_markdown_pypdf2(content: bytes) -> Tuple[str, Optional[str]]:
+    """Fallback PDF conversion using PyPDF2, which reads some files pdfminer cannot.
+
+    Not redundancy: on a real 51 MB EU report pdfminer finds no text layer — its
+    font descriptors break its decoder — while PyPDF2 extracts 270 KB of text from
+    the same bytes. Structure is lost here (PyPDF2 exposes no font size), so this
+    runs only when the structure-aware converter produced nothing, and the parser
+    name says which one ran so the difference stays visible.
+    """
+    try:
+        import PyPDF2
+    except Exception as exc:  # pragma: no cover
+        return "", f"PyPDF2 unavailable: {type(exc).__name__}"
+    try:
+        reader = PyPDF2.PdfReader(io.BytesIO(content))
+        pages: List[str] = []
+        for page in reader.pages[:MAX_PAGES]:
+            try:
+                pages.append(page.extract_text() or "")
+            except Exception:
+                continue
+    except Exception as exc:
+        return "", f"PyPDF2 could not open the file: {type(exc).__name__}"
+    text = "\n".join(pages).strip()
+    if not text:
+        return "", "PyPDF2 found no text either"
+    return _text_to_markdown(text), None
+
+
 def pdf_to_markdown(content: bytes) -> Tuple[str, Optional[str]]:
     """PDF → Markdown, inferring headings from font size and lists from glyphs.
 
@@ -571,6 +600,19 @@ def to_markdown(
     is_markdown = lower.endswith((".md", ".markdown"))
     is_csv = "csv" in kind or lower.endswith(('.csv', '.tsv'))
     is_plain = kind.startswith("text/") or lower.endswith((".txt",))
+    # Feeds and structured data: a site's RSS/Atom index is ingested as a document
+    # by design (it is how the crawler mines a site's own publication list), and
+    # `application/rss+xml` is neither `text/*` nor a PDF, so it had no converter
+    # at all and every such document stayed flat. The XML is rendered as text
+    # rather than parsed into a model: what a curator needs from a feed entry is
+    # its title, link and date, and those are legible in the source.
+    is_xml_like = kind in {
+        "application/rss+xml",
+        "application/atom+xml",
+        "application/xml",
+        "text/xml",
+        "application/json",
+    }
 
     if is_markdown:
         return content.decode("utf-8", errors="replace"), "markdown", None
@@ -590,17 +632,30 @@ def to_markdown(
         markdown, note = pdf_to_markdown(content)
         if markdown:
             return markdown, "pdf", note
-        # No plain-text fallback: decoding a PDF's binary stream as text yields
-        # its internal syntax, which is worse than nothing — it reads as content
-        # and would be embedded and searched as if it were the document. The
-        # caller tries OCR, and reports the failure when that cannot run.
-        return "", "none", note or "no text could be extracted from the PDF"
+        # pdfminer gives font sizes, which is what makes headings possible, but it
+        # reads fewer files than PyPDF2 does. Losing a document entirely to gain
+        # structure on others is the wrong trade, so fall back before giving up.
+        fallback, fallback_note = pdf_to_markdown_pypdf2(content)
+        if fallback:
+            # Say what actually happened. The pdfminer note ("no text layer") is
+            # wrong here — the document has text, that converter just could not
+            # read it — and a curator who sees the wrong reason will look for a
+            # scan that is not there.
+            return fallback, "pdf-pypdf2-fallback", (
+                "structure-aware PDF conversion produced nothing; text recovered "
+                "without heading levels"
+            )
+        # No plain-text fallback beyond that: decoding a PDF's binary stream as
+        # text yields its internal syntax, which reads as content and would be
+        # embedded and searched as if it were the document. The caller tries OCR,
+        # and reports the failure when that cannot run.
+        return "", "none", fallback_note or note or "no text could be extracted from the PDF"
     if is_xlsx:
         markdown, note = xlsx_to_markdown(content, filename)
         if markdown:
             return markdown, "xlsx", note
         return "", "none", note or "the spreadsheet has no non-empty cells"
-    if is_plain or kind in {"application/json", "application/xml"}:
+    if is_plain or is_xml_like:
         text = content.decode("utf-8", errors="replace")
         return _text_to_markdown(text), "text", None
 

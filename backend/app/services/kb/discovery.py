@@ -275,7 +275,7 @@ def extract_binary_markdown(
     if is_pdf:
         ocr_text, ocr_note = ocr_pdf(content)
         if ocr_text:
-            return _plain_to_markdown(ocr_text)[:MAX_TEXT_CHARS], "ocr", ocr_note
+            return plain_text_to_markdown(ocr_text)[:MAX_TEXT_CHARS], "ocr", ocr_note
         return "", "none", f"PDF has no text layer and {ocr_note}"
     return "", "none", note or f"no extractor for {content_type or 'unknown type'}"
 
@@ -286,7 +286,7 @@ def extract_binary_text(content: bytes, content_type: str, url: str) -> Tuple[st
     return body, note
 
 
-def _plain_to_markdown(text: str) -> str:
+def plain_text_to_markdown(text: str) -> str:
     """OCR output is already line-broken prose; give it paragraph breaks."""
     from app.services.kb import markdown as markdown_lib
 
@@ -879,6 +879,71 @@ def extract_links(html: str, base_url: str, seed: str, patterns: Iterable[str]) 
 # ----------------------------------------------------------------------
 # robots.txt and sitemaps
 # ----------------------------------------------------------------------
+def refetch_document(
+    url: str,
+    *,
+    profile: Optional[str] = None,
+    crawl_delay_seconds: float = 0.0,
+    cf_access_client_id: Optional[str] = None,
+    cf_access_client_secret: Optional[str] = None,
+    cf_token_url: Optional[str] = None,
+    expect_document: bool = True,
+) -> Dict[str, Any]:
+    """Fetch one document again, through the same guards a crawl uses.
+
+    Not a bare ``httpx.get``. A re-fetch is still a request to someone else's
+    server, so it goes through the outbound policy (which refuses internal
+    addresses), robots.txt, the site's crawl profile, its crawl-delay, and its
+    Cloudflare Access credentials when the site is protected — without those a
+    protected site answers 403 exactly as it would during a crawl.
+
+    Returns ``{"content": bytes, "content_type": str, "status": int}`` on success,
+    or ``{"error": str}`` with a reason an operator can act on. A robots denial is
+    reported, never worked around: the file being ours to read yesterday does not
+    mean the site still permits it.
+    """
+    from app.services.kb import fetch_policy
+
+    target = document_access.resolve_document_url(url)
+    policy = fetch_policy.for_profile(profile, base_timeout=PAGE_TIMEOUT, base_workers=WORKERS)
+    headers, _auth_note = cloudflare_headers(
+        cf_access_client_id, cf_access_client_secret, cf_token_url
+    )
+    # `expect_document` decides the Accept header, and it must match what the URL
+    # actually is: asking for an HTML page with `Accept: application/pdf` is a
+    # header no browser sends on navigation, and a CDN that negotiates on Accept
+    # answers it with something other than the page — which then converts to
+    # nothing.
+    headers.update(policy.headers(document=expect_document))
+    headers["User-Agent"] = USER_AGENT
+
+    robots = load_robots(target, headers)
+    if not allowed_by_robots(robots, target):
+        return {"error": "robots.txt disallows this document"}
+
+    delay = max(BASE_INTERVAL, crawl_delay_seconds or 0.0, crawl_delay(robots) or 0.0)
+    if delay:
+        time.sleep(delay)
+
+    try:
+        with net_guard.GuardedClient(
+            timeout=policy.timeout, headers=headers, http2=policy.http2
+        ) as client:
+            response = client.get(target)
+    except net_guard.BlockedDestination as exc:
+        return {"error": f"refused by outbound policy: {exc}"[:200]}
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"[:200]}
+
+    if response.status_code >= 400:
+        return {"error": f"HTTP {response.status_code}"}
+    return {
+        "content": response.content or b"",
+        "content_type": _content_type(response, target),
+        "status": response.status_code,
+    }
+
+
 def load_robots(seed_url: str, headers: Dict[str, str]) -> Dict[str, Any]:
     """Fetch and parse robots.txt.
 
