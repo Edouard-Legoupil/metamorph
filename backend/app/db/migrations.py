@@ -464,6 +464,105 @@ MIGRATIONS: List[Migration] = [
             """,
         ),
     ),
+    Migration(
+        version="0020",
+        name="unique_reference_url",
+        scope="instance",
+        statements=(
+            # Merge duplicate references before the constraint can exist.
+            #
+            # Two concurrent uploads to the same source name both ran
+            # SELECT-then-INSERT, both missed, and both inserted: two "Shape"
+            # references over `upload:shape`, each holding a membership row for
+            # the same documents. The survivor is the oldest row; the duplicate's
+            # memberships are re-pointed to it, except where the survivor already
+            # has that document, in which case the redundant row is dropped rather
+            # than left to make the corpus count the same document twice.
+            """
+            WITH ranked AS (
+                SELECT id, instance_id, url,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY instance_id, url
+                           ORDER BY created_at NULLS LAST, id
+                       ) AS rn,
+                       FIRST_VALUE(id) OVER (
+                           PARTITION BY instance_id, url
+                           ORDER BY created_at NULLS LAST, id
+                       ) AS keep_id
+                FROM kb_reference_sites
+            )
+            DELETE FROM kb_document_sources s
+            USING ranked r
+            WHERE s.site_id = r.id AND r.rn > 1
+              AND EXISTS (
+                  SELECT 1 FROM kb_document_sources k
+                  WHERE k.document_id = s.document_id AND k.site_id = r.keep_id
+              )
+            """,
+            """
+            WITH ranked AS (
+                SELECT id, instance_id, url,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY instance_id, url
+                           ORDER BY created_at NULLS LAST, id
+                       ) AS rn,
+                       FIRST_VALUE(id) OVER (
+                           PARTITION BY instance_id, url
+                           ORDER BY created_at NULLS LAST, id
+                       ) AS keep_id
+                FROM kb_reference_sites
+            )
+            UPDATE kb_document_sources s
+            SET site_id = r.keep_id
+            FROM ranked r
+            WHERE s.site_id = r.id AND r.rn > 1
+            """,
+            """
+            WITH ranked AS (
+                SELECT id, instance_id, url,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY instance_id, url
+                           ORDER BY created_at NULLS LAST, id
+                       ) AS rn,
+                       FIRST_VALUE(id) OVER (
+                           PARTITION BY instance_id, url
+                           ORDER BY created_at NULLS LAST, id
+                       ) AS keep_id
+                FROM kb_reference_sites
+            )
+            UPDATE kb_registry_documents d
+            SET site_id = r.keep_id
+            FROM ranked r
+            WHERE d.site_id = r.id AND r.rn > 1
+            """,
+            """
+            WITH ranked AS (
+                SELECT id, instance_id, url,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY instance_id, url
+                           ORDER BY created_at NULLS LAST, id
+                       ) AS rn
+                FROM kb_reference_sites
+            )
+            DELETE FROM kb_reference_sites s
+            USING ranked r
+            WHERE s.id = r.id AND r.rn > 1
+            """,
+            # No duplicates remain, so this can succeed. Guarded so re-running
+            # is a no-op.
+            """
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint WHERE conname = 'uq_kb_reference_site_url'
+                ) THEN
+                    ALTER TABLE kb_reference_sites
+                        ADD CONSTRAINT uq_kb_reference_site_url UNIQUE (instance_id, url);
+                END IF;
+            END $$;
+            """,
+        ),
+    ),
 ]
 
 

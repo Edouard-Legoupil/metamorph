@@ -1468,6 +1468,24 @@ def add_site(db: Session, instance: KBInstance, payload: Dict[str, Any], *, acto
     url = str(payload.get("url") or "").strip()
     if not url:
         raise ValueError("A reference site needs a URL")
+
+    def _already_declared() -> "KBReferenceSite | None":
+        return (
+            db.query(KBReferenceSite)
+            .filter(KBReferenceSite.instance_id == instance.id, KBReferenceSite.url == url)
+            .first()
+        )
+
+    # Declaring the same URL twice would now violate a unique constraint, which
+    # would reach the caller as a 500. A curator who adds a reference they already
+    # have wants to be told so and pointed at it, not shown a server error.
+    clash = _already_declared()
+    if clash is not None:
+        raise ValueError(
+            f"This URL is already declared as '{clash.name}'. "
+            "Edit that reference instead of adding a second one."
+        )
+
     mode = payload.get("discovery_mode") or "one_shot"
     site = KBReferenceSite(
         instance_id=instance.id,
@@ -1485,7 +1503,17 @@ def add_site(db: Session, instance: KBInstance, payload: Dict[str, Any], *, acto
         crawl_profile=fetch_policy.normalise(payload.get("crawl_profile")),
     )
     db.add(site)
-    db.flush()
+    try:
+        with db.begin_nested():
+            db.flush()
+    except IntegrityError:
+        # The check above cannot survive two curators adding the same URL at
+        # once; the constraint can. Report it the same way.
+        if site in db:
+            db.expunge(site)
+        raise ValueError(
+            "This URL is already declared for this knowledge base."
+        ) from None
     _audit(
         db,
         instance.id,

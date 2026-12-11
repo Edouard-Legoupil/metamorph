@@ -480,3 +480,87 @@ def test_select_all_ids_cover_every_page(instance_env):
         assert len(page["documents"]) == 2
         assert len(everything["ids"]) == 5
         assert set(doc["id"] for doc in page["documents"]).issubset(everything["ids"])
+
+
+def test_a_reference_url_cannot_be_declared_twice(instance_env):
+    """A second reference to the same URL is refused with a reason, not a 500."""
+    instance, instance_session = instance_env
+    from app.services.kb import service
+
+    with instance_session(instance.id) as (local, db):
+        service.add_site(
+            db, local, {"name": "Reports", "url": "https://dup.example.org"}, actor="test"
+        )
+        with pytest.raises(ValueError) as refused:
+            service.add_site(
+                db,
+                local,
+                {"name": "Reports again", "url": "https://dup.example.org"},
+                actor="test",
+            )
+        assert "already declared" in str(refused.value).lower()
+        assert "Reports" in str(refused.value)
+
+
+def test_upload_source_is_reused_by_name(instance_env):
+    """Uploading twice to the same source name yields one reference, not two."""
+    instance, instance_session = instance_env
+    from app.models.sql.kb import KBReferenceSite
+    from app.services.kb import uploads
+
+    with instance_session(instance.id) as (local, db):
+        first = uploads.upload_site(db, local, "Field dumps", actor="test")
+        db.commit()
+        second = uploads.upload_site(db, local, "Field dumps", actor="test")
+        db.commit()
+        assert first.id == second.id
+        rows = (
+            db.query(KBReferenceSite)
+            .filter(
+                KBReferenceSite.instance_id == local.id,
+                KBReferenceSite.url == "upload:field-dumps",
+            )
+            .all()
+        )
+        assert len(rows) == 1, [r.id for r in rows]
+
+
+def test_the_database_refuses_a_second_reference_at_the_same_url(instance_env):
+    """The reuse check cannot survive a race, so the constraint must exist.
+
+    This is the invariant the two "Shape" references violated: two uploads both
+    ran SELECT-then-INSERT, both missed, and both inserted. A test that only
+    exercises the sequential path would not notice the constraint was missing,
+    so this one asserts the constraint bites.
+    """
+    instance, instance_session = instance_env
+    from sqlalchemy import text
+    from sqlalchemy.exc import IntegrityError
+
+    from app.services.kb import service
+
+    with instance_session(instance.id) as (local, db):
+        constraint = db.execute(
+            text(
+                "SELECT 1 FROM pg_constraint "
+                "WHERE conname = 'uq_kb_reference_site_url' "
+                "AND conrelid = 'kb_reference_sites'::regclass"
+            )
+        ).scalar()
+        assert constraint == 1, "the unique constraint on (instance_id, url) is missing"
+
+        service.add_site(
+            db, local, {"name": "First", "url": "https://race.example.org"}, actor="test"
+        )
+        with pytest.raises(IntegrityError):
+            db.execute(
+                text(
+                    "INSERT INTO kb_reference_sites "
+                    "(id, instance_id, name, url, scope, discovery_mode, status, crawl_profile) "
+                    "VALUES ('kbs_dupe', :i, 'Second', 'https://race.example.org', "
+                    "'{}'::json, 'one_shot', 'active', 'polite')"
+                ),
+                {"i": local.id},
+            )
+            db.flush()
+        db.rollback()

@@ -194,6 +194,15 @@ class KBReferenceSite(KBBase):
     """A user-declared trusted source of candidate documents."""
 
     __tablename__ = "kb_reference_sites"
+    __table_args__ = (
+        # A reference is identified by where it points. Without this, two
+        # concurrent uploads to the same source name both ran SELECT-then-INSERT,
+        # both missed, and both inserted — which produced two "Shape" references
+        # over the same `upload:shape` URL, each holding a copy of the same
+        # document membership. The service reuses a site by URL, but a reuse check
+        # cannot survive a race; only the database can.
+        UniqueConstraint("instance_id", "url", name="uq_kb_reference_site_url"),
+    )
 
     id = Column(String(64), primary_key=True, default=lambda: new_id("kbs"))
     instance_id = Column(

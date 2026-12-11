@@ -39,6 +39,7 @@ import shutil
 import zipfile
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.sql.kb import KBInstance, KBReferenceSite, KBRegistryDocument
@@ -189,7 +190,26 @@ def upload_site(
         status="active",
     )
     db.add(site)
-    db.flush()
+    # The lookup above cannot be the whole story: two uploads running at the same
+    # time both miss it and both insert, which is how two "Shape" references came
+    # to exist over the same `upload:shape` URL. The unique constraint on
+    # (instance_id, url) is the real invariant, so losing that race means "the
+    # other worker just created it" — reuse theirs, inside a savepoint so the
+    # failed INSERT does not abort the upload transaction.
+    try:
+        with db.begin_nested():
+            db.flush()
+    except IntegrityError:
+        if site in db:
+            db.expunge(site)
+        raced = (
+            db.query(KBReferenceSite)
+            .filter(KBReferenceSite.instance_id == instance.id, KBReferenceSite.url == url)
+            .first()
+        )
+        if raced is None:  # not the duplicate we assumed; do not hide it
+            raise
+        return raced
     return site
 
 
