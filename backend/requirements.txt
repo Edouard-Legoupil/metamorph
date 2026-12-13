@@ -14,7 +14,11 @@ jinja2
 
 # Task queue & cache
 celery==5.3.6
-redis==5.0.1
+# redis-py >= 6.1 is required by the kombu in this image (5.7.0). The pin was
+# 5.0.1 and the comment in docker-compose.yml already recorded why the pair
+# could never start: "kombu wanted redis-py >= 6.1 and the image pinned 5.0.1".
+# Nothing in the application imports redis directly — only kombu, through Celery.
+redis>=6.1,<7
 diskcache
 APScheduler==3.10.4
 
@@ -23,6 +27,11 @@ markdown
 pyyaml
 selectolax
 beautifulsoup4
+# XML conversion parses an ingested file, which is untrusted by definition.
+# defusedxml refuses the billion-laughs expansion and external entity references
+# that make a stdlib parser a denial-of-service vector. It was already present
+# transitively; it is pinned here because the converter now depends on it by name.
+defusedxml>=0.7,<1
 
 # Async web & http clients
 httpx
@@ -66,8 +75,13 @@ sqlalchemy>=2.0,<3
 bcrypt
 
 # LLM extraction routing (Docling + MinerU) - install if available or as local module
-docling  # If PyPI not available: comment out and use local module/install
-mineru   # If PyPI not available: comment or use local cmd wrapper
+# Parsing is pdfminer.six (PDF, MIT-licensed text layer), python-docx, openpyxl,
+# python-pptx, BeautifulSoup/selectolax and defusedxml. Docling was removed: it
+# cannot run in this image (its table model needs libGL and downloads models at
+# first use) and nothing imports it — see services/kb/markdown.py. MinerU was a
+# wrapper name with no installer; no code path imports it. Both had stayed in
+# this file after the pipeline that used them was replaced, which is why the
+# image carried torch and several gigabytes of unused model tooling.
 
 # Utilities
 sentry-sdk

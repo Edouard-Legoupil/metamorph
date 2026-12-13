@@ -6,7 +6,10 @@
 # instructions below textually stable — editing them invalidates that cache and
 # forces a full multi-GB dependency reinstall. The .dockerignore at the context
 # root keeps node_modules/.git/host volumes out of the context.
-FROM node:18 as frontend
+# Vite 8 requires Node 20.19+ (it imports `styleText` from `node:util`). The
+# stage was pinned to node:18, so the bundle could not be built at all and every
+# rebuild failed here rather than in the application.
+FROM node:22-slim as frontend
 WORKDIR /frontend
 COPY ./frontend/package*.json ./
 RUN npm install
