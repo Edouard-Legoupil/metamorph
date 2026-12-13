@@ -1330,6 +1330,17 @@ def extract_document(
 
     rules = _extract_lines(text, index, document_title, ontology_version)
 
+    # A converted record file (IATI activities, feeds, any record-oriented XML)
+    # is a nested bullet outline, not prose: the table and heading passes above
+    # find nothing in it. The outline reader turns it into typed facts.
+    from app.services.kb import iati as iati_lib
+
+    if iati_lib.looks_like_iati(text):
+        iati = iati_lib.extract_iati(
+            text, index, document_title=document_title, ontology_version=ontology_version
+        )
+        rules = _merge_iati(rules, iati)
+
     if mode == "rules":
         return finish(_merge_with_entities(rules, index, ontology_version))
 
@@ -1348,6 +1359,29 @@ def extract_document(
     if llm is None:
         return finish(_merge_with_entities(rules, index, ontology_version))
     return finish(_merge_with_entities(_combine(rules, llm), index, ontology_version))
+
+
+def _merge_iati(rules: ExtractionResult, iati: ExtractionResult) -> ExtractionResult:
+    """Combine the outline facts with whatever the prose passes found.
+
+    ``method`` names both, because a reader of the extraction record is entitled
+    to know that the structure came from the outline reader rather than from a
+    table. The reasons a fact was not kept stay on the result.
+    """
+    combined = ExtractionResult(
+        triples=rules.triples + iati.triples,
+        properties=rules.properties + iati.properties,
+        entities=rules.entities + iati.entities,
+        unmapped=rules.unmapped + iati.unmapped,
+        method="rules+iati",
+        degraded=rules.degraded or iati.degraded,
+        ontology_version=max(rules.ontology_version, iati.ontology_version),
+    )
+    combined.triples = _dedupe(combined.triples, ("subject", "predicate", "object"))
+    combined.properties = _dedupe(combined.properties, ("entity", "property", "value"))
+    combined.entities = _dedupe(combined.entities, ("name", "entity_type"))
+    combined.unmapped = _dedupe(combined.unmapped, ("kind", "label"))
+    return combined
 
 
 def _combine(rules: ExtractionResult, llm: ExtractionResult) -> ExtractionResult:

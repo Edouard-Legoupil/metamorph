@@ -856,6 +856,15 @@ def xml_to_markdown(content: bytes, filename: str = "") -> Tuple[str, Optional[s
     for index, record in enumerate(records):
         label = _xml_record_label(record, index)
         section: List[str] = ["", f"## {label}", ""]
+        # The record element's own attributes are facts about the record, and
+        # they were dropped: an IATI activity's default-currency, hierarchy and
+        # humanitarian flag live only on the ``iati-activity`` element, so no
+        # pass downstream could see them. They are rendered as the record's first
+        # bullet.
+        record_attrs = _xml_attrs(record)
+        if record_attrs:
+            section.append(f"- **{_xml_local(record.tag)}**{record_attrs}")
+            section.append("")
         _xml_render_fields(record, section, record_label=label)
         block = re.sub(r"\n{3,}", "\n\n", "\n".join(section)).strip()
         # Truncation stops at a record boundary. Splitting mid-record would leave
