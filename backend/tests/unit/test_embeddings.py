@@ -109,3 +109,46 @@ class TestAsyncVariantParity:
 
         monkeypatch.setattr(httpx, "AsyncClient", Boom)
         assert await embeddings.aembed_text("hello") == []
+
+
+class TestContextWindow:
+    """A character cap is a bad proxy for a token cap.
+
+    Dense text — codes, tables, serial numbers — exceeds bge-m3's 2,048-token
+    window well inside 4,000 characters. The server then answers 400 and the
+    chunk was stored unembedded: a hole in the index that reads like an outage.
+    """
+
+    def test_a_context_length_error_retries_with_a_smaller_slice(self, monkeypatch):
+        calls = []
+
+        class Resp:
+            def __init__(self, status, text=""):
+                self.status_code = status
+                self.text = text
+
+            def json(self):
+                return {"data": [{"embedding": [0.1, 0.2]}]}
+
+        class Client:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def post(self, url, json=None, headers=None):
+                calls.append(len(json["input"]))
+                if len(calls) < 3:
+                    return Resp(400, "maximum context length is 2048 tokens")
+                return Resp(200)
+
+        monkeypatch.setattr(httpx, "Client", Client)
+
+        vector = embeddings.embed_text("x" * 4000)
+
+        assert vector == [0.1, 0.2]
+        assert calls == [4000, 2000, 1000], calls

@@ -3500,6 +3500,12 @@ def ingest_document(
     # or re-queued after a version bump that did not change its content — from
     # paying the embedding cost twice.
     ingested_hash = (doc.crawl_metadata or {}).get("ingested_hash")
+    # The key's *presence* distinguishes an explicitly invalidated document from
+    # a legacy one. ``_replace_document_text`` clears the value to None when it
+    # has a better conversion to ingest; reading that as "no hash recorded" made
+    # the reconversion a no-op — the new text was stored, the old chunks were
+    # kept, and the document was reported upgraded while nothing was re-read.
+    hash_known = "ingested_hash" in (doc.crawl_metadata or {})
     if existing_chunks and ingested_hash and ingested_hash == doc.content_hash:
         _audit(
             db,
@@ -3519,7 +3525,7 @@ def ingest_document(
             "skipped": True,
             "reason": "content unchanged; embeddings already stored",
         }
-    if doc.status == "ingested" and existing_chunks and not ingested_hash:
+    if doc.status == "ingested" and existing_chunks and not hash_known:
         # Legacy rows ingested before this hash was recorded: no way to prove the
         # content is unchanged, so keep the historical behaviour rather than
         # re-embedding every old document on the next pass.
@@ -3784,6 +3790,9 @@ def index_document(
     if (doc.crawl_metadata or {}).get("indexed"):
         return {"document_id": doc.id, "skipped": True, "entities": 0, "relationships": 0}
 
+    # A fresh candidate cache for this document: the run adds nodes, and the
+    # cache must reflect the ones already created inside it.
+    db.info.pop("kb_entity_candidates", None)
     document = ontology_document(db, instance.id)
     types = _ontology_types(document)
     provenance_base = {
@@ -4094,11 +4103,21 @@ def _resolve_entity(
     name = (name or "").strip()
     target = _normalise(name)
 
-    candidates = (
-        db.query(KBEntity)
-        .filter(KBEntity.instance_id == instance.id, KBEntity.entity_type == entity_type)
-        .all()
-    )
+    # One query per (instance, type) per session, not per call. A record file
+    # asserts thousands of nodes of one type; re-reading the whole type for each
+    # was quadratic and made indexing a 4,000-node document run for hours without
+    # writing a row. The cache lives on the session and is dropped whenever a
+    # new entity is added, so it can never serve a stale list to another caller.
+    cache = db.info.setdefault("kb_entity_candidates", {})
+    key = (instance.id, entity_type)
+    candidates = cache.get(key)
+    if candidates is None:
+        candidates = (
+            db.query(KBEntity)
+            .filter(KBEntity.instance_id == instance.id, KBEntity.entity_type == entity_type)
+            .all()
+        )
+        cache[key] = candidates
     exact = next((c for c in candidates if _normalise(c.name) == target), None)
     if exact is not None:
         _merge_provenance(db, instance, exact, provenance, confidence, actor)
@@ -4116,8 +4135,16 @@ def _resolve_entity(
     # queue exists precisely for them, so nothing here auto-merges on similarity.
     best: Optional[KBEntity] = None
     best_ratio = 0.0
+    # The similarity answer only sets an advisory flag (``low_confidence_merge``),
+    # so it does not need every name in the type: a name that would score near
+    # 0.75 shares its first character with the target. The prefilter keeps the
+    # loop linear in the type size instead of quadratic across a document.
+    head = target[:1]
     for candidate in candidates:
-        ratio = difflib.SequenceMatcher(None, _normalise(candidate.name), target).ratio()
+        normalised = _normalise(candidate.name)
+        if head and normalised[:1] != head:
+            continue
+        ratio = difflib.SequenceMatcher(None, normalised, target).ratio()
         if ratio > best_ratio:
             best_ratio = ratio
             best = candidate
@@ -4151,8 +4178,34 @@ def _resolve_entity(
         status=status,
         low_confidence_merge=bool(best is not None and best_ratio >= 0.75),
     )
+    savepoint = db.begin_nested()
     db.add(entity)
-    db.flush()
+    try:
+        savepoint.commit()
+    except IntegrityError:
+        # The name is unique per (instance, type). A duplicate here means the
+        # same node was reached twice — a document that asserts an entity in a
+        # declaration, a triple and a property, or two passes over one record
+        # file. Failing the whole document for that is wrong: resolve to the row
+        # that exists and continue.
+        savepoint.rollback()
+        existing = (
+            db.query(KBEntity)
+            .filter(
+                KBEntity.instance_id == instance.id,
+                KBEntity.entity_type == entity_type,
+                KBEntity.name == name,
+            )
+            .one_or_none()
+        )
+        if existing is None:
+            raise
+        cache.setdefault(key, []).append(existing)
+        _merge_provenance(db, instance, existing, provenance, confidence, actor)
+        return existing
+    # The candidate list is cached for this session, so a node created here must
+    # be visible to the next call or the same name is resolved twice.
+    cache.setdefault(key, []).append(entity)
 
     # Similarity alone proposed "UN's work" → "EU's work": two strings can be
     # close and name different things. Require a shared substantive token or a

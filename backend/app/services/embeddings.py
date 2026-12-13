@@ -76,21 +76,41 @@ def embed_text(
     if not (text or "").strip():
         return []
     url = f"{(base_url or embed_base_url()).rstrip('/')}/embeddings"
-    payload = {"model": model or embed_model(), "input": (text or "")[:MAX_EMBED_CHARS]}
+    payload_model = model or embed_model()
+    # A character cap is a proxy for a token cap, and it is a bad one for dense
+    # text: 4,000 characters of codes and tables exceeded bge-m3's 2,048-token
+    # window, so the server answered 400 and the chunk was stored unembedded.
+    # Retrying with a smaller slice guarantees the vector exists; the alternative
+    # is a hole in the index that looks like a server outage.
+    limit = MAX_EMBED_CHARS
     try:
         with httpx.Client(timeout=timeout) as client:
-            resp = client.post(url, json=payload, headers=_headers())
-            if resp.status_code != 200:
+            while limit >= 200:
+                resp = client.post(
+                    url,
+                    json={"model": payload_model, "input": (text or "")[:limit]},
+                    headers=_headers(),
+                )
+                if resp.status_code == 200:
+                    return _extract_vector(resp.json())
+                body = (resp.text or "").lower()
+                if resp.status_code == 400 and (
+                    "context length" in body or "maximum context" in body or "too long" in body
+                ):
+                    log.info("embedding input over the model window; retrying at %s chars", limit // 2)
+                    limit //= 2
+                    continue
                 log.warning(
                     "embedding server returned HTTP %s: %s",
                     resp.status_code,
                     resp.text[:200],
                 )
                 return []
-            return _extract_vector(resp.json())
     except Exception as exc:  # network error, timeout, malformed body
         log.warning("embedding request failed: %s: %s", type(exc).__name__, exc)
         return []
+    log.warning("embedding input still too long at %s characters", limit)
+    return []
 
 
 async def aembed_text(text: str, timeout: float = DEFAULT_TIMEOUT) -> List[float]:
