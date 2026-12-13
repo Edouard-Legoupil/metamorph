@@ -174,3 +174,49 @@ def test_a_heading_with_no_body_is_still_kept():
     """A document whose last section is only a heading loses nothing."""
     specs = chunking.chunk_text("## Results\n", max_tokens=120)
     assert [spec.text for spec in specs] == ["## Results"]
+
+
+def test_consecutive_headings_ride_with_the_content_they_announce():
+    """A title and its subtitle must not become two chunks with no body.
+
+    Every heading used to open its own section, so `# Title` followed by
+    `## Section` produced a section that was one heading line — and a chunk that
+    said only `## Section`. On one 95 KB security update that was 168 of 288
+    chunks, each embedded as a document with nothing in it.
+    """
+    text = (
+        "# Strictly Confidential\n\n"
+        "## Monthly Operational Update\n\n"
+        "### Global\n\n"
+        "Cross-border tensions rose in the reporting period.\n"
+    )
+    specs = chunking.chunk_text(text, max_tokens=450)
+    assert len(specs) == 1
+    assert "Cross-border tensions" in specs[0].text
+    assert specs[0].text.startswith("# Strictly Confidential")
+
+
+def test_a_heading_only_tail_joins_the_section_above_it():
+    text = "## Findings\n\nCoverage reached 80 percent.\n\n## Annexes\n"
+    specs = chunking.chunk_text(text, max_tokens=450)
+    assert len(specs) == 1
+    assert "Annexes" in specs[0].text
+
+
+def test_typographic_debris_never_becomes_its_own_chunk():
+    """OCR of a stamped or tabular page yields "📌", "1", "# ±".
+
+    They contain no word, a vector for one matches nothing real, and they made
+    4,282 chunks under 40 characters in one corpus.
+    """
+    text = (
+        "## Table of Contents\n\n"
+        "📌\n\n"
+        "1\n\n"
+        "# ±\n\n"
+        "The report covers three countries and their funding gaps.\n"
+    )
+    specs = chunking.chunk_text(text, max_tokens=450, min_tokens=10)
+    assert all(len(spec.text.strip()) > 0 for spec in specs)
+    assert not any(spec.text.strip() in {"📌", "1", "# ±"} for spec in specs)
+    assert any("three countries" in spec.text for spec in specs)

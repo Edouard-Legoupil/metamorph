@@ -243,6 +243,14 @@ def _sections(text: str) -> List[List[str]]:
     A section is the unit a card section or a search filter cares about, so
     chunking never spans two of them. Text before the first heading is its own
     implicit section.
+
+    A section that is nothing but headings is folded into the section it
+    introduces. Left alone it becomes a chunk that says only "### Global", or
+    "### budget-line (400)" — one IATI export produced 1,183 sub-50-token
+    chunks that way, each embedded as a document with no content. Two headings in
+    a row are a title and its subtitle; the substance they announce is below
+    them, so that is where they belong. A heading-only tail is appended to the
+    section above it, and a document that is one heading keeps that heading.
     """
     sections: List[List[str]] = []
     current: List[str] = []
@@ -255,7 +263,22 @@ def _sections(text: str) -> List[List[str]]:
         current.append(block)
     if current:
         sections.append(current)
-    return sections
+
+    merged: List[List[str]] = []
+    pending: List[str] = []
+    for section in sections:
+        if all(_heading_only(block) for block in section):
+            # Hold it until the content it introduces arrives.
+            pending.extend(section)
+            continue
+        merged.append(pending + section if pending else section)
+        pending = []
+    if pending:
+        if merged:
+            merged[-1].extend(pending)
+        else:
+            merged.append(pending)
+    return merged
 
 
 def _heading_only(text: str) -> bool:
@@ -268,6 +291,22 @@ def _heading_only(text: str) -> bool:
     """
     lines = [line for line in (text or "").splitlines() if line.strip()]
     return bool(lines) and all(_HEADING_LINE.match(line) for line in lines)
+
+
+_FRAGMENT_NOISE = re.compile(r"[#*_>`~|\-–—+=]+")
+_WORD = re.compile(r"[^\W\d_]{2,}", re.UNICODE)
+
+
+def _is_fragment(text: str) -> bool:
+    """Whether a piece is typographic debris rather than content.
+
+    OCR of a stamped or tabular page yields pieces like "📌", "1", "E." and
+    "# ±": they contain no word, they are too short to answer anything, and a
+    chunk made of one is noise in the index and a meaningless vector. A real
+    short section — a heading plus a sentence — contains words and is kept.
+    """
+    body = _FRAGMENT_NOISE.sub(" ", text or "")
+    return not _WORD.search(body) and len((text or "").strip()) < 200
 
 
 def chunk_text(
@@ -354,6 +393,32 @@ def chunk_text(
         for index, piece in enumerate(pieces)
         if piece.strip()
     ]
+
+    # A piece that is only debris rides with the chunk before it, or with the
+    # chunk after it when it is the first. Merging is the lesser evil: a vector
+    # for "📌" matches nothing real, and deleting the text would lose what little
+    # it was.
+    folded: List[ChunkSpec] = []
+    leading: List[str] = []
+    for spec in specs:
+        if _is_fragment(spec.text):
+            if folded:
+                folded[-1].text = f"{folded[-1].text}\n\n{spec.text}".strip()
+                folded[-1].token_count = count_tokens(folded[-1].text)
+            else:
+                leading.append(spec.text)
+            continue
+        if leading:
+            spec.text = "\n\n".join(leading + [spec.text]).strip()
+            spec.token_count = count_tokens(spec.text)
+            leading = []
+        folded.append(spec)
+    if leading:
+        # A document that is nothing but debris still has to be representable.
+        folded.append(
+            ChunkSpec(text="\n\n".join(leading), token_count=count_tokens("\n\n".join(leading)))
+        )
+    specs = folded
     # A section whose opening block alone exceeded the budget was split above;
     # a residual sliver is kept rather than dropped, because nothing is lost.
     for spec in specs:
