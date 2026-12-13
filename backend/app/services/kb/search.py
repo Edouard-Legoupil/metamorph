@@ -187,15 +187,20 @@ def _excerpt(haystack: str, terms: List[str], width: int = 260) -> str:
     """
     if not haystack:
         return ""
+    # Search case-insensitively but return the original text. Callers used to
+    # lowercase the haystack themselves; quoting a chunk directly exposed the
+    # assumption, and a sentence starting "Cholera" never matched the term
+    # "cholera", so the window fell back to the chunk's opening line.
+    lowered = haystack.lower()
     positions: Dict[str, List[int]] = {}
     for term in terms:
         found: List[int] = []
-        start = haystack.find(term)
+        start = lowered.find(term)
         # A handful per term is enough to find a dense window and keeps a long
         # document from turning the snippet into a scan of the whole file.
         while start >= 0 and len(found) < 200:
             found.append(start)
-            start = haystack.find(term, start + 1)
+            start = lowered.find(term, start + 1)
         if found:
             positions[term] = found
     if not positions:
@@ -204,7 +209,7 @@ def _excerpt(haystack: str, terms: List[str], width: int = 260) -> str:
     candidates = sorted({max(0, p - width // 3) for ps in positions.values() for p in ps})
 
     def score(start: int) -> Tuple[int, int]:
-        window = haystack[start : start + width]
+        window = lowered[start : start + width]
         distinct = sum(1 for term in terms if term in window)
         return distinct, -start
 
@@ -221,8 +226,19 @@ def _semantic(
     query: str,
     limit: int,
     embed: Optional[Callable[[str], List[float]]],
+    terms: Optional[List[str]] = None,
 ) -> tuple[List[Hit], Optional[str]]:
+    """Vector hits, one per document, quoted from the chunk that matched.
+
+    The vector index is per chunk, so the row that scored best names the passage
+    that answers the query. The snippet used to be the document's first 260
+    characters instead, which on an 8,588-chunk activity file meant every hit
+    showed its opening header and never the passage that matched. The best
+    chunk is quoted; the whole-text window is only a fallback for a chunk that
+    is momentarily missing.
+    """
     embed = embed or _default_embed
+    terms = terms if terms is not None else _terms(query)
     vector = embed(query)
     if not vector:
         return [], "embedding server unavailable"
@@ -253,6 +269,25 @@ def _semantic(
         if document_id in seen:
             continue
         seen.add(document_id)
+
+        # The chunk this vector belongs to, in the same instance. Mentioned
+        # before the registry lookup below because the passage is the useful
+        # part of the hit and the registry row only supplies the title.
+        snippet = ""
+        chunk_index = metadata.get("chunk_index")
+        if chunk_index is not None:
+            chunk = (
+                db.query(KBChunk.content)
+                .filter(
+                    KBChunk.instance_id == instance_id,
+                    KBChunk.document_id == document_id,
+                    KBChunk.chunk_index == chunk_index,
+                )
+                .first()
+            )
+            if chunk and chunk[0]:
+                snippet = _excerpt(chunk[0], terms)
+
         hit = Hit(
             key=f"document:{document_id}",
             kind="document",
@@ -261,7 +296,8 @@ def _semantic(
                 "document_id": document_id,
                 "title": metadata.get("title"),
                 "url": metadata.get("canonical_url"),
-                "snippet": "",
+                "snippet": snippet,
+                "chunk_index": chunk_index,
             },
             semantic_score=float(mapping["similarity"] or 0.0),
         )
@@ -269,15 +305,16 @@ def _semantic(
         if len(hits) >= limit:
             break
 
-    # Fill titles/snippets from the registry so a semantic hit is as readable as
-    # a lexical one.
+    # Fill titles from the registry, and a snippet only where the chunk could not
+    # supply one — so a semantic hit is as readable as a lexical one without
+    # discarding the passage that matched.
     for hit in hits:
         document = db.get(KBRegistryDocument, hit.payload["document_id"])
         if document is not None:
             hit.payload["title"] = hit.payload["title"] or document.title
             hit.payload["url"] = hit.payload["url"] or document.canonical_url
-            if document.content_text:
-                hit.payload["snippet"] = document.content_text[:260].strip()
+            if not hit.payload["snippet"] and document.content_text:
+                hit.payload["snippet"] = _excerpt(document.content_text, terms)
 
     for position, hit in enumerate(hits, start=1):
         hit.semantic_rank = position
@@ -461,7 +498,9 @@ def hybrid_search(
     if mode in {"hybrid", "lexical"}:
         lexical = _lexical(db, instance_id, query, limit)
     if mode in {"hybrid", "semantic"}:
-        semantic, degraded = _semantic(db, instance_id, query, limit, embed)
+        semantic, degraded = _semantic(
+            db, instance_id, query, limit, embed, terms=_terms(query)
+        )
 
     if mode == "lexical":
         ranked = sorted(lexical, key=lambda h: h.lexical_rank or 10**6)

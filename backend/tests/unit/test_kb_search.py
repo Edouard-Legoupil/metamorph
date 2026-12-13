@@ -196,3 +196,63 @@ def test_the_snippet_shows_the_answer_not_the_first_matching_word():
 def test_a_snippet_with_no_matching_term_falls_back_to_the_start():
     assert search._excerpt("alpha beta gamma", ["zzz"]) == "alpha beta gamma"
     assert search._excerpt("", ["alpha"]) == ""
+
+
+def test_a_semantic_hit_is_quoted_from_the_chunk_that_matched():
+    """The vector index is per chunk, so the best row names the passage.
+
+    The snippet used to be the document's first 260 characters. On an
+    8,588-chunk activity file every semantic hit therefore showed the file's
+    opening header and never the passage that answered the question.
+    """
+    # Long enough that a window has to be chosen, and nothing like the
+    # document's own opening header.
+    chunk_text = (
+        ("Logistics annex with no bearing on the query. " * 20)
+        + "Cholera cases rose sharply in Yemen during the reporting period, "
+        "with 4,120 suspected cases recorded across three governorates. "
+        + ("Further routine reporting follows. " * 20)
+    )
+
+    class _Document:
+        title = "Situation Report"
+        canonical_url = "https://example.org/sitrep"
+        content_text = "UNHCR EMERGENCY SITREP HEADER. Format: Situation Report. Posted: 1 January."
+
+    class _Row:
+        _mapping = {
+            "document_id": "kbi_x:kbd_doc:417",
+            "metadata": {"document_id": "kbd_doc", "chunk_index": 417, "title": "Sitrep"},
+            "similarity": 0.83,
+        }
+
+    class _Query:
+        def filter(self, *args, **kwargs):
+            return self
+
+        def first(self):
+            return (chunk_text,)
+
+    class _Session:
+        def execute(self, *args, **kwargs):
+            class _Result:
+                def fetchall(self):
+                    return [_Row()]
+
+            return _Result()
+
+        def query(self, *args, **kwargs):
+            return _Query()
+
+        def get(self, *args, **kwargs):
+            return _Document()
+
+    hits, degraded = search._semantic(
+        _Session(), "kbi_x", "cholera yemen", 3, embed=lambda q: [1.0, 0.0]
+    )
+    assert degraded is None
+    assert hits
+    payload = hits[0].payload
+    assert payload["chunk_index"] == 417
+    assert "4,120 suspected cases" in payload["snippet"]
+    assert "EMERGENCY SITREP HEADER" not in payload["snippet"]
