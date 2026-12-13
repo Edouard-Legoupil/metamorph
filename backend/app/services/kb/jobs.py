@@ -18,6 +18,24 @@ to know what happened.
 So a job is a row, and the row is the progress record. `total` and `done` are
 always both present so a UI can draw a bar without special cases; `stage` is the
 sentence a person reads.
+
+Two backends, one contract
+--------------------------
+The **row** is the source of truth either way; a backend only decides *where the
+work runs*. That is deliberate: the UI polls `GET /jobs/{id}`, and moving progress
+into a broker's result backend would make the queue's availability a dependency
+of the read path.
+
+* ``thread`` (default) — a ``ThreadPoolExecutor`` in the web process. Fine for a
+  single worker; a job submitted to worker A cannot be picked up by worker B, and
+  the concurrency limit is per process rather than per deployment.
+* ``celery`` — Redis as broker, one or more worker containers. Submissions cross
+  the process boundary, queues carry their own concurrency, and the model server
+  gets a lane of its own (``kb-model``, concurrency 1) so a batch of card jobs
+  cannot OOM it. See ``services/kb/job_tasks.py``.
+
+If the broker is unreachable, submission falls back to the thread executor and
+records why on the job. A queue that is down must not mean a job that is lost.
 """
 
 from __future__ import annotations
@@ -27,8 +45,8 @@ import os
 import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
-from typing import Any, Callable, Dict, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Optional
 
 from sqlalchemy.orm import Session
 
@@ -44,6 +62,15 @@ QUEUED = "queued"
 RUNNING = "running"
 COMPLETE = "complete"
 FAILED = "failed"
+
+# A Celery job belongs to the broker, not to the web process. A queued message is
+# still in Redis and a running task lives in another container, so marking either
+# one interrupted here makes ``_run`` skip it when the worker picks it up — the
+# row already says ``failed`` — and the work is lost while the row claims it was
+# killed. Celery recovers a dead worker itself (unacked messages are redelivered
+# after the visibility timeout), so this only reclaims a Celery row once the
+# broker has had ample time to do so and nothing will deliver it again.
+CELERY_STALE_AFTER = timedelta(hours=12)
 
 # Two at once: a pipeline run is database- and model-heavy, and an upload import
 # saturates a core. More would make one person's long job slow another's.
@@ -150,31 +177,142 @@ def recent(db: Session, instance_id: str, *, limit: int = 20) -> list:
     return [row.as_dict() for row in rows]
 
 
+def backend() -> str:
+    """Which executor a submission should use: ``thread`` or ``celery``."""
+    chosen = (os.getenv("KB_JOB_BACKEND") or "thread").strip().lower()
+    return chosen if chosen in {"thread", "celery"} else "thread"
+
+
 def submit(
     instance_id: str,
     job_id: str,
-    work: Callable[[Session, str], Dict[str, Any]],
-) -> None:
-    """Run ``work(db, job_id)`` in the background, marking the job either way.
+    task: str,
+    params: Optional[Dict[str, Any]] = None,
+    *,
+    queue: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Queue a named task, marking the job either way.
 
-    The worker opens its own session: the request's session is closed when the
-    response is sent, and using it from another thread after that is the classic
-    "idle in transaction" leak this codebase already fixed once in the scheduler.
+    ``task`` names an entry in ``services/kb/job_tasks.py``; ``params`` is
+    JSON-serialisable data, so the work can cross a process boundary. A closure
+    cannot, which is why the closure-based signature this replaced could only
+    ever run in the requesting process.
+
+    Returns how it was dispatched, so the caller can record it — and so a test
+    can assert the fallback happened instead of inferring it.
     """
-    _executor().submit(_run, instance_id, job_id, work)
+    from app.services.kb import job_tasks
+
+    if not job_tasks.known(task):
+        raise ValueError(f"unknown job task {task!r}")
+    queue = queue or job_tasks.queue_for(task)
+    params = params or {}
+
+    if backend() == "celery":
+        try:
+            from app.worker.celery_app import celery_app
+
+            # apply_async, not delay: the queue is part of the routing decision
+            # (model work is serial), so it is chosen here rather than left to a
+            # default that a future task might fall into by accident.
+            celery_app.send_task(
+                "kb.run_job",
+                args=[instance_id, job_id, task, params],
+                queue=queue,
+            )
+            _note_dispatch(instance_id, job_id, "celery", queue=queue)
+            return {"backend": "celery", "queue": queue}
+        except Exception as exc:  # broker down, celery not importable
+            log.warning(
+                "job %s: queue unavailable (%s: %s); running in-process",
+                job_id,
+                type(exc).__name__,
+                exc,
+            )
+            _note_dispatch(
+                instance_id, job_id, "thread", reason=f"queue unavailable: {type(exc).__name__}"
+            )
+            _executor().submit(_run, instance_id, job_id, task, params)
+            return {"backend": "thread", "queue": queue, "fallback": True}
+
+    _note_dispatch(instance_id, job_id, "thread")
+    _executor().submit(_run, instance_id, job_id, task, params)
+    return {"backend": "thread", "queue": queue}
 
 
-def _run(instance_id: str, job_id: str, work: Callable[[Session, str], Dict[str, Any]]) -> None:
+def _note_dispatch(
+    instance_id: str, job_id: str, how: str, *, queue: Optional[str] = None, reason: Optional[str] = None
+) -> None:
+    """Record where a job was sent, on the job row.
+
+    Best-effort like every progress write: failing to note the dispatch must not
+    fail the dispatch.
+    """
+    detail: Dict[str, Any] = {"dispatched_to": how}
+    if queue:
+        detail["queue"] = queue
+    if reason:
+        detail["dispatch_note"] = reason
+    progress(instance_id, job_id, detail=detail)
+
+
+def run_registered(instance_id: str, job_id: str, task: str, params: Dict[str, Any]) -> None:
+    """Run one named task and record the outcome. The Celery worker's entry point.
+
+    Identical to the in-process path on purpose: one implementation of "what
+    happens to a job row", whichever process is doing the work.
+    """
+    _run(instance_id, job_id, task, params)
+
+
+def _failure_message(exc: BaseException) -> str:
+    """The line a person should read, not the wrapper that surfaced last.
+
+    A failed flush leaves the SQLAlchemy session rollback-only, and the next
+    write raises ``PendingRollbackError``, whose text buries the original cause
+    in the middle of a long sentence. Truncating that to the column's limit
+    reported a rollback error for what was really a foreign-key violation: the
+    operator was told how the failure was wrapped, not why it happened.
+    """
+    marker = "Original exception was:"
+    seen = set()
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        message = str(current)
+        if marker in message:
+            cause = message.split(marker, 1)[1].strip()
+            if cause:
+                return f"{type(current).__name__} (original cause): {cause}"[:500]
+        current = current.__cause__ or current.__context__
+    return f"{type(exc).__name__}: {exc}"[:500]
+
+
+def _run(
+    instance_id: str,
+    job_id: str,
+    task: str,
+    params: Dict[str, Any],
+) -> None:
+    from app.services.kb import job_tasks
+
     try:
         with instance_session(instance_id) as (_local, db):
             job = db.get(KBJob, job_id)
             if job is None:
                 return
+            # Idempotency. A queue delivers at least once, so the same job can
+            # arrive twice — a retry, a redelivery after a worker restart. Running
+            # it again would duplicate an import or rewrite a card under a
+            # curator, so a job that already finished is left alone.
+            if job.status in (COMPLETE, FAILED):
+                log.info("job %s already %s; skipping", job_id, job.status)
+                return
             job.status = RUNNING
             job.started_at = job.started_at or _now()
             db.commit()
 
-            result = work(db, job_id)
+            result = job_tasks.run_task(db, instance_id, job_id, task, params)
 
             job = db.get(KBJob, job_id)
             if job is not None:
@@ -198,32 +336,53 @@ def _run(instance_id: str, job_id: str, work: Callable[[Session, str], Dict[str,
                 if job is not None:
                     job.status = FAILED
                     # The message a person sees; the traceback is in the log.
-                    job.error = f"{type(exc).__name__}: {exc}"[:500]
+                    job.error = _failure_message(exc)
                     job.finished_at = _now()
                     db.commit()
         except Exception:  # noqa: BLE001
             log.exception("job %s: could not record failure", job_id)
 
 
-def interrupt_stale(instance_id: str, db: Session) -> int:
+def interrupt_stale(
+    instance_id: str,
+    db: Session,
+    *,
+    celery_stale_after: timedelta = CELERY_STALE_AFTER,
+) -> int:
     """Mark jobs left ``running`` by a dead process as interrupted.
 
-    A killed worker leaves a row that says "running" forever, and a UI that polls
-    it spins on a job nobody is doing. Called at startup.
+    Only jobs this process actually ran. A Celery job is owned by the broker: a
+    queued message is still in Redis and a running task is in another container,
+    so failing the row here would make the worker treat its redelivery as
+    already handled and drop real work. The age bound reclaims a Celery row only
+    after the broker's visibility timeout has passed several times over, at
+    which point no redelivery is still coming. A killed worker leaves a row that
+    says "running" forever, and a UI that polls it spins on a job nobody is
+    doing; that is what this exists to prevent.
     """
     rows = (
         db.query(KBJob)
         .filter(KBJob.instance_id == instance_id, KBJob.status.in_((QUEUED, RUNNING)))
         .all()
     )
+    now = _now()
+    interrupted = 0
     for row in rows:
+        if (row.detail or {}).get("dispatched_to") == "celery":
+            reference = row.started_at or row.created_at
+            if reference is not None:
+                if reference.tzinfo is None:  # SQLite returns naive datetimes
+                    reference = reference.replace(tzinfo=timezone.utc)
+                if now - reference < celery_stale_after:
+                    continue
         row.status = FAILED
         row.error = "Interrupted: the process running this job stopped."
         row.stage = "interrupted"
-        row.finished_at = _now()
-    if rows:
+        row.finished_at = now
+        interrupted += 1
+    if interrupted:
         db.commit()
-    return len(rows)
+    return interrupted
 
 
 # ----------------------------------------------------------------------

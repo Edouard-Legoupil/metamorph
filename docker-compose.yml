@@ -1,4 +1,4 @@
-# Metamorph — one service.
+# Metamorph — local development stack.
 # DEPLOYMENT: the canonical unit is the podman quadlet
 # `~/.config/containers/systemd/metamorph.container`, which supervises this stack
 # under systemd. This compose file remains for local development only. Do not run
@@ -14,10 +14,18 @@
 #           crash-looped, while its upstream "backend" was a bridge-DNS name that
 #           does not exist under network_mode: host.
 #
-#   redis   removed. Nothing in the app imports a redis client.
-#   celery  removed. Nothing imports app.worker.tasks; the only scheduler is the
-#           in-process APScheduler. The pair could not start either: kombu wanted
-#           redis-py >= 6.1 and the image pinned 5.0.1.
+#   redis   RESTORED (2026-12-12). It was removed because nothing imported a
+#           redis client — true at the time, and still true of the app itself.
+#           What changed: jobs are now named tasks that can cross a process
+#           boundary, so they can run in a worker rather than a thread of the
+#           web process, and the model queue needs its own concurrency. Redis is
+#           the broker, not a cache; the job row in PostgreSQL stays the progress
+#           record.
+#   celery  RESTORED. The old tasks.py was dead code for a pipeline that no
+#           longer exists, and its broker URL named a container that was not
+#           running. The worker now runs one generic task (kb.run_job) against a
+#           registry in app/services/kb/job_tasks.py, so a new job type does not
+#           need a worker redeploy.
 #   wikijs  removed. It needs its own database and a free :3000, and the knowledge
 #           cards it backed are not on the path this stack serves.
 #   minio   removed. With no object store, ingestion writes to the local volume;
@@ -48,9 +56,9 @@ services:
       STORAGE_PROVIDER: ${STORAGE_PROVIDER:-local}
     network_mode: host
     # Overrides the Dockerfile CMD: same worker class, two workers instead of four,
-    # and a loopback bind. Each worker imports torch and crewai, so four of them is
-    # a lot of resident memory for this service, and binding loopback is what makes
-    # Caddy the single perimeter.
+    # and a loopback bind. Each worker imports the parsing stack and the ORM, so
+    # four of them is a lot of resident memory for this service, and binding
+    # loopback is what makes Caddy the single perimeter.
     command: >
       gunicorn app.main:app
       --bind 127.0.0.1:8000
@@ -63,5 +71,71 @@ services:
       - ./uploads:/app/uploads
       # Per-instance MCP specs; the host path unit starts the servers.
       - ./instances:/app/instances
+      # Shared with both workers: an upload waits here between the request and
+      # the job that imports it, and the job runs in a different container.
+      - ./upload-staging:/app/upload-staging
     mem_limit: 4g
     restart: unless-stopped
+
+  # The broker. 512 MB and noeviction: an evicted message is a dropped job, so a
+  # full queue refuses writes and `jobs.submit` falls back to the in-process
+  # executor rather than accepting work it will never run.
+  redis:
+    image: docker.io/library/redis:7-alpine
+    command: >
+      redis-server --bind 127.0.0.1 --port 6379
+      --appendonly yes --appendfsync everysec
+      --maxmemory 512mb --maxmemory-policy noeviction --save ""
+    network_mode: host
+    volumes:
+      - ./redis-data:/data
+    mem_limit: 768m
+    restart: unless-stopped
+
+  # Model work, one at a time. Six concurrent requests OOM-killed vLLM on this
+  # host; the queue exists so that cannot happen through the job system.
+  worker-model:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:5432/${POSTGRES_DB}
+    network_mode: host
+    command: >
+      celery -A app.worker.celery_app:celery_app worker
+      --loglevel=INFO --queues=kb-model --concurrency=1
+      --pool=threads --prefetch-multiplier=1 --hostname=kb-model@%h
+    volumes:
+      - ./originals:/app/originals
+      - ./uploads:/app/uploads
+      - ./instances:/app/instances
+      - ./upload-staging:/app/upload-staging
+    mem_limit: 3g
+    restart: unless-stopped
+    depends_on:
+      - redis
+
+  # Ingestion and parsing: CPU and disk, no model. Two at once is useful and
+  # must not queue behind a card regeneration.
+  worker-io:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:5432/${POSTGRES_DB}
+    network_mode: host
+    command: >
+      celery -A app.worker.celery_app:celery_app worker
+      --loglevel=INFO --queues=kb-io --concurrency=2
+      --pool=threads --prefetch-multiplier=1 --hostname=kb-io@%h
+    volumes:
+      - ./originals:/app/originals
+      - ./uploads:/app/uploads
+      - ./instances:/app/instances
+      - ./upload-staging:/app/upload-staging
+    mem_limit: 3g
+    restart: unless-stopped
+    depends_on:
+      - redis

@@ -1,0 +1,44 @@
+# Celery worker for ingestion and upload import — concurrency 2.
+#
+# This queue parses documents: expanding an archive, extracting text from PDF and
+# Office files, hashing, inserting. It is CPU- and disk-bound and never calls the
+# model server, so it can safely run two at once — and must not be stuck behind a
+# card regeneration that holds the model queue for an hour.
+#
+# Why it is a separate container rather than a second queue on the model worker:
+# Celery's `--concurrency` is per worker process, not per queue. Two queues on one
+# worker share one concurrency, which would either serialise uploads or let model
+# work run wide. Two containers, two concurrency settings, one queue each.
+#
+# --pool=threads for the same reason as the model worker: two prefork children
+# each import the whole application, and threads share the interpreter.
+[Unit]
+Description=Metamorph worker — ingestion queue (2 at a time)
+After=network-online.target metamorph-redis.service parcimonie-pg.service
+Wants=network-online.target metamorph-redis.service
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Container]
+Image=localhost/metamorph-backend:latest
+ContainerName=metamorph-worker-io
+Network=host
+EnvironmentFile=/home/edouard/parcimonie/metamorph/.env
+Volume=/home/edouard/parcimonie/metamorph/originals:/app/originals:Z
+Volume=/home/edouard/parcimonie/metamorph/uploads:/app/uploads:Z
+Volume=/home/edouard/parcimonie/metamorph/registry:/app/registry:ro,Z
+Volume=/home/edouard/parcimonie/metamorph/instances:/app/instances:Z
+# The staging directory an upload was written to. The API and this worker must
+# mount the same host path at the same container path, or the job cannot find its
+# own input.
+Volume=/home/edouard/parcimonie/metamorph/upload-staging:/app/upload-staging:z
+Exec=celery -A app.worker.celery_app:celery_app worker --loglevel=INFO --queues=kb-io --concurrency=2 --pool=threads --prefetch-multiplier=1 --hostname=kb-io
+
+[Service]
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=180
+MemoryMax=3G
+
+[Install]
+WantedBy=default.target

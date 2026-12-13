@@ -1,0 +1,46 @@
+# Redis — the Celery broker.
+#
+# Scope: this instance holds a *queue*, not a cache and not a database. Losing
+# the queue means a job must be re-submitted; the job row in PostgreSQL is what
+# says so, which is why this can be replaced without losing the record of what
+# was asked for.
+#
+# Why appendonly: a queued-but-unstarted job is a curator's upload or a card
+# regeneration. Without persistence, a host reboot between "queued" and "started"
+# silently discards it and the job row sits at `queued` until something notices.
+# AOF with everysec bounds the loss to one second of queue writes.
+#
+# Why noeviction: Redis's default policy under memory pressure is to evict keys,
+# and for a queue an evicted message is a dropped job — with no error anywhere
+# that a person would see. `noeviction` refuses the write instead, which makes
+# `jobs.submit` take its documented fallback to the in-process executor. Failing
+# loudly and running locally beats accepting a job and forgetting it.
+[Unit]
+Description=Metamorph job queue (Redis)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Container]
+Image=docker.io/library/redis:7-alpine
+ContainerName=metamorph-redis
+Network=host
+Exec=redis-server --bind 127.0.0.1 --port 6379 --appendonly yes --appendfsync everysec --maxmemory 512mb --maxmemory-policy noeviction --save ""
+Volume=/home/edouard/parcimonie/metamorph/redis-data:/data:Z
+# 512 MB: the payload of a job is a page id, a list of staged paths and a flag.
+# A queue that needs more than this is a queue that is not being drained, and
+# noeviction turns that into a visible refusal rather than a memory leak.
+HealthCmd=redis-cli -h 127.0.0.1 ping
+HealthInterval=30s
+HealthRetries=3
+HealthStartPeriod=10s
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=120
+MemoryMax=768M
+
+[Install]
+WantedBy=default.target

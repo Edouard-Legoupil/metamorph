@@ -219,6 +219,11 @@ originals/*
 # potentially gigabytes. They are user documents, not source — committing them
 # would put someone else's corpus in the repository.
 uploads/
+# Runtime state for the job queue. Staging holds a curator's upload between the
+# request and the job; redis-data is the broker's append-only log. Neither is
+# source, and both can be large.
+upload-staging/
+redis-data/
 backend/uploads/
 metamoprh.zip
 .specify/sp

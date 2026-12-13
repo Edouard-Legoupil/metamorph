@@ -2,11 +2,13 @@
 #
 # Start the Metamorph stack locally with Podman or Docker Compose.
 #
-# One service: the backend image builds the React bundle, serves it from
-# FastAPI, and reads PostgreSQL, the LLM and the embedding server from the host
-# (see docker-compose.yml). There is no Redis, no Celery, no MinIO, no Wiki.js
-# and no nginx in this stack; asking for them here is what made this script
-# fail its own health checks.
+# Brings up docker-compose.yml: the backend image (which builds the React bundle
+# and serves it from FastAPI), a Redis broker and two Celery workers, reading
+# PostgreSQL and the model servers from the host. With KB_JOB_BACKEND=thread the
+# three queue services do nothing and only the backend matters.
+#
+# No MinIO, no Wiki.js, no nginx: there is no object store, no wiki product and
+# no proxy in this stack.
 #
 # Usage:
 #   ./start_c.sh              # build and start
@@ -158,6 +160,32 @@ fi
 log_info "Health: $health"
 if ! grep -q '"status": *"ok"' <<<"$health"; then
   log_warn "Health response does not report status ok: $health"
+fi
+
+# The backend answering does not mean the stack works. With the queue backend
+# selected, a job submitted while a worker is down sits at `queued` and the UI
+# shows a progress bar that never moves — the failure looks like slowness, so it
+# is checked here rather than discovered later.
+JOB_BACKEND="$(grep -E '^KB_JOB_BACKEND=' .env 2>/dev/null | cut -d= -f2- | tr -d ' "'"'"'' || true)"
+JOB_BACKEND="${JOB_BACKEND:-thread}"
+if [[ "$JOB_BACKEND" == "celery" ]]; then
+  log_info "Checking the job queue (KB_JOB_BACKEND=celery)..."
+  if ! podman exec metamorph-redis redis-cli ping 2>/dev/null | grep -q PONG; then
+    log_error "Redis is not answering: jobs will fall back to running in-process."
+    log_error "The application still works; check 'podman logs metamorph-redis'."
+  else
+    for q in kb-model kb-io; do
+      worker="metamorph-worker-${q#kb-}"
+      if [[ "$(podman inspect -f '{{.State.Running}}' "$worker" 2>/dev/null)" != "true" ]]; then
+        log_error "$worker is not running: jobs on $q will queue and never start."
+        log_error "Recent logs:"; podman logs --tail=20 "$worker" >&2 || true
+      else
+        log_info "  $q worker running"
+      fi
+    done
+  fi
+else
+  log_info "Jobs run in-process (KB_JOB_BACKEND=$JOB_BACKEND); no broker needed."
 fi
 
 log_info "Metamorph is up:"

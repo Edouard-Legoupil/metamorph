@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 
 from app.core import authz as authz_module
 from app.core.security import get_api_key, get_principal, require_permission
-from app.services.kb import design_assistant, jobs
+from app.services.kb import design_assistant, job_tasks, jobs, observe as observe_lib
 from app.services.kb import ontology as ontology_lib
 from app.services.kb import (
     corrections,
@@ -463,6 +463,25 @@ def metrics(
         data = service.metrics(db, local.id)
         data["auto_accept"]["threshold"] = local.auto_accept_threshold
         return data
+
+
+@router.get("/instances/{instance_id}/observe")
+def observe(
+    instance_id: str,
+    window_hours: int = Query(24, ge=1, le=720, description="Look-back window for activity, failures and model usage"),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """One read-only snapshot of what the system is doing and what is wrong.
+
+    Health of the database, the job queue and each model endpoint; recent jobs,
+    audit events and crawls; the defects worth acting on; model usage; embedding
+    coverage — plus the **findings** derived from them, which is the part a person
+    would otherwise have to work out from the numbers.
+
+    Read-only by construction: nothing here retries, repairs or writes.
+    """
+    with instance_session(instance_id) as (local, db):
+        return observe_lib.snapshot(db, local, window_hours=window_hours)
 
 
 @router.get("/instances/{instance_id}/audit")
@@ -1138,44 +1157,26 @@ async def upload_documents(
         len(received),
     )
 
-    def work(db, job: str) -> Dict[str, Any]:
-        # Paths, not bytes: an archive opened by path streams member by member,
-        # while the same archive passed as bytes is resident in full before any
-        # extraction begins.
-        try:
-            result = uploads.import_uploads(
-                db,
-                db.get(service.KBInstance, local_id),
-                [(name, path) for name, path in received],
-                source_name=source_name,
-                source_id=source_id,
-                actor=actor,
-                on_progress=lambda stage, done, total: jobs.progress(
-                    local_id, job, stage=stage, done=done, total=total
-                ),
-            )
-        finally:
-            # In a `finally`, not only on success. A failed import used to leave
-            # the archive on disk: five gigabytes of a curator's upload sitting in
-            # /tmp, once per failed attempt.
-            jobs.clear_staging(local_id, job_id)
-        return {
-            "imported": result["imported"],
-            "duplicates": result["duplicates"],
-            # Documents re-converted from the file just uploaded because their
-            # original was never kept. Reported separately from "imported":
-            # nothing new entered the registry, but a document changed.
-            "upgraded": result.get("upgraded", 0),
-            "unreadable": result["unreadable"],
-            "problems": result["problems"],
-            "site": result["site"],
-            "bytes_received": total_bytes,
-        }
-
-    jobs.submit(local_id, job_id, work)
+    # The work is named and its inputs are data, so it can run in another
+    # process: a closure captures this request's session and cannot be sent to a
+    # worker. The staging directory is passed as a path and is mounted into the
+    # worker at the same place.
+    dispatch = jobs.submit(
+        local_id,
+        job_id,
+        job_tasks.TASK_UPLOAD_IMPORT,
+        {
+            "files": [[name, path] for name, path in received],
+            "source_name": source_name,
+            "source_id": source_id,
+            "actor": actor,
+            "total_bytes": total_bytes,
+        },
+    )
     return {
         "job_id": job_id,
         "status": "queued",
+        "dispatch": dispatch,
         "files": [name for name, _path in received],
         "bytes_received": total_bytes,
         "receive_seconds": round(receive_seconds, 2),
@@ -1963,34 +1964,44 @@ def run_pipeline(
         job_id = job.id
         local_id = local.id
 
-    def work(db, job: str) -> Dict[str, Any]:
-        instance = db.get(service.KBInstance, local_id)
-        result = service.run_pipeline(
-            db,
-            instance,
-            actor=api_key,
-            on_progress=lambda stage, done, total: jobs.progress(
-                local_id, job, stage=stage, done=done, total=total
-            ),
-        )
-        return {
-            "ingested": (result.get("ingestion") or {}).get("ingested", 0),
-            "indexed": (result.get("indexing") or {}).get("indexed", 0),
-            "suggestions": len(result.get("suggestions_created") or []),
-        }
-
-    jobs.submit(local_id, job_id, work)
-    return {"job_id": job_id, "status": "queued", "poll": f"/instances/{instance_id}/jobs/{job_id}"}
+    dispatch = jobs.submit(
+        local_id, job_id, job_tasks.TASK_RUN_PIPELINE, {"actor": api_key}
+    )
+    return {
+        "job_id": job_id,
+        "status": "queued",
+        "dispatch": dispatch,
+        "poll": f"/instances/{instance_id}/jobs/{job_id}",
+    }
 
 
 @router.get("/instances/{instance_id}/graph")
 def graph(
     instance_id: str,
     limit: int = Query(200, ge=1, le=1000),
+    include_rejected: bool = Query(
+        False, description="Include nodes a type check has rejected"
+    ),
+    status: Optional[str] = Query(
+        None, description="Only nodes with this status (e.g. rejected)"
+    ),
     api_key: str = Depends(get_api_key),
 ) -> Dict[str, Any]:
     with instance_session(instance_id) as (local, db):
-        return service.graph_view(db, local.id, limit=limit)
+        return service.graph_view(
+            db, local.id, limit=limit, include_rejected=include_rejected, status=status
+        )
+
+
+@router.post("/instances/{instance_id}/entities/{entity_id}/restore")
+def restore_entity(
+    instance_id: str,
+    entity_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Put back a graph node that a type check rejected, if a person disagrees."""
+    with instance_session(instance_id) as (local, db):
+        return {"entity": _call(service.restore_entity, db, local, entity_id, actor=api_key)}
 
 
 @router.get("/instances/{instance_id}/search")
@@ -2083,6 +2094,24 @@ def generate_suggestions(
     with instance_session(instance_id) as (local, db):
         created = service.generate_suggestions(db, local, actor=api_key)
         return {"created": created, "suggestions": service.list_suggestions(db, local.id)}
+
+
+@router.post("/instances/{instance_id}/mentions/promote")
+def promote_mentions(
+    instance_id: str,
+    min_documents: int = Query(5, ge=1, le=1000),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Promote names attested in many documents from `mentioned` to `proposed`.
+
+    A name seen once is a reference; a name hundreds of documents use is a fact
+    about the corpus. Promotion is what lets a well-attested entity carry a card
+    without an extractor having invented a property for it.
+    """
+    with instance_session(instance_id) as (local, db):
+        return service.promote_corroborated_mentions(
+            db, local, actor=api_key, min_documents=min_documents
+        )
 
 
 @router.post("/instances/{instance_id}/suggestions/auto-accept")
@@ -2427,31 +2456,16 @@ def regenerate_page(
         )
         job_id = job.id
 
-    def work(db, job: str) -> Dict[str, Any]:
-        instance = db.get(service.KBInstance, local_id)
-        result = service.regenerate_page(
-            db,
-            instance,
-            page_id,
-            force=force,
-            actor=api_key,
-            on_progress=lambda stage, done, total: jobs.progress(
-                local_id, job, stage=stage, done=done, total=total
-            ),
-        )
-        report = result.get("report") or []
-        return {
-            "sections": len(report),
-            "skipped_manual_edit": len(
-                [item for item in report if item.get("status") == "skipped_manual_edit"]
-            ),
-            "version": (result.get("page") or {}).get("version"),
-        }
-
-    jobs.submit(local_id, job_id, work)
+    dispatch = jobs.submit(
+        local_id,
+        job_id,
+        job_tasks.TASK_REGENERATE_PAGE,
+        {"page_id": page_id, "force": force, "actor": api_key},
+    )
     return {
         "job_id": job_id,
         "status": "queued",
+        "dispatch": dispatch,
         "poll": f"/instances/{instance_id}/jobs/{job_id}",
     }
 
@@ -2495,24 +2509,124 @@ def refresh_cards(
         )
         job_id = job.id
 
-    def work(db, job: str) -> Dict[str, Any]:
-        instance = db.get(service.KBInstance, local_id)
-        result = service.refresh_stale_cards(
-            db,
-            instance,
-            actor=api_key,
-            on_progress=lambda stage, done, total: jobs.progress(
-                local_id, job, stage=stage, done=done, total=total
-            ),
-        )
-        return {
-            "refreshed": result["refreshed"],
-            "needs_review": len(result["needs_review"]),
-            "deferred": result["deferred"],
-        }
+    dispatch = jobs.submit(
+        local_id, job_id, job_tasks.TASK_REFRESH_STALE_CARDS, {"actor": api_key}
+    )
+    return {
+        "job_id": job_id,
+        "status": "queued",
+        "dispatch": dispatch,
+        "poll": f"/instances/{instance_id}/jobs/{job_id}",
+    }
 
-    jobs.submit(local_id, job_id, work)
-    return {"job_id": job_id, "status": "queued"}
+
+class BulkDeletePages(BaseModel):
+    """Delete a chosen set of cards.
+
+    ``remember`` keeps the deleted cards from being proposed again on the next
+    suggestion run. It is on by default because deleting a card is a decision;
+    turn it off for a deliberate clean-out, where the point is to start over.
+    """
+
+    page_ids: List[str] = Field(min_length=1, max_length=5000)
+    remember: bool = True
+    reason: Optional[str] = Field(default=None, max_length=500)
+
+
+@router.post("/instances/{instance_id}/pages/bulk-delete")
+def bulk_delete_pages(
+    instance_id: str,
+    payload: BulkDeletePages,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Delete several cards in one transaction.
+
+    Declared before the single-card routes so ``bulk-delete`` is never read as
+    a page id. Unknown ids are reported in ``missing`` rather than failing the
+    whole request: the caller sent a set, and the rest of it should still go.
+    """
+    with instance_session(instance_id) as (local, db):
+        return service.delete_pages(
+            db,
+            local,
+            payload.page_ids,
+            actor=api_key,
+            remember=payload.remember,
+            reason=payload.reason,
+        )
+
+
+@router.delete("/instances/{instance_id}/pages/{page_id}")
+def delete_page(
+    instance_id: str,
+    page_id: str,
+    remember: bool = Query(True, description="Do not propose this card again"),
+    reason: Optional[str] = Query(None, max_length=500),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Delete one card. The graph entity and its facts are kept."""
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            service.delete_page,
+            db,
+            local,
+            page_id,
+            actor=api_key,
+            remember=remember,
+            reason=reason,
+        )
+
+
+@router.post("/instances/{instance_id}/cards/regenerate-all")
+def regenerate_all_cards(
+    instance_id: str,
+    payload: Optional[RegenerateRequest] = None,
+    include_approved: bool = Query(
+        False, description="Also rewrite approved cards (voids the approval)"
+    ),
+    background: bool = Query(
+        True, description="Return a job id immediately instead of waiting"
+    ),
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Rewrite every section of every card, as one job.
+
+    The on-demand counterpart of the stale-card refresh: after a corpus change
+    or an ontology edit, every card is out of date at once, and fixing them one
+    at a time is not a workflow.
+    """
+    force = bool(payload.force) if payload else False
+
+    if not background:
+        with instance_session(instance_id) as (local, db):
+            return _call(
+                service.regenerate_all_cards,
+                db,
+                local,
+                force=force,
+                include_approved=include_approved,
+                actor=api_key,
+            )
+
+    with instance_session(instance_id) as (local, db):
+        local_id = local.id
+        job = jobs.create(
+            db, local_id, kind=jobs.KIND_PIPELINE, stage="regenerating every card", actor=api_key
+        )
+        job_id = job.id
+
+    dispatch = jobs.submit(
+        local_id,
+        job_id,
+        job_tasks.TASK_REGENERATE_ALL_CARDS,
+        {"force": force, "include_approved": include_approved, "actor": api_key},
+    )
+    return {
+        "job_id": job_id,
+        "status": "queued",
+        "dispatch": dispatch,
+        "poll": f"/instances/{instance_id}/jobs/{job_id}",
+    }
 
 
 @router.post("/instances/{instance_id}/pages/{page_id}/approve")

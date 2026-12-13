@@ -1,0 +1,51 @@
+# Celery worker for model work — concurrency 1, and that is the whole point.
+#
+# Everything on this queue calls the model server. Measured on this host: vLLM
+# holds ~28 GiB of a 59 GiB machine, and six concurrent requests reached an
+# 18.7 GB peak and were OOM-killed. A killed model server does not fail one
+# request; it makes every card in flight fall back to a facts dump, which reads
+# as "the corpus has no evidence" rather than "the model died".
+#
+# So this worker takes one job at a time. A second card regeneration does not
+# start until the first finishes — that is the load management, not a limitation.
+#
+# --pool=threads, not the default prefork: each prefork child is a separate
+# process importing the whole application (SQLAlchemy, the document converters,
+# torch transitively). With concurrency 1 there is no parallelism to gain from
+# processes, and threads share one interpreter's memory. The job code already
+# opens its own session per job, so it is thread-safe by construction.
+[Unit]
+Description=Metamorph worker — model queue (serial)
+After=network-online.target metamorph-redis.service parcimonie-pg.service
+Wants=network-online.target metamorph-redis.service
+# Not Requires on the model server: the worker must start and wait rather than
+# take the API down with it. A job submitted while vLLM is booting will fail its
+# request and record that on the job row.
+Wants=llm-reasoning.service llm-embed.service
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Container]
+Image=localhost/metamorph-backend:latest
+ContainerName=metamorph-worker-model
+Network=host
+EnvironmentFile=/home/edouard/parcimonie/metamorph/.env
+# Same bind mounts as the API: a worker reads the registry, writes originals and
+# sessions, and must see the staging directory the API wrote an upload into.
+Volume=/home/edouard/parcimonie/metamorph/originals:/app/originals:Z
+Volume=/home/edouard/parcimonie/metamorph/uploads:/app/uploads:Z
+Volume=/home/edouard/parcimonie/metamorph/registry:/app/registry:ro,Z
+Volume=/home/edouard/parcimonie/metamorph/instances:/app/instances:Z
+Volume=/home/edouard/parcimonie/metamorph/upload-staging:/app/upload-staging:z
+Exec=celery -A app.worker.celery_app:celery_app worker --loglevel=INFO --queues=kb-model --concurrency=1 --pool=threads --prefetch-multiplier=1 --hostname=kb-model
+
+[Service]
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=180
+# Room for the application plus one document in flight. The model itself lives in
+# llm-reasoning, not here.
+MemoryMax=3G
+
+[Install]
+WantedBy=default.target

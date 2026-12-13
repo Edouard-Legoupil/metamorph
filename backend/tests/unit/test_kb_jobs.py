@@ -162,6 +162,82 @@ def test_interrupting_stale_jobs_marks_them_failed_with_a_reason(kb):
     assert jobs.get(db, instance.id, finished.id)["status"] == "complete"
 
 
+def test_a_celery_owned_job_is_not_declared_dead_at_startup(kb):
+    """The web process does not own a Celery job.
+
+    A queued Celery message is still in Redis and a running task lives in another
+    container. Failing the row here made ``jobs._run`` treat the worker's
+    redelivery as already handled, so a curator's upload could vanish while the
+    row claimed it had been interrupted.
+    """
+    from datetime import datetime, timezone
+
+    from app.models.sql.kb import KBJob
+    from app.services.kb import jobs
+
+    db, instance = kb
+    queued = jobs.create(db, instance.id, kind=jobs.KIND_UPLOAD, total=1)
+    running = jobs.create(db, instance.id, kind=jobs.KIND_PIPELINE, total=3)
+    for job_id, status in ((queued.id, jobs.QUEUED), (running.id, jobs.RUNNING)):
+        row = db.get(KBJob, job_id)
+        row.status = status
+        row.detail = {"dispatched_to": "celery"}
+        row.started_at = datetime.now(timezone.utc)
+    db.commit()
+
+    assert jobs.interrupt_stale(instance.id, db) == 0
+
+    db.expire_all()
+    assert jobs.get(db, instance.id, queued.id)["status"] == "queued"
+    assert jobs.get(db, instance.id, running.id)["status"] == "running"
+
+
+def test_a_celery_row_past_the_visibility_window_is_reclaimed(kb):
+    """The age bound is the backstop for a message the broker lost.
+
+    Celery redelivers an unacked message after its visibility timeout (12 hours
+    in ``celery_app``). Past that window nothing will deliver the row again, so
+    leaving it ``queued`` would make the UI poll a job nobody runs.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from app.models.sql.kb import KBJob
+    from app.services.kb import jobs
+
+    db, instance = kb
+    job = jobs.create(db, instance.id, kind=jobs.KIND_UPLOAD, total=1)
+    row = db.get(KBJob, job.id)
+    row.detail = {"dispatched_to": "celery"}
+    row.created_at = datetime.now(timezone.utc) - timedelta(days=2)
+    db.commit()
+
+    assert jobs.interrupt_stale(instance.id, db) == 1
+
+    db.expire_all()
+    assert jobs.get(db, instance.id, job.id)["status"] == "failed"
+
+
+def test_a_wrapped_failure_reports_its_cause_not_the_wrapper():
+    """A poisoned session used to hide the real defect behind a rollback error.
+
+    The recorded rows said ``PendingRollbackError`` and the foreign-key violation
+    that caused it was cut off by the column limit, so the operator was told how
+    the failure was wrapped instead of why it happened.
+    """
+    from app.services.kb.jobs import _failure_message
+
+    original = ValueError("(psycopg2.errors.ForeignKeyViolation) Key (page_id)=(kbp_x) is not present")
+    wrapper = RuntimeError(
+        "This Session's transaction has been rolled back due to a previous "
+        f"exception during flush. Original exception was: {original}"
+    )
+
+    message = _failure_message(wrapper)
+
+    assert "ForeignKeyViolation" in message
+    assert "original cause" in message
+
+
 def test_recent_jobs_are_newest_first(kb):
     db, instance = kb
     from app.services.kb import jobs

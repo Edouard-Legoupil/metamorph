@@ -51,6 +51,10 @@ Volume=/home/edouard/parcimonie/metamorph/registry:/app/registry:ro,Z
 # or stops the matching metamorph-kb-mcp@<slug> unit. The directory is the only
 # channel between the application and the per-instance MCP servers.
 Volume=/home/edouard/parcimonie/metamorph/instances:/app/instances:Z
+# Where an upload waits between the request and the job that imports it. Shared
+# with both workers at the same container path, so a job queued here can be
+# picked up by a worker there and still find its files.
+Volume=/home/edouard/parcimonie/metamorph/upload-staging:/app/upload-staging:z
 
 [Service]
 Restart=on-failure

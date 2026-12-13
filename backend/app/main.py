@@ -90,7 +90,8 @@ async def lifespan(app: FastAPI):
     try:
         # A worker killed mid-job leaves its row saying "running" forever, and a UI
         # polling it spins on work nobody is doing. Every knowledge base is marked
-        # at startup so an interrupted job reports as interrupted.
+        # at startup, but only rows this process ran: a Celery job is owned by the
+        # broker and must be left for redelivery, not declared dead here.
         from app.models.sql.kb import KBInstance
         from app.services.kb.jobs import interrupt_stale
         from app.services.kb.session import control_session, instance_session
