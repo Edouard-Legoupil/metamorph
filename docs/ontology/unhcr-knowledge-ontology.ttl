@@ -2528,6 +2528,523 @@
   rdfs:label   "has intervention category" ;
   rdfs:comment "Classifies an InterventionType using the :InterventionCategoryScheme." .
 
+# ============================================================================
+# K.  IATI-aligned property vocabulary, derived from UNHCR's published activity
+#     export (unhcr-activities-2025-reloaded.xml, IATI standard 2.03).
+# ============================================================================
+#
+# Why this section exists
+# -----------------------
+# The IATI export is the richest structured statement UNHCR makes about its own
+# operations, and until now almost none of it could become a graph fact: `Country`
+# declared only `iso3`, `Organisation` declared no properties at all, and no
+# corpus table carries an ISO-3 column. Extraction was therefore correct and
+# inert — 124 activities, 4,552 transactions and 2,509 sector shares produced
+# zero properties.
+#
+# Every property below is named for the IATI element or attribute it comes from,
+# and the counts in the comment are the occurrences in that file, so the
+# vocabulary is measured against the data rather than anticipated. Where IATI
+# reuses one element across several vocabularies (sector, aid type), the code and
+# the vocabulary are separate properties and stay separate facts.
+
+# --- IATIActivity: activity-level attributes (124 activities) ---------------
+
+:activityStatus a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "activity status code" ;
+  rdfs:comment "IATI activity-status/@code (1 pipeline, 2 implementation, 3 finalisation, 4 closed, 5 cancelled). 124 occurrences." .
+
+:activityScopeCode a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "activity scope code" ;
+  rdfs:comment "IATI activity-scope/@code: the geographic granularity of the activity. 124 occurrences." .
+
+:collaborationTypeCode a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "collaboration type code" ;
+  rdfs:comment "IATI collaboration-type/@code. 124 occurrences (all code 4: bilateral)." .
+
+:defaultFlowTypeCode a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "default flow type code" ;
+  rdfs:comment "IATI default-flow-type/@code, the default flow type for the activity's transactions. 124 occurrences." .
+
+:defaultFinanceTypeCode a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "default finance type code" ;
+  rdfs:comment "IATI default-finance-type/@code. 124 occurrences." .
+
+:defaultAidTypeCode a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "default aid type code" ;
+  rdfs:comment "IATI default-aid-type/@code, the aid type applied when a transaction does not state its own. 124 occurrences." .
+
+:defaultTiedStatus a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "default tied status code" ;
+  rdfs:comment "IATI default-tied-status/@code: whether the activity's aid is tied. 124 occurrences." .
+
+:defaultCurrency a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "default currency" ;
+  rdfs:comment "IATI iati-activity/@default-currency for amounts that state no currency of their own. 124 occurrences (USD)." .
+
+:hierarchyLevel a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "hierarchy level" ;
+  rdfs:comment "IATI iati-activity/@hierarchy: the level of the activity in the reporting hierarchy. 124 occurrences." .
+
+:isHumanitarian a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:boolean ;
+  rdfs:label   "humanitarian flag" ;
+  rdfs:comment "IATI iati-activity/@humanitarian: whether the activity is humanitarian. 124 occurrences." .
+
+:capitalSpendPercentage a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:decimal ;
+  rdfs:label   "capital spend percentage" ;
+  rdfs:comment "IATI capital-spend/@percentage: the share of the activity that is capital expenditure. 124 occurrences." .
+
+:reportingOrgRef a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "reporting organisation reference" ;
+  rdfs:comment "IATI reporting-org/@ref: the organisation publishing the activity (XM-DAC-41121 for UNHCR). 124 occurrences." .
+
+:reportingOrgTypeCode a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "reporting organisation type code" ;
+  rdfs:comment "IATI reporting-org/@type, an OECD DAC organisation type code. 124 occurrences." .
+
+:lastUpdatedDatetime a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:dateTime ;
+  rdfs:label   "last updated" ;
+  rdfs:comment "IATI iati-activity/@last-updated-datetime. 124 occurrences." .
+
+:activityStartDate a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:date ;
+  rdfs:label   "activity start date" ;
+  rdfs:comment "IATI activity-date[@type=1 or 2]/@iso-date: the planned or actual start. 248 occurrences." .
+
+:activityEndDate a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:date ;
+  rdfs:label   "activity end date" ;
+  rdfs:comment "IATI activity-date[@type=3 or 4]/@iso-date: the planned or actual end. 248 occurrences." .
+
+:conditionAttached a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "conditions attached" ;
+  rdfs:comment "IATI conditions/@attached: whether the activity carries attached conditions. 124 occurrences." .
+
+:policyMarkerCode a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "policy marker code" ;
+  rdfs:comment "IATI policy-marker/@code (with @significance). Repeated: an activity carries several markers. 87 occurrences." .
+
+:policyMarkerSignificance a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "policy marker significance" ;
+  rdfs:comment "IATI policy-marker/@significance: 0 not targeted, 1 significant, 2 principal, 3 principal and significant. 87 occurrences." .
+
+:humanitarianScopeCode a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "humanitarian scope code" ;
+  rdfs:comment "IATI humanitarian-scope/@code: the humanitarian response plan or appeal the activity belongs to. 59 occurrences." .
+
+:tagCode a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "tag code" ;
+  rdfs:comment "IATI tag/@code in its declared vocabulary. Repeated: an activity carries several tags. 643 occurrences." .
+
+# --- IATIActivity: facts the export states about the activity itself -------
+#
+# These are the repeated, aggregate facts an activity carries directly: its own
+# title, the sector shares it reports, and the organisations named as
+# participants. A segment of the export can state several of each, which is why
+# the property store keeps a history per value rather than one value.
+
+:activityTitle a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "activity title" ;
+  rdfs:comment "The English narrative of the activity's title. 124 occurrences." .
+
+:sectorCode a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "sector code" ;
+  rdfs:comment "IATI sector/@code as a share of the activity. The code means nothing without @vocabulary, so both are recorded. 2,509 occurrences." .
+
+:sectorVocabulary a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "sector vocabulary code" ;
+  rdfs:comment "IATI sector/@vocabulary: which code list the sector belongs to (1 CRS, 10 UNHCR strategic, 12 humanitarian, 98 impact, 99 outcome). 2,509 occurrences." .
+
+:sectorPercentage a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:decimal ;
+  rdfs:label   "sector percentage" ;
+  rdfs:comment "IATI sector/@percentage: the share of the activity attributed to the sector. 2,509 occurrences." .
+
+:sectorLabel a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "sector label" ;
+  rdfs:comment "The narrative text of the IATI sector element. 2,509 occurrences." .
+
+:participatingOrgRef a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "participating organisation reference" ;
+  rdfs:comment "IATI participating-org/@ref. 1,557 occurrences." .
+
+:participatingOrgName a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "participating organisation name" ;
+  rdfs:comment "The narrative name of an IATI participating-org, kept even when the name cannot stand as a node of its own. 1,562 occurrences." .
+
+:hasParticipatingOrg a owl:ObjectProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   :Organisation ;
+  rdfs:label   "has participating organisation" ;
+  rdfs:comment "A direct edge from an activity to an organisation taking part in it, with @role recorded on the organisation as orgRoleCode." .
+
+# --- IATIActivity: relationships to the records it contains ----------------
+
+:hasRecipientCountry a owl:ObjectProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   :Country ;
+  rdfs:label   "has recipient country" ;
+  rdfs:comment "IATI recipient-country: a country the activity delivers in. 101 declarations, an explicit country claim that a gazetteer mention cannot make." .
+
+:hasBudget a owl:ObjectProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   :Budget ;
+  rdfs:label   "has budget" ;
+  rdfs:comment "IATI budget: a budget line of the activity. 116 occurrences." .
+
+:hasIndicator a owl:ObjectProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   :Indicator ;
+  rdfs:label   "has indicator" ;
+  rdfs:comment "IATI result/indicator: an indicator the activity reports against. 2,873 occurrences." .
+
+:hasDocumentLink a owl:ObjectProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   :Document ;
+  rdfs:label   "has document link" ;
+  rdfs:comment "IATI document-link: a document the activity points to. 2,094 occurrences." .
+
+# --- IATITransaction: the amounts and the parties -------------------------
+
+:transactionRef a owl:DatatypeProperty ;
+  rdfs:domain  :IATITransaction ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "transaction reference" ;
+  rdfs:comment "IATI transaction/@ref: the donor's or provider's own reference. 3,425 occurrences." .
+
+:providerOrgRef a owl:DatatypeProperty ;
+  rdfs:domain  :IATITransaction ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "provider organisation reference" ;
+  rdfs:comment "IATI provider-org/@ref: the organisation providing the funds. 4,075 occurrences." .
+
+:providerOrgTypeCode a owl:DatatypeProperty ;
+  rdfs:domain  :IATITransaction ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "provider organisation type code" ;
+  rdfs:comment "IATI provider-org/@type, an OECD DAC organisation type code. 4,080 occurrences." .
+
+:providerActivityId a owl:DatatypeProperty ;
+  rdfs:domain  :IATITransaction ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "provider activity identifier" ;
+  rdfs:comment "IATI provider-org/@provider-activity-id: the provider's own identifier for the activity. 879 occurrences." .
+
+:receiverOrgRef a owl:DatatypeProperty ;
+  rdfs:domain  :IATITransaction ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "receiver organisation reference" ;
+  rdfs:comment "IATI receiver-org/@ref: the organisation receiving the funds. 357 occurrences." .
+
+:receiverOrgTypeCode a owl:DatatypeProperty ;
+  rdfs:domain  :IATITransaction ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "receiver organisation type code" ;
+  rdfs:comment "IATI receiver-org/@type. 357 occurrences." .
+
+:providerOrg a owl:ObjectProperty ;
+  rdfs:domain  :IATITransaction ;
+  rdfs:range   :Organisation ;
+  rdfs:label   "provider organisation" ;
+  rdfs:comment "The organisation that provided the funds: a typed edge from the money to the party, rather than a name in a string." .
+
+:receiverOrg a owl:ObjectProperty ;
+  rdfs:domain  :IATITransaction ;
+  rdfs:range   :Organisation ;
+  rdfs:label   "receiver organisation" ;
+  rdfs:comment "The organisation that received the funds." .
+
+# --- Country: the codes a country is actually keyed by ---------------------
+
+:iso2Code a owl:DatatypeProperty ;
+  rdfs:domain  :Country ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "ISO 3166-1 alpha-2 code" ;
+  rdfs:comment "The two-letter country code used by IATI recipient-country/@code (AR, BR, CD). The corpus keys countries by this, not by ISO-3, which is why `iso3` alone produced no facts." .
+
+:recipientCountryCode a owl:DatatypeProperty ;
+  rdfs:domain  :Country ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "IATI recipient country code" ;
+  rdfs:comment "The verbatim IATI recipient-country/@code as published, when a deployment reports something other than ISO alpha-2." .
+
+# --- Organisation: identity as IATI states it -----------------------------
+
+:orgRef a owl:DatatypeProperty ;
+  rdfs:domain  :Organisation ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "organisation reference" ;
+  rdfs:comment "The IATI organisation identifier (XM-DAC-41121, XM-DAC-3-1, US-GOV-11). 1,686 participating-org plus 124 reporting-org references." .
+
+:orgTypeCode a owl:DatatypeProperty ;
+  rdfs:domain  :Organisation ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "organisation type code" ;
+  rdfs:comment "The OECD DAC organisation type code (10 government, 40 multilateral, 22 don't know, 70 private sector). 1,686 occurrences." .
+
+:orgRoleCode a owl:DatatypeProperty ;
+  rdfs:domain  :Organisation ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "organisation role code" ;
+  rdfs:comment "IATI participating-org/@role: 1 funding, 2 accountable, 3 extending, 4 implementing. 1,562 occurrences." .
+
+:acronym a owl:DatatypeProperty ;
+  rdfs:domain  :Organisation ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "acronym" ;
+  rdfs:comment "The short form of the organisation's name, where the corpus states one (UNHCR, AECID, DANIDA)." .
+
+:contactEmail a owl:DatatypeProperty ;
+  rdfs:domain  :ContactInfo ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "contact email" ;
+  rdfs:comment "IATI contact-info/email. 124 occurrences." .
+
+:contactWebsite a owl:DatatypeProperty ;
+  rdfs:domain  :ContactInfo ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "contact website" ;
+  rdfs:comment "IATI contact-info/website. 124 occurrences." .
+
+:contactAddress a owl:DatatypeProperty ;
+  rdfs:domain  :ContactInfo ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "contact mailing address" ;
+  rdfs:comment "IATI contact-info/mailing-address. 124 occurrences." .
+
+# --- Donor: the funding relationship --------------------------------------
+
+:donorRef a owl:DatatypeProperty ;
+  rdfs:domain  :Donor ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "donor reference" ;
+  rdfs:comment "The IATI organisation reference of a funding participant (role 1)." .
+
+:donorTypeCode a owl:DatatypeProperty ;
+  rdfs:domain  :Donor ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "donor type code" ;
+  rdfs:comment "The OECD DAC organisation type code of the donor." .
+
+# --- Budget: the amount and its period ------------------------------------
+
+:budgetPeriodStart a owl:DatatypeProperty ;
+  rdfs:domain  :Budget ;
+  rdfs:range   xsd:date ;
+  rdfs:label   "budget period start" ;
+  rdfs:comment "IATI budget/period-start/@iso-date. 116 occurrences." .
+
+:budgetPeriodEnd a owl:DatatypeProperty ;
+  rdfs:domain  :Budget ;
+  rdfs:range   xsd:date ;
+  rdfs:label   "budget period end" ;
+  rdfs:comment "IATI budget/period-end/@iso-date. 116 occurrences." .
+
+:budgetValue a owl:DatatypeProperty ;
+  rdfs:domain  :Budget ;
+  rdfs:range   xsd:decimal ;
+  rdfs:label   "budget value" ;
+  rdfs:comment "IATI budget/value, with @currency and @value-date. 116 occurrences." .
+
+:budgetCurrency a owl:DatatypeProperty ;
+  rdfs:domain  :Budget ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "budget currency" ;
+  rdfs:comment "IATI budget/value/@currency. 116 occurrences." .
+
+:budgetStatus a owl:DatatypeProperty ;
+  rdfs:domain  :Budget ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "budget status code" ;
+  rdfs:comment "IATI budget/@status: 1 indicative, 2 committed. 116 occurrences." .
+
+:budgetType a owl:DatatypeProperty ;
+  rdfs:domain  :Budget ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "budget type code" ;
+  rdfs:comment "IATI budget/@type: 1 original, 2 revised. 116 occurrences." .
+
+# --- Indicator: what a result is measured by ------------------------------
+
+:indicatorMeasure a owl:DatatypeProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "indicator measure" ;
+  rdfs:comment "IATI result/indicator/@measure: unit 1, currency 2, number 3, percentage 4. 2,873 occurrences." .
+
+:indicatorAscending a owl:DatatypeProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   xsd:boolean ;
+  rdfs:label   "indicator ascending" ;
+  rdfs:comment "IATI result/indicator/@ascending: whether a higher value is an improvement. 2,873 occurrences." .
+
+:indicatorAggregationStatus a owl:DatatypeProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   xsd:boolean ;
+  rdfs:label   "indicator aggregation status" ;
+  rdfs:comment "IATI result/indicator/@aggregation-status: whether the indicator is suitable for aggregation. 2,873 occurrences." .
+
+:indicatorReferenceCode a owl:DatatypeProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "indicator reference code" ;
+  rdfs:comment "IATI result/indicator/reference/@code, the standard indicator it follows. 3,435 occurrences." .
+
+:indicatorReferenceVocabulary a owl:DatatypeProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "indicator reference vocabulary" ;
+  rdfs:comment "IATI result/indicator/reference/@vocabulary. 3,435 occurrences." .
+
+:indicatorURI a owl:DatatypeProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "indicator URI" ;
+  rdfs:comment "IATI result/indicator/reference/@indicator-uri. 3,103 occurrences." .
+
+:periodStart a owl:DatatypeProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   xsd:date ;
+  rdfs:label   "reporting period start" ;
+  rdfs:comment "IATI result/indicator/period/period-start/@iso-date. 2,873 occurrences." .
+
+:periodEnd a owl:DatatypeProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   xsd:date ;
+  rdfs:label   "reporting period end" ;
+  rdfs:comment "IATI result/indicator/period/period-end/@iso-date. 2,873 occurrences." .
+
+:baselineValue a owl:DatatypeProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   xsd:decimal ;
+  rdfs:label   "baseline value" ;
+  rdfs:comment "IATI result/indicator/baseline/@value. 2,625 occurrences." .
+
+:targetValue a owl:DatatypeProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   xsd:decimal ;
+  rdfs:label   "target value" ;
+  rdfs:comment "IATI result/indicator/period/target/@value. 1,830 occurrences." .
+
+:actualValue a owl:DatatypeProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   xsd:decimal ;
+  rdfs:label   "actual value" ;
+  rdfs:comment "IATI result/indicator/period/actual/@value. 4,529 occurrences." .
+
+:dimensionName a owl:DatatypeProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "dimension name" ;
+  rdfs:comment "IATI result/indicator/period/actual/dimension/@name, a disaggregation axis (age, sex, population type). 4,529 occurrences." .
+
+:dimensionValue a owl:DatatypeProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "dimension value" ;
+  rdfs:comment "IATI result/indicator/period/actual/dimension/@value. 4,529 occurrences." .
+
+# --- IATILocation: the words the export uses -------------------------------
+
+:locationReachCode a owl:DatatypeProperty ;
+  rdfs:domain  :IATILocation ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "location reach code" ;
+  rdfs:comment "IATI location/location-reach/@code: 1 activity, 2 intra-activity. 1,278 occurrences." .
+
+# --- Document: what a document link states --------------------------------
+
+:documentUrl a owl:DatatypeProperty ;
+  rdfs:domain  :Document ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "document URL" ;
+  rdfs:comment "IATI document-link/@url. 2,094 occurrences." .
+
+:documentFormat a owl:DatatypeProperty ;
+  rdfs:domain  :Document ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "document format" ;
+  rdfs:comment "IATI document-link/@format: the IANA media type of the linked file. 2,094 occurrences." .
+
+:documentCategoryCode a owl:DatatypeProperty ;
+  rdfs:domain  :Document ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "document category code" ;
+  rdfs:comment "IATI document-link/category/@code, the IATI document category. 2,094 occurrences." .
+
+:documentLanguageCode a owl:DatatypeProperty ;
+  rdfs:domain  :Document ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "document language code" ;
+  rdfs:comment "IATI document-link/language/@code, an ISO 639-1 or 639-2 code. 2,094 occurrences." .
+
+:documentDate a owl:DatatypeProperty ;
+  rdfs:domain  :Document ;
+  rdfs:range   xsd:date ;
+  rdfs:label   "document date" ;
+  rdfs:comment "IATI document-link/document-date/@iso-date. 2,094 occurrences." .
+
+# --- Sector: the vocabulary question the export makes explicit -------------
+
+:sectorVocabularyName a owl:DatatypeProperty ;
+  rdfs:domain  :Sector ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "sector vocabulary name" ;
+  rdfs:comment "The human name of the IATI sector vocabulary (1 OECD DAC CRS, 10 UNHCR strategic, 12 humanitarian, 98 impact areas, 99 outcome areas). The export uses five vocabularies; the code means nothing without which one." .
+
 
 #########################
 ########## END ##########

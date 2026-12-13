@@ -36,7 +36,7 @@ COUNTRIES = {
     "greece", "guatemala", "guinea", "guinea-bissau", "guyana", "haiti",
     "honduras", "hungary", "iceland", "india", "indonesia", "iran", "iraq",
     "ireland", "israel", "italy", "ivory coast", "cote d'ivoire", "jamaica",
-    "japan", "jordan", "kazakhstan", "kenya", "kuwait", "kyrgyzstan", "laos",
+    "japan", "jordan", "kazakhstan", "kenya", "kosovo", "kuwait", "kyrgyzstan", "laos",
     "latvia", "lebanon", "lesotho", "liberia", "libya", "lithuania",
     "luxembourg", "madagascar", "malawi", "malaysia", "maldives", "mali",
     "malta", "mauritania", "mauritius", "mexico", "moldova", "mongolia",
@@ -423,3 +423,50 @@ SCALE_WORDS = {
     "million", "billion", "thousand", "hundred", "trillion", "bn", "mn",
     "percent", "per", "cent", "k", "mt", "kg", "km", "sq", "m2", "ha",
 }
+
+
+# ----------------------------------------------------------------------
+# ISO 3166-1 alpha-2 → the English name this corpus uses
+# ----------------------------------------------------------------------
+# IATI publishes countries by two-letter code (recipient-country/@code), while
+# every other pass in the pipeline — and a curator — speaks the country's name.
+# Without this map an IATI country claim cannot become a node: "KE" fails the
+# ontology's name rules, so the fact was dropped and the 101 country claims in
+# UNHCR's 2025 export produced nothing.
+#
+# The names are the ones COUNTRIES already holds, so a mapped value passes the
+# same validation as a gazetteer hit. The list is the set of codes that actually
+# appear in UNHCR's export; extending it is a one-line change.
+ISO2_COUNTRY = {
+    "AF": "Afghanistan", "AL": "Albania", "AM": "Armenia", "AO": "Angola",
+    "AR": "Argentina", "AU": "Australia", "AZ": "Azerbaijan",
+    "BA": "Bosnia and Herzegovina", "BD": "Bangladesh", "BE": "Belgium",
+    "BF": "Burkina Faso", "BG": "Bulgaria", "BI": "Burundi", "BR": "Brazil",
+    "BY": "Belarus", "CA": "Canada", "CD": "Democratic Republic of the Congo",
+    "CF": "Central African Republic", "CG": "Congo", "CI": "Ivory Coast",
+    "CM": "Cameroon", "CN": "China", "CO": "Colombia", "CR": "Costa Rica",
+    "CY": "Cyprus", "DE": "Germany", "DJ": "Djibouti", "DZ": "Algeria",
+    "EC": "Ecuador", "EG": "Egypt", "EH": "Western Sahara", "ER": "Eritrea",
+    "ES": "Spain", "ET": "Ethiopia", "FR": "France", "GB": "United Kingdom",
+    "GE": "Georgia", "GR": "Greece", "GT": "Guatemala", "HN": "Honduras",
+    "HR": "Croatia", "HU": "Hungary", "ID": "Indonesia", "IL": "Israel",
+    "IN": "India", "IQ": "Iraq", "IR": "Iran", "IT": "Italy", "JO": "Jordan",
+    "JP": "Japan", "KE": "Kenya", "KR": "South Korea", "KZ": "Kazakhstan",
+    "LB": "Lebanon", "LY": "Libya", "MA": "Morocco", "MD": "Moldova",
+    "ME": "Montenegro", "MK": "North Macedonia", "ML": "Mali", "MM": "Myanmar",
+    "MR": "Mauritania", "MT": "Malta", "MW": "Malawi", "MX": "Mexico",
+    "MY": "Malaysia", "MZ": "Mozambique", "NE": "Niger", "NG": "Nigeria",
+    "NP": "Nepal", "PA": "Panama", "PE": "Peru", "PH": "Philippines",
+    "PK": "Pakistan", "PL": "Poland", "RO": "Romania", "RS": "Serbia",
+    "RU": "Russia", "RW": "Rwanda", "SA": "Saudi Arabia", "SD": "Sudan",
+    "SE": "Sweden", "SN": "Senegal", "SO": "Somalia", "SS": "South Sudan",
+    "SV": "El Salvador", "SY": "Syria", "TD": "Chad", "TH": "Thailand",
+    "TN": "Tunisia", "TR": "Turkey", "TZ": "Tanzania", "UA": "Ukraine",
+    "UG": "Uganda", "US": "United States", "VE": "Venezuela", "XK": "Kosovo",
+    "YE": "Yemen", "ZA": "South Africa", "ZM": "Zambia", "ZW": "Zimbabwe",
+}
+
+
+def country_name_for_iso2(code: str) -> str:
+    """The corpus name for an ISO alpha-2 code, or "" when it is not known."""
+    return ISO2_COUNTRY.get((code or "").strip().upper(), "")
