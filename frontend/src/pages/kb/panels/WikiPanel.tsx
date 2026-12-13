@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { kbGet, kbPatch, kbPost, statusTone, formatDate } from "../kbApi";
+import { kbDelete, kbGet, kbPatch, kbPost, statusTone, formatDate } from "../kbApi";
 import PageHistory from "./PageHistory";
 import PageDiscussion from "./PageDiscussion";
 import type { KBInstance } from "../WorkspacePage";
@@ -136,6 +136,11 @@ export default function WikiPanel({
     focusView === "history" || focusView === "discussion" ? focusView : "content"
   );
   const [highlight, setHighlight] = useState<string | null>(focusSectionKey);
+  // Bulk selection. A corpus that produced the wrong cards produces dozens of
+  // them, and deleting one at a time is not a workflow.
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [deleting, setDeleting] = useState(false);
+  const [regeneratingEveryCard, setRegeneratingEveryCard] = useState(false);
   const sectionRefs = useRef<Record<string, HTMLElement | null>>({});
   const cardRef = useRef<HTMLDivElement | null>(null);
   // The card list is a navigator; hiding it gives the card the full column.
@@ -491,6 +496,142 @@ export default function WikiPanel({
     }
   };
 
+  const toggleSelected = (pageId: string) => {
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(pageId)) next.delete(pageId);
+      else next.add(pageId);
+      return next;
+    });
+  };
+
+  /**
+   * Delete one card.
+   *
+   * The card is a view built from the graph; the entity and its facts stay. The
+   * confirmation says so, because "delete" on a knowledge base reads as though
+   * it might take the knowledge with it.
+   */
+  const deleteCard = async (target: Page) => {
+    if (
+      !window.confirm(
+        `Delete “${target.title}”?\n\nThe card is removed. The ${target.entity_type} it describes, its facts and its sources stay in the knowledge base, and the card is not proposed again.`
+      )
+    ) {
+      return;
+    }
+    setDeleting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await kbDelete(`/instances/${instance.id}/pages/${target.id}`);
+      setSelected((current) => {
+        const next = new Set(current);
+        next.delete(target.id);
+        return next;
+      });
+      if (selectedId === target.id) setSelectedId(null);
+      setNotice(`Deleted “${target.title}”.`);
+      await load();
+      await onChanged();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const deleteSelected = async () => {
+    const ids = pages.filter((row) => selected.has(row.id));
+    if (ids.length === 0) return;
+    if (
+      !window.confirm(
+        `Delete ${ids.length} card(s)?\n\nThey are removed from the knowledge base. The entities and facts they were built from stay, and these cards are not proposed again.`
+      )
+    ) {
+      return;
+    }
+    setDeleting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await kbPost<{ deleted: number; missing: string[] }>(
+        `/instances/${instance.id}/pages/bulk-delete`,
+        { page_ids: ids.map((row) => row.id), remember: true, reason: "bulk delete from the cards list" }
+      );
+      setSelected(new Set());
+      if (selectedId && ids.some((row) => row.id === selectedId)) setSelectedId(null);
+      setNotice(
+        `Deleted ${result.deleted} card(s).` +
+          (result.missing?.length ? ` ${result.missing.length} were already gone.` : "")
+      );
+      await load();
+      await onChanged();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  /**
+   * Rewrite every section of every card, as one server-side job.
+   *
+   * Per-card regeneration existed; a corpus change leaves all of them stale at
+   * once, and the run must survive the tab being closed.
+   */
+  const regenerateEveryCard = async () => {
+    const approved = pages.filter((row) => row.status === "approved").length;
+    if (
+      !window.confirm(
+        `Regenerate every card from the current evidence?\n\nThis rewrites ${pages.length - approved} card(s) on the server and can take a while; you can leave this page.` +
+          (approved ? ` ${approved} approved card(s) are skipped unless you include them.` : "")
+      )
+    ) {
+      return;
+    }
+    setRegeneratingEveryCard(true);
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    setRegenerateReport("Starting…");
+    try {
+      const started = await kbPost<{ job_id: string }>(
+        `/instances/${instance.id}/cards/regenerate-all?background=true`,
+        { force: false }
+      );
+      const deadline = Date.now() + 6 * 60 * 60 * 1000;
+      for (;;) {
+        const { job } = await kbGet<{ job: any }>(`/instances/${instance.id}/jobs/${started.job_id}`);
+        if (job.stage) setRegenerateReport(`${job.stage}…`);
+        if (job.status === "complete") {
+          const detail = job.detail || {};
+          setRegenerateReport(
+            `Regenerated ${detail.regenerated ?? 0} card(s), ${detail.sections ?? 0} section(s)` +
+              (detail.deleted ? `; ${detail.deleted} deleted while it ran` : "") +
+              (detail.failed ? `; ${detail.failed} failed` : "") +
+              (detail.skipped_approved ? `; ${detail.skipped_approved} approved card(s) left untouched` : "") +
+              ". It runs on the server, so leaving this page does not stop it."
+          );
+          break;
+        }
+        if (job.status === "failed") throw new Error(job.error || "The job failed.");
+        if (Date.now() > deadline) {
+          setRegenerateReport("Still running on the server — come back to see the result.");
+          break;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 2500));
+      }
+      await load({ silent: true });
+      await onChanged();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setRegeneratingEveryCard(false);
+      setBusy(false);
+    }
+  };
+
   const approve = async () => {
     if (!page) return;
     setBusy(true);
@@ -587,17 +728,59 @@ export default function WikiPanel({
             </div>
             <div id="kb-card-list">
             <input placeholder="Filter pages…" value={search} onChange={(e) => setSearch(e.target.value)} style={{ marginBottom: "var(--space-2)" }} />
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)", marginBottom: "var(--space-2)", flexWrap: "wrap" }}>
+              <label style={{ display: "flex", alignItems: "center", gap: "var(--space-1)", fontSize: "0.85em" }}>
+                <input
+                  type="checkbox"
+                  checked={filteredPages.length > 0 && filteredPages.every((row) => selected.has(row.id))}
+                  ref={(node) => {
+                    if (node) {
+                      node.indeterminate =
+                        filteredPages.some((row) => selected.has(row.id)) &&
+                        !filteredPages.every((row) => selected.has(row.id));
+                    }
+                  }}
+                  onChange={(event) => {
+                    setSelected((current) => {
+                      const next = new Set(current);
+                      filteredPages.forEach((row) => {
+                        if (event.target.checked) next.add(row.id);
+                        else next.delete(row.id);
+                      });
+                      return next;
+                    });
+                  }}
+                />
+                Select all{search ? " matching" : ""}
+              </label>
+              {selected.size > 0 && (
+                <button
+                  type="button"
+                  className="ds-btn ds-btn--secondary ds-btn--sm"
+                  onClick={deleteSelected}
+                  disabled={deleting}
+                >
+                  <i className="fa-solid fa-trash" aria-hidden="true" /> Delete {selected.size}
+                </button>
+              )}
+            </div>
             {Object.keys(groups).length === 0 && <p className="ds-field__hint">No pages yet. Accept a card suggestion first.</p>}
             {Object.entries(groups).map(([type, rows]) => (
               <div key={type} style={{ marginBottom: "var(--space-3)" }}>
                 <p className="ds-field__hint" style={{ textTransform: "uppercase", letterSpacing: "0.04em" }}>{type}</p>
                 <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>
                   {rows.map((row) => (
-                    <li key={row.id}>
+                    <li key={row.id} style={{ display: "flex", alignItems: "center", gap: "var(--space-1)" }}>
+                      <input
+                        type="checkbox"
+                        checked={selected.has(row.id)}
+                        onChange={() => toggleSelected(row.id)}
+                        aria-label={`Select ${row.title}`}
+                      />
                       <button
                         type="button"
                         className="ds-btn ds-btn--ghost ds-btn--sm"
-                        style={{ width: "100%", justifyContent: "flex-start", textAlign: "left", background: row.id === selectedId ? "var(--color-surface)" : undefined }}
+                        style={{ flex: 1, minWidth: 0, justifyContent: "flex-start", textAlign: "left", background: row.id === selectedId ? "var(--color-surface)" : undefined }}
                         onClick={() => {
                           setSelectedId(row.id);
                           setPageTab("content");
@@ -660,6 +843,26 @@ export default function WikiPanel({
               </div>
             )}
 
+            {pages.length > 0 && (
+              <div style={{ display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap", marginBottom: "var(--space-2)" }}>
+                <button
+                  type="button"
+                  className="ds-btn ds-btn--secondary ds-btn--sm"
+                  onClick={regenerateEveryCard}
+                  disabled={busy || regeneratingEveryCard}
+                  title="Rewrite every section of every card from the current evidence, on the server"
+                >
+                  <i className="fa-solid fa-wand-magic-sparkles" aria-hidden="true" />{" "}
+                  {regeneratingEveryCard ? "Regenerating all cards…" : `Regenerate all ${pages.length} cards`}
+                </button>
+                {selected.size > 0 && (
+                  <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={deleteSelected} disabled={deleting}>
+                    <i className="fa-solid fa-trash" aria-hidden="true" /> Delete {selected.size} selected
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* Cards whose evidence has grown since they were built. Drafts can be
                 refreshed in one go; approved cards are named, not rewritten —
                 silently replacing text under an approval voids it. */}
@@ -711,6 +914,15 @@ export default function WikiPanel({
                       )}
                       <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={regenerateAll} disabled={busy}>
                         {busy ? "Summarising…" : "Summarise all sections"}
+                      </button>
+                      <button
+                        type="button"
+                        className="ds-btn ds-btn--ghost ds-btn--sm"
+                        onClick={() => deleteCard(page)}
+                        disabled={busy || deleting}
+                        title="Delete this card. The entity and its facts stay in the knowledge base."
+                      >
+                        <i className="fa-solid fa-trash" aria-hidden="true" /> Delete card
                       </button>
                     </div>
                   </div>

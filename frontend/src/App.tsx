@@ -6,6 +6,7 @@ import Login from "./pages/Login";
 import About from "./pages/About";
 import SearchPage from "./pages/SearchPage";
 import CurateRedirect from "./pages/CurateRedirect";
+import ObservePage from "./pages/kb/ObservePage";
 import AdminHome from "./pages/admin/AdminHome";
 import SystemPage from "./pages/admin/SystemPage";
 import UserManagement from "./pages/UserManagement";
@@ -122,6 +123,7 @@ function Shell() {
 
           {/* Curate: the review queue of the active instance. */}
           <Route path="/curate" element={<RequireAuth><CurateRedirect /></RequireAuth>} />
+          <Route path="/observe" element={<RequireAuth><ObservePage /></RequireAuth>} />
 
           {/* Administer. */}
           <Route path="/admin" element={<RequireAuth><AdminHome /></RequireAuth>} />

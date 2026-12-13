@@ -30,6 +30,10 @@ export default function NavBar() {
     { to: "/cards", label: t("nav.cards") },
     { to: "/curate", label: t("nav.curate") },
     { to: "/search", label: t("nav.search") },
+    // Observe sits next to Curate in the daily loop: the queue is what to do
+    // next, the observation screen is what is going wrong. Both are per
+    // knowledge base, so both get the instance switcher.
+    { to: "/observe", label: t("nav.observe") },
     { to: "/admin", label: t("nav.admin") },
   ];
 
@@ -64,6 +68,7 @@ export default function NavBar() {
     loc.pathname === "/cards" ||
     loc.pathname.startsWith("/cards/") ||
     loc.pathname === "/search" ||
+    loc.pathname === "/observe" ||
     (loc.pathname.startsWith("/kb/") && loc.pathname !== "/kb/");
 
   return (

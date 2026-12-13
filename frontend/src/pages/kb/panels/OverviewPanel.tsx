@@ -13,7 +13,17 @@ interface Metrics {
     by_confidence_band: Record<string, number>;
   };
   auto_accept: { threshold: number; accepted: number; reverted: number; precision: number };
-  entity_resolution: { merges: number; reverted_merges: number; precision: number; low_confidence_nodes: number };
+  entity_resolution: {
+    merges: number;
+    reverted_merges: number;
+    precision: number;
+    low_confidence_nodes: number;
+    // The three tiers of the graph. Counted separately because a total that
+    // mixes assertions with names read in passing overstates what is known.
+    asserted?: number;
+    mentioned?: number;
+    rejected?: number;
+  };
   ontology: {
     entity_types: number;
     populated_types: number;
@@ -160,6 +170,11 @@ export default function OverviewPanel({
           label="Entity-resolution precision"
           value={`${number(metrics.entity_resolution.precision)}%`}
           hint={`${metrics.entity_resolution.merges} merges · ${metrics.entity_resolution.low_confidence_nodes} low-confidence nodes`}
+        />
+        <Metric
+          label="Graph tiers"
+          value={String(metrics.entity_resolution.asserted ?? 0)}
+          hint={`asserted · ${metrics.entity_resolution.mentioned ?? 0} mentioned (names seen, no claim) · ${metrics.entity_resolution.rejected ?? 0} rejected`}
         />
         <Metric
           label="Ontology coverage"
