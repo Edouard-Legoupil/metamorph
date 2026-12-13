@@ -302,6 +302,51 @@ section:first-of-type { border-top: 0; }
   margin-bottom: var(--space-2);
 }
 
+/* ---- figures -----------------------------------------------------------
+   Diagrams are inline SVG, not images: they inherit the palette's custom
+   properties, so the dark theme recolours them with no second asset, and they
+   stay sharp at any zoom. `text` inside them uses the page font through
+   `font-family: inherit` on the root <svg>. */
+.figure { margin: var(--space-5) 0 0; }
+.figure__frame {
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-surface-raised);
+  padding: var(--space-3);
+  overflow-x: auto;
+}
+/* A floor on the width, so a narrow screen scrolls the diagram instead of
+   shrinking 13.5px labels to illegibility. 720px keeps labels above ~10px at
+   the desktop limit; below that the frame scrolls. */
+.figure__frame svg {
+  display: block; width: 100%; height: auto;
+  min-width: 720px; max-width: 1000px; margin: 0 auto;
+}
+.figure figcaption {
+  margin-top: var(--space-2);
+  font-size: var(--text-caption);
+  color: var(--color-text-secondary);
+  max-width: 70ch;
+}
+.figure figcaption strong { color: var(--color-text-primary); }
+
+/* The mermaid source behind each figure. A <details> because it is the
+   editable form of the drawing, not the reading experience: the diagram is for
+   reading, the source is for changing it. */
+.diagram-source { margin-top: var(--space-2); }
+.diagram-source summary {
+  cursor: pointer; font-size: var(--text-caption); font-weight: 600;
+  color: var(--color-text-secondary); padding-block: 0.35rem;
+}
+.diagram-source summary:hover { color: var(--color-text-primary); }
+.diagram-source pre {
+  margin: var(--space-2) 0 0; padding: var(--space-3);
+  background: var(--color-surface-sunken);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 8px; overflow-x: auto;
+  font-size: 0.82rem; line-height: 1.5;
+}
+
 /* ---- pull quote -------------------------------------------------------- */
 .quote { border-left: 3px solid var(--color-brand); padding: var(--space-3) 0 var(--space-3) var(--space-4); margin: 0; }
 .quote p { font-size: var(--text-h4); color: var(--color-text-primary); margin-bottom: var(--space-2); }
@@ -438,6 +483,7 @@ footer.site a:hover { color: var(--color-brand); text-decoration: underline; }
         <a href="#why">Why</a>
         <a href="#interface">Interface</a>
         <a href="#what">Capabilities</a>
+        <a href="#architecture">Architecture</a>
         <a href="#mapping">Mapping</a>
         <a href="#trust">Trust</a>
         <a href="#agents">Agents</a>
@@ -473,11 +519,11 @@ footer.site a:hover { color: var(--color-brand); text-decoration: underline; }
       <a class="btn btn--ghost" href="#why">Why curation, not collection</a>
     </div>
     <dl class="facts">
-      <div><dt>Corpus</dt><dd>HTML, PDF, Office, OCR</dd></div>
+      <div><dt>Corpus</dt><dd>HTML, PDF, Office, XML, OCR</dd></div>
       <div><dt>Evidence</dt><dd>Per-claim, verified</dd></div>
       <div><dt>Isolation</dt><dd>One database per base</dd></div>
       <div><dt>Agents</dt><dd>19 read-only MCP tools</dd></div>
-      <div><dt>Tests</dt><dd>879 green</dd></div>
+      <div><dt>Tests</dt><dd>1,108 green</dd></div>
     </dl>
   </div>
 </header>
@@ -578,7 +624,7 @@ footer.site a:hover { color: var(--color-brand); text-decoration: underline; }
   <section id="interface">
     <div class="wrap">
       <p class="eyebrow">The interface</p>
-      <h2>Five screens, one journey</h2>
+      <h2>One journey, screen by screen</h2>
       <p class="measure">
         Captured from the running application. Choose a view; each is a real
         screenshot of a knowledge base holding a handful of programme documents.
@@ -638,8 +684,9 @@ footer.site a:hover { color: var(--color-brand); text-decoration: underline; }
           <p>
             Declare a source and Metamorph crawls it — respecting <code>robots.txt</code>,
             reading sitemaps, pacing requests — or upload the files directly, singly
-            or as an archive. HTML, PDF and Office text is extracted, OCR included
-            for scans, and every document is recorded with its real metadata and a
+            or as an archive. HTML, PDF, Office and structured data (XML, spreadsheets,
+            CSV, feeds) are extracted — one section per record, so a 124-record IATI
+            activity file stays 124 records — OCR included for scans, and every document is recorded with its real metadata and a
             content hash: a changed page becomes a new version, an unchanged one is
             recognised as a duplicate.
           </p>
@@ -653,6 +700,15 @@ footer.site a:hover { color: var(--color-brand); text-decoration: underline; }
             for a curator — never an invented node. Deterministic rules run by
             default, so the pipeline works without a model server; a model is an
             enhancement, not a dependency.
+          </p>
+          <p>
+            Every name is checked against the shape its type actually takes, and the
+            graph keeps three tiers rather than one: <em>proposed</em> (an assertion),
+            <em>mentioned</em> (a name the text uses, which cannot carry a card on its
+            own) and <em>rejected</em> (kept with its reason, and reversible).
+            Relationships from prose are off by default, because a rule that looks
+            for “X&nbsp;verb&nbsp;Y” cannot tell a statement from a sentence
+            fragment — measured, 139 such edges of which about four were true.
           </p>
         </article>
         <article class="card">
@@ -670,17 +726,24 @@ footer.site a:hover { color: var(--color-brand); text-decoration: underline; }
           <h3>Cards a person signs off</h3>
           <p>
             The curated layer is a set of knowledge cards. Prose with per-claim
-            citations, a diff-style history and section-anchored discussion. The graph
-            proposes; a person approves, and every decision is audited.
+            citations, a diff-style history and section-anchored discussion.
+          </p>
+          <p>
+            The graph proposes; a person approves, and every decision is audited.
+            Creating a card is never automatic — a card is a claim published to a
+            reader, so only updates to a card that already exists can be applied
+            without a curator.
           </p>
         </article>
         <article class="card">
           <span class="num">05 — Retrieve</span>
           <h3>Hybrid search, honest about itself</h3>
           <p>
-            Lexical and semantic retrieval, fused by reciprocal rank. The answer says
-            which retriever found each hit and whether the semantic arm was degraded —
-            so an empty result reads as “nothing here”, not “unknown”.
+            Lexical and semantic retrieval, fused by reciprocal rank, then re-scored
+            by a cross-encoder when one is configured — each result says which
+            retrievers found it and whether the reranker ran. The answer also says
+            when the semantic arm was degraded, so an empty result reads as “nothing
+            here”, not “unknown”.
           </p>
         </article>
         <article class="card">
@@ -690,6 +753,17 @@ footer.site a:hover { color: var(--color-brand); text-decoration: underline; }
             Every knowledge base is also an MCP server. An agent can search, read
             cards, traverse the graph and ask for a component's evidence — without
             any write access, by construction rather than by policy.
+          </p>
+        </article>
+        <article class="card">
+          <span class="num">07 — Observe</span>
+          <h3>Findings, not just numbers</h3>
+          <p>
+            One screen assembles the queue, the workers, the model endpoints, failed
+            jobs, failed calls and extraction quality — then states what is wrong
+            and cites the count behind it. It asks each worker which lane it
+            consumes, because two workers where one is dead otherwise looks exactly
+            like a healthy pair, and the jobs that stall are the ones nobody sees.
           </p>
         </article>
       </div>
@@ -709,12 +783,89 @@ footer.site a:hover { color: var(--color-brand); text-decoration: underline; }
       </p>
       <div class="grid grid--6">
         <article class="card"><span class="num">Discover</span><h3>Fetch</h3><p>Paced crawl, sitemaps, uploads, resumable in chunks.</p></article>
-        <article class="card"><span class="num">Parse</span><h3>Text</h3><p>HTML, PDF, Office, OCR for scans.</p></article>
+        <article class="card"><span class="num">Parse</span><h3>Text</h3><p>HTML, PDF, Office, XML, OCR for scans.</p></article>
         <article class="card"><span class="num">Chunk</span><h3>Section</h3><p>Labelled by heading, correctable by a person.</p></article>
         <article class="card"><span class="num">Extract</span><h3>Facts</h3><p>Ontology-bound, with unmapped signals kept.</p></article>
         <article class="card"><span class="num">Map</span><h3>Evidence</h3><p>Scored against a framework, with quotes.</p></article>
         <article class="card"><span class="num">Curate</span><h3>Cards</h3><p>Cited prose, versioned, approved, expiring.</p></article>
       </div>
+    </div>
+  </section>
+
+  <section id="architecture">
+    <div class="wrap">
+      <p class="eyebrow">Architecture</p>
+      <h2>One API, two workers, and a queue that keeps the model server alive</h2>
+      <p class="measure">
+        The API is the only thing exposed. Everything long-running leaves the
+        request and becomes a job whose progress lives in a row, so a closed tab
+        does not stop an import and a polling UI never depends on the broker
+        being up. Model work gets a queue of its own, with a concurrency of one:
+        on this deployment six concurrent model requests were enough to trigger
+        the kernel's OOM killer, and a killed model server does not fail one
+        request — it silently turns every card in flight into a list of facts.
+      </p>
+
+      <figure class="figure">
+        <div class="figure__frame" role="group" tabindex="0" aria-label="Diagram, scroll horizontally if it is wider than the screen">
+          <svg viewBox="0 0 1000 548" role="img" aria-label="Metamorph runtime: entry points, job queue, workers and shared services" preserveAspectRatio="xMidYMin meet" font-family="inherit"><defs><marker id="arrow-architecture" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="var(--color-border-strong)"/></marker></defs><rect x="40" y="22" width="200" height="54" rx="7" fill="var(--color-surface-raised)" stroke="var(--color-border-strong)" stroke-width="1.4"/><text x="140.0" y="44.0" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--color-text-primary)">Browser</text><text x="140.0" y="60.0" text-anchor="middle" font-size="11" fill="var(--color-text-secondary)">the SPA, served by the API</text><rect x="760" y="22" width="200" height="54" rx="7" fill="var(--color-surface-raised)" stroke="var(--color-border-strong)" stroke-width="1.4"/><text x="860.0" y="44.0" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--color-text-primary)">Agent</text><text x="860.0" y="60.0" text-anchor="middle" font-size="11" fill="var(--color-text-secondary)">MCP client</text><rect x="40" y="104" width="200" height="66" rx="7" fill="var(--color-surface-raised)" stroke="var(--color-border-strong)" stroke-width="1.4"/><text x="140.0" y="132.0" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--color-text-primary)">API</text><text x="140.0" y="148.0" text-anchor="middle" font-size="11" fill="var(--color-text-secondary)">FastAPI · gunicorn · :8000</text><rect x="760" y="104" width="200" height="66" rx="7" fill="var(--color-surface-raised)" stroke="var(--color-border-strong)" stroke-width="1.4"/><text x="860.0" y="132.0" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--color-text-primary)">MCP server</text><text x="860.0" y="148.0" text-anchor="middle" font-size="11" fill="var(--color-text-secondary)">one per knowledge base</text><rect x="40" y="204" width="200" height="66" rx="7" fill="var(--color-success-bg)" stroke="var(--color-brand)" stroke-width="1.4"/><text x="140.0" y="232.0" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--color-text-primary)">Redis</text><text x="140.0" y="248.0" text-anchor="middle" font-size="11" fill="var(--color-text-secondary)">broker · noeviction</text><rect x="290" y="204" width="180" height="66" rx="7" fill="var(--color-success-bg)" stroke="var(--color-brand)" stroke-width="1.4"/><text x="380.0" y="232.0" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--color-text-primary)">worker-model</text><text x="380.0" y="248.0" text-anchor="middle" font-size="11" fill="var(--color-text-secondary)">concurrency 1</text><rect x="490" y="204" width="180" height="66" rx="7" fill="var(--color-success-bg)" stroke="var(--color-brand)" stroke-width="1.4"/><text x="580.0" y="232.0" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--color-text-primary)">worker-io</text><text x="580.0" y="248.0" text-anchor="middle" font-size="11" fill="var(--color-text-secondary)">concurrency 2</text><rect x="40" y="430" width="380" height="86" rx="7" fill="var(--color-surface-raised)" stroke="var(--color-border-strong)" stroke-width="1.4"/><text x="230.0" y="468.0" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--color-text-primary)">PostgreSQL 17 + pgvector</text><text x="230.0" y="484.0" text-anchor="middle" font-size="11" fill="var(--color-text-secondary)">control DB · one DB per knowledge base</text><rect x="440" y="430" width="420" height="86" rx="7" fill="var(--color-surface-raised)" stroke="var(--color-border-strong)" stroke-width="1.4" stroke-dasharray="5 4"/><text x="650.0" y="468.0" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--color-text-primary)">vLLM services</text><text x="650.0" y="484.0" text-anchor="middle" font-size="11" fill="var(--color-text-secondary)">llm :8001 · embed :8002 · rerank :8006</text><path d="M140 76 L140 104" fill="none" stroke="var(--color-border-strong)" stroke-width="1.5" marker-end="url(#arrow-architecture)"/><text x="148" y="94" text-anchor="start" font-size="10.5" fill="var(--color-text-secondary)" paint-order="stroke" stroke="var(--color-bg)" stroke-width="3.5">HTTP</text><path d="M860 76 L860 104" fill="none" stroke="var(--color-border-strong)" stroke-width="1.5" marker-end="url(#arrow-architecture)"/><text x="868" y="94" text-anchor="start" font-size="10.5" fill="var(--color-text-secondary)" paint-order="stroke" stroke="var(--color-bg)" stroke-width="3.5">MCP</text><path d="M100 170 L100 204" fill="none" stroke="var(--color-border-strong)" stroke-width="1.5" marker-end="url(#arrow-architecture)"/><text x="108" y="192" text-anchor="start" font-size="10.5" fill="var(--color-text-secondary)" paint-order="stroke" stroke="var(--color-bg)" stroke-width="3.5">enqueue</text><path d="M240 237 L290 237" fill="none" stroke="var(--color-border-strong)" stroke-width="1.5" marker-end="url(#arrow-architecture)"/><text x="265" y="232" text-anchor="middle" font-size="9" fill="var(--color-text-secondary)" paint-order="stroke" stroke="var(--color-bg)" stroke-width="3.5">kb-model</text><path d="M170 204 L170 186 L580 186 L580 204" fill="none" stroke="var(--color-border-strong)" stroke-width="1.5" marker-end="url(#arrow-architecture)"/><text x="470" y="180" text-anchor="middle" font-size="9.5" fill="var(--color-text-secondary)" paint-order="stroke" stroke="var(--color-bg)" stroke-width="3.5">kb-io</text><path d="M380 270 L380 350" fill="none" stroke="var(--color-border-strong)" stroke-width="1.5"/><path d="M580 270 L580 350" fill="none" stroke="var(--color-border-strong)" stroke-width="1.5"/><path d="M230 350 L650 350" fill="none" stroke="var(--color-border-strong)" stroke-width="1.5"/><path d="M230 350 L230 430" fill="none" stroke="var(--color-border-strong)" stroke-width="1.5" marker-end="url(#arrow-architecture)"/><path d="M650 350 L650 430" fill="none" stroke="var(--color-border-strong)" stroke-width="1.5" marker-end="url(#arrow-architecture)"/><text x="222" y="404" text-anchor="end" font-size="10.5" fill="var(--color-text-secondary)" paint-order="stroke" stroke="var(--color-bg)" stroke-width="3.5">SQL · facts</text><text x="658" y="404" text-anchor="start" font-size="10.5" fill="var(--color-text-secondary)" paint-order="stroke" stroke="var(--color-bg)" stroke-width="3.5">model calls</text><path d="M900 170 L900 392 L300 392 L300 430" fill="none" stroke="var(--color-border-strong)" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#arrow-architecture)"/><text x="908" y="300" text-anchor="start" font-size="9.5" fill="var(--color-text-secondary)" paint-order="stroke" stroke="var(--color-bg)" stroke-width="3.5">read-only</text></svg>
+        </div>
+        <figcaption>
+          <strong>Runtime topology.</strong> Two entry points — the browser and an
+          agent — and one write path. The API enqueues; Redis delivers; a worker
+          does the work. <code>worker-model</code> runs one job at a time, not
+          because the machine is slow but because that is what protects the
+          reasoning server: it is the only lane that competes for it, and a lane
+          of one cannot starve it. <code>worker-io</code> parses and embeds
+          documents and does not compete for the reasoning model at all, so an
+          upload never waits behind a card regeneration. The MCP server is
+          read-only by construction, and the queue is optional — with Redis
+          unreachable, jobs run in-process and record that they did.
+        </figcaption>
+        <details class="diagram-source">
+          <summary>Mermaid source</summary>
+          <pre><code class="language-mermaid">flowchart TB
+  B["Browser&lt;br/&gt;the SPA, served by the API"] --&gt;|HTTP| API["API&lt;br/&gt;FastAPI · gunicorn · :8000"]
+  A["Agent&lt;br/&gt;MCP client"] --&gt;|MCP| MCP["MCP server&lt;br/&gt;one per knowledge base"]
+  API --&gt;|enqueue| R[("Redis&lt;br/&gt;broker · noeviction")]
+  R --&gt;|kb-model| WM["worker-model&lt;br/&gt;concurrency 1"]
+  R --&gt;|kb-io| WI["worker-io&lt;br/&gt;concurrency 2"]
+  WM --&gt; PG[("PostgreSQL 17 + pgvector&lt;br/&gt;control DB · one DB per knowledge base")]
+  WI --&gt; PG
+  WM --&gt; LLM["vLLM services&lt;br/&gt;llm :8001 · embed :8002 · rerank :8006"]
+  WI --&gt; LLM
+  MCP -.-&gt;|read-only| PG</code></pre>
+        </details>
+      </figure>
+
+      <figure class="figure">
+        <div class="figure__frame" role="group" tabindex="0" aria-label="Diagram, scroll horizontally if it is wider than the screen">
+          <svg viewBox="0 0 860 712" role="img" aria-label="Metamorph document lifecycle, with the three checks that gate it" preserveAspectRatio="xMidYMin meet" font-family="inherit"><defs><marker id="arrow-lifecycle" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="var(--color-border-strong)"/></marker></defs><rect x="40" y="22" width="480" height="66" rx="7" fill="var(--color-surface-raised)" stroke="var(--color-border-strong)" stroke-width="1.4"/><text x="280.0" y="50.0" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--color-text-primary)">Fetch</text><text x="280.0" y="66.0" text-anchor="middle" font-size="11" fill="var(--color-text-secondary)">paced crawl · sitemaps · uploads · resumable</text><rect x="40" y="122" width="480" height="66" rx="7" fill="var(--color-surface-raised)" stroke="var(--color-border-strong)" stroke-width="1.4"/><text x="280.0" y="150.0" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--color-text-primary)">Text</text><text x="280.0" y="166.0" text-anchor="middle" font-size="11" fill="var(--color-text-secondary)">HTML, PDF, Office, XML · OCR for scans</text><rect x="40" y="222" width="480" height="66" rx="7" fill="var(--color-surface-raised)" stroke="var(--color-border-strong)" stroke-width="1.4"/><text x="280.0" y="250.0" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--color-text-primary)">Section</text><text x="280.0" y="266.0" text-anchor="middle" font-size="11" fill="var(--color-text-secondary)">chunked and labelled · a person can relabel</text><rect x="40" y="322" width="480" height="66" rx="7" fill="var(--color-surface-raised)" stroke="var(--color-border-strong)" stroke-width="1.4"/><text x="280.0" y="350.0" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--color-text-primary)">Facts</text><text x="280.0" y="366.0" text-anchor="middle" font-size="11" fill="var(--color-text-secondary)">ontology-bound · unmapped signals kept</text><rect x="40" y="422" width="480" height="66" rx="7" fill="var(--color-surface-raised)" stroke="var(--color-border-strong)" stroke-width="1.4"/><text x="280.0" y="450.0" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--color-text-primary)">Evidence</text><text x="280.0" y="466.0" text-anchor="middle" font-size="11" fill="var(--color-text-secondary)">framework score · band · verified quote</text><rect x="40" y="522" width="480" height="66" rx="7" fill="var(--color-surface-raised)" stroke="var(--color-border-strong)" stroke-width="1.4"/><text x="280.0" y="550.0" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--color-text-primary)">Cards</text><text x="280.0" y="566.0" text-anchor="middle" font-size="11" fill="var(--color-text-secondary)">cited prose · versioned · approved · expiring</text><rect x="40" y="622" width="480" height="66" rx="7" fill="var(--color-surface-raised)" stroke="var(--color-border-strong)" stroke-width="1.4"/><text x="280.0" y="650.0" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--color-text-primary)">Serve</text><text x="280.0" y="666.0" text-anchor="middle" font-size="11" fill="var(--color-text-secondary)">hybrid search · read-only MCP surface</text><path d="M70 88 L70 122" fill="none" stroke="var(--color-border-strong)" stroke-width="1.5" marker-end="url(#arrow-lifecycle)"/><rect x="96" y="94.0" width="404" height="22" rx="11" fill="var(--color-warning-bg)" stroke="var(--color-warning)" stroke-width="1"/><text x="298.0" y="109.0" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--color-warning)">document check — is this a document at all?</text><path d="M70 188 L70 222" fill="none" stroke="var(--color-border-strong)" stroke-width="1.5" marker-end="url(#arrow-lifecycle)"/><path d="M70 288 L70 322" fill="none" stroke="var(--color-border-strong)" stroke-width="1.5" marker-end="url(#arrow-lifecycle)"/><path d="M70 388 L70 422" fill="none" stroke="var(--color-border-strong)" stroke-width="1.5" marker-end="url(#arrow-lifecycle)"/><rect x="96" y="394.0" width="404" height="22" rx="11" fill="var(--color-warning-bg)" stroke="var(--color-warning)" stroke-width="1"/><text x="298.0" y="409.0" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--color-warning)">type check — can this name be a thing of its type?</text><path d="M70 488 L70 522" fill="none" stroke="var(--color-border-strong)" stroke-width="1.5" marker-end="url(#arrow-lifecycle)"/><rect x="96" y="494.0" width="404" height="22" rx="11" fill="var(--color-warning-bg)" stroke="var(--color-warning)" stroke-width="1"/><text x="298.0" y="509.0" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--color-warning)">eligibility check — has it evidence enough for a card?</text><path d="M70 588 L70 622" fill="none" stroke="var(--color-border-strong)" stroke-width="1.5" marker-end="url(#arrow-lifecycle)"/><path d="M520 355 L542 355" fill="none" stroke="var(--color-border-strong)" stroke-width="1.5" stroke-dasharray="5 4"/><text x="560" y="343" font-size="10.5" font-weight="600" fill="var(--color-text-secondary)">THREE TIERS, NEVER ONE</text><rect x="560" y="356" width="258" height="38" rx="6" fill="var(--color-success-bg)" stroke="var(--color-brand)" stroke-width="1.2"/><text x="570" y="372" font-size="11.5" font-weight="600" fill="var(--color-text-primary)">proposed</text><text x="570" y="387" font-size="10" fill="var(--color-text-secondary)">an assertion; a card may rest on it</text><rect x="560" y="402" width="258" height="38" rx="6" fill="var(--color-surface-raised)" stroke="var(--color-border-strong)" stroke-width="1.2"/><text x="570" y="418" font-size="11.5" font-weight="600" fill="var(--color-text-primary)">mentioned</text><text x="570" y="433" font-size="10" fill="var(--color-text-secondary)">a name seen in text; no card on its own</text><rect x="560" y="448" width="258" height="38" rx="6" fill="var(--color-warning-bg)" stroke="var(--color-warning)" stroke-width="1.2"/><text x="570" y="464" font-size="11.5" font-weight="600" fill="var(--color-text-primary)">rejected</text><text x="570" y="479" font-size="10" fill="var(--color-text-secondary)">not a thing of its type; kept, reversible</text></svg>
+        </div>
+        <figcaption>
+          <strong>Document lifecycle.</strong> Three checks, each answering one
+          question, and each able to stop the pipeline where the answer is no.
+          A document that is not a document stops before it is parsed. A name
+          that cannot be a thing of its type never becomes a node. An entity
+          without enough evidence never becomes a card. The graph keeps all three
+          outcomes — <em>proposed</em>, <em>mentioned</em>, <em>rejected</em> —
+          because a rejection with a reason is auditable and reversible, while a
+          silent omission is neither.
+        </figcaption>
+        <details class="diagram-source">
+          <summary>Mermaid source</summary>
+          <pre><code class="language-mermaid">flowchart TB
+  F[Fetch] --&gt; C1{"document check&lt;br/&gt;is this a document at all?"}
+  C1 --&gt; T[Text]
+  T --&gt; S[Section]
+  S --&gt; FA[Facts]
+  FA --&gt; C2{"type check&lt;br/&gt;can this name be a thing of its type?"}
+  C2 --&gt; E[Evidence]
+  E --&gt; C3{"eligibility check&lt;br/&gt;has it evidence enough for a card?"}
+  C3 --&gt; CA[Cards]
+  CA --&gt; SV[Serve]</code></pre>
+        </details>
+      </figure>
     </div>
   </section>
 
@@ -998,9 +1149,20 @@ footer.site a:hover { color: var(--color-brand); text-decoration: underline; }
         <div>
           <h2>Clone it, then one command on a host with PostgreSQL</h2>
           <p class="measure">
-            The stack is deliberately small: the backend image builds the front end and
-            serves it, and reads PostgreSQL and a model endpoint from the host. No
-            Redis, Celery, object store, wiki engine or reverse proxy to operate.
+            The stack is deliberately small: one backend image builds the front end
+            and serves it, and reads PostgreSQL and the model endpoints from the
+            host. Redis and two Celery workers are the only additional processes,
+            they exist to keep long work off the request and the reasoning model
+            unserialised, and they are optional — with
+            <code>KB_JOB_BACKEND=thread</code> the stack is the single backend
+            container.
+          </p>
+          <p class="measure">
+            No object store, no wiki engine, no graph database and no separate
+            search engine: originals are files on a volume, cards are rows, the
+            graph is PostgreSQL tables, and the index is <code>pgvector</code> in
+            the same database. Put a reverse proxy in front only if you expose it —
+            the units bind loopback.
           </p>
           <pre><code>git clone https://github.com/Edouard-Legoupil/metamorph.git
 cd metamorph

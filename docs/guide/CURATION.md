@@ -1,114 +1,212 @@
-# Metamorph Curation & Review
+# Metamorph — curation and review
 
-## 1. Curation Overview
-
-Metamorph empowers curators, reviewers, and analysts to keep knowledge clean, current, and trustworthy. Micro-tasks, conflict queues, in-wiki review, and a robust audit/retroaction pipeline make quality control seamless and auditable.
-
-A Wiki with built-in Logic Engine for Delta & Contradiction Detection: to o transform a messy, growing collection of PDFs into a single source of truth, you need to solve two distinct problems: Deduplication (preventing the graph from becoming a tangled mess) and Transcription (turning that graph back into a clean, human-readable Wiki). When a new document is parsed into triplets, the engine runs a comparison ending in either expansion, update or contradiction identification
-
-Wiki structure
-
- *  The "Living Knowledge" Layer: Instead of reading a 100-page PDF, a user goes to the wiki reference page. The page is composed of "Blocks" pulled from the latest reviewed publications.  If a new publication is approved, the specific "Block" on the Wiki updates automatically.
-
- *  The Conflict Resolution Layer: When a contradiction is detected and not yet resolved by a human, the Wiki displays Both Truths: "Global Policy suggests X, but according to ...., Y is the current operational standard for this region.". Within this The Review Dashboard, contributors are presented with the "Deltas." They don't check the text; they check the Logic Changes. Once approved, the knowledge graph , the wiki and the semantic index are all updated.
-
- *  The Deep Reference Trace: Every paragraph has a "View Original" button. Clicking it opens the exact Markdown snippet of the source file, with a link to the original PDF hosted on the UNHCR server.
-
-
-
-To prevent human curation from becoming a bottleneck, you need to transition from a "Review Everything" model to an "Uncertainty-Driven Exception" model.
-
-The goal is to let the AI handle 90% of the "routine" knowledge (updates to stats, known entities) while routing only the 10% of "high-stakes" or "ambiguous" information to humans. Such disambiguation should use specific rules on what constitutes a "Critical Conflict" vs. a "Minor Variation." dpending on the information type (quantitative data, Legal.Normative elements with Change in keywords like "Mandatory," "Shall," or "Right." or Simplement amendement in Contact)
-
-This implies a tri-stage routing system based on the AI's self-assessment of its own extraction.
-
- *  Auto-Accept (Green): High confidence (e.g., >95%). The AI successfully linked the entity via GLinker and the data matches the expected schema.  Action: Expand or Update the Graph/Wiki immediately, but add a 🤖 icon to show it was machine-generated.
-
- * Shadow Update (Yellow): Medium confidence or a slight "Delta" (e.g., a statistic changed by 5%).  Action: Update the Wiki, but flag it as "Pending Verification." It is visible to users but marked as unverified.
-
- *Human Escalation (Red): Low confidence, a direct policy contradiction, or a "New Entity" discovery. Action: This enters the Curation Queue.
- 
- Smart "Anti-Bottleneck" Mechanics
-
- *The Shadow Update: During the human review wait-time, the Wiki displays the new info with a "Pending Verification" tag, so the knowledge is available but marked for caution.
-
- *Implicit Verification: If a human "reads" a page and doesn't flag it, the system increments a "Community Trust Score," eventually auto-verifying the content.
- 
- 
-Break the curation into micro-tasks through dual channels:
-
- *Atomic Validation: Send the curator a single card: "The 2026 report says Shelter Ratio in Camp X is 1:15. Our Wiki says 1:20. Update?" [Approve] [Reject] [Edit].
-
- * In-Wiki Curation: Instead of a separate dashboard, place "Edit/Verify" buttons directly on the Wiki page. When a staff member is reading a page, they can click "Verify" on a specific paragraph to clear its 🤖 status. 
- 
- Ensure Tiered Curation through Hierarchy of Trust:
-
- * AI (Tier 0): Handles the bulk of ingestion.
-
- * Field Data Focal Point (Tier 1): Approve operational data (demographics, camp stats, local maps).
-
- * Regional Focal Point (Tier 2): Approve regional SOPs and strategy.
-
- * ThematicHQ (Tier 3): Only summoned for Global Policy contradictions.
-
+Metamorph never publishes on its own. The graph proposes, a person decides, and the
+decision is recorded. This page describes the loop a curator actually works in —
+the queue, the card, and the rules that protect their judgement from being
+overwritten.
 
 ---
 
-## 2. Curation Workflows
+## 1. Who can do what
 
-### 2.1 Validation Cards
-- Every conflict/claim presents a validation card (`ValidationCard`) with:
-  - Current accepted value
-  - Incoming/proposed update
-  - Evidence, provenance, extraction metadata
-  - Buttons: Approve, Reject, Merge/Edit, Escalate
+Four roles, eighteen permissions (`backend/app/core/authz.py`). The matrix is
+asserted by tests, not by this page.
 
-### 2.2 In-Wiki Curation
-- Every wiki block can be verified, flagged, edited, or resolved.
-- Conflict banners, freshness indicators, and provenance modals are always visible.
-- Reviewer actions trigger backend workflows, immediate wiki/card/graph update, and audit logging. All accepted or rejected actions flow into the canonical graph and claim store via the retroaction loop.
+| | viewer | editor | admin | owner |
+|---|---|---|---|---|
+| Read, search, see activity | ● | ● | ● | ● |
+| Review / ingest / extract documents | | ● | ● | ● |
+| Edit card text, lock a card | | ● | ● | ● |
+| Manage typed relations | | ● | ● | ● |
+| **Approve a card**, resolve a suggestion | | | ● | ● |
+| Edit the ontology, manage sources and members | | | ● | ● |
+| Delete the instance | | | | ● |
 
-### 2.3 Trust Routing and Verification States
-- **Auto-Accept**: High confidence, eligible by policy—becomes accepted and visible
-- **Shadow/Pending**: Moderate confidence—pending badge, queue for review
-- **Escalation**: Low confidence, contradiction, sensitive domain—human review only
-
-### 2.4 Community Trust
-- Community verification: If trusted users read a block and do not flag, trust score increases, fresh status may be promoted.
+The line that matters: **an editor may write a card but not approve it.** Approval
+is what a card's signature means, so it sits with the roles that own the
+vocabulary and the sources. If that is the wrong line for an organisation, it is
+one table in `authz.py` — say so, because it is a policy decision, not a detail.
 
 ---
 
-## 3. Human Retroaction Feedback Loop
-When a curator or reviewer performs any in-wiki or dashboard action—approving, editing, merging, escalating, or rejecting—a new entry is instantly recorded in the audit log and curation table with actor, rationale, and timestamp. The canonical claim, fact, or entity record is updated in both the relational and graph database and previous states are preserved with full provenance. Changes trigger block/card refresh in the UI and update verification badges/banners. All retroaction is bidirectionally traceable via API for both human and agentic use. This ensures that every curation action permanently alters the trusted knowledge base in an auditable and reproducible way. For detailed API contracts, see API.md.
+## 2. The queue
+
+Everything the system wants to change arrives as a suggestion (`kb_suggestions`).
+Six kinds, all reviewed the same way — accept, dismiss, or (after the fact) revert:
+
+| Kind | What accepting does |
+|---|---|
+| `new_card` | Creates a card for an entity from its template |
+| `card_update` | Regenerates a card from evidence it does not yet cite |
+| `entity_merge` | Folds one node into another, keeping both provenances |
+| `ontology_refinement` | Publishes a new ontology version adding a property or type |
+| `contradiction` | Records which of two conflicting values a curator accepts |
+| `citation_issue` | Flags a card section that states what its sources do not support |
+
+The queue is ordered by confidence, and confidence is an **evidence score**, not a
+popularity count: a log-scaled function of document attestation, properties and
+typed relationships, capped below the auto-accept threshold.
+
+### Why a suggestion was not made
+
+An empty queue is a claim. `generate_suggestions` audits the reasons it withheld
+proposals (`suggestion_withheld_summary`), so "nothing to review" is never
+indistinguishable from "the gate is misconfigured". The reasons are ordinary
+sentences:
+
+- *"name does not fit Settlement: a person is not a place"*
+- *"supported by 1 document(s); 2 required"*
+- *"no populated property and fewer than 2 typed relationships; a name-only entity
+  needs 50 supporting documents, found 12"*
+- *"template requires one of the relationships: funds, fundedBy, allocatedTo"*
+
+That last one is the pattern worth understanding: a template can declare what a
+card of its kind must rest on. An *Outcome Evidence* card is a synthesis for an
+intervention category, so a node that is not one cannot be its subject — however
+many documents mention it.
+
+### Decisions stick
+
+- **Dismissal is final** for that entity. The engine treats `dismissed` as
+  answered, so a card a curator turned down is not re-proposed on the next run.
+- **Deletion is a decision too.** Deleting a card records a dismissal, so the next
+  suggestion run does not recreate what someone removed on purpose.
+- **Auto-accept never creates a card.** `POST /suggestions/auto-accept` applies
+  `card_update` only. A new card asserts that a concept exists and that the corpus
+  has something to say about it; that is a person's call.
 
 ---
 
-## 4. Conflict Handling
-- Conflicts queued by contradiction detection (quantitative, normative, contact, structural, temporal, classification)
-- Each conflict record (`review.conflicts`) contains:
-  - Existing value, incoming value
-  - Evidence and scope note
-  - Severity and tier assignment
-  - Status: unresolved, under review, resolved, escalated, dismissed
-  - Micro-task for reviewer
+## 3. The card
+
+A card is a set of named sections (from its template), each with prose, citations,
+and a `mode`:
+
+| Mode | Means |
+|---|---|
+| `narrative` | Generated prose, grounded in the cited evidence |
+| `evidence` | Deterministic fallback: the extracted facts, because no summary was produced |
+| `gap` | No indexed evidence supports this section yet |
+
+`mode` travels with the content on purpose. An empty string would read as *"there
+is nothing on this subject"* when the truth may be that the model was unreachable.
+
+### Editing
+
+A section can be replaced by hand. The edit is recorded as `generated: false` with
+`edited_by`, and the section is **protected**: later regeneration skips it unless
+forced. That protection is the difference between a tool a curator will invest in
+and one that will overwrite their work at 3 a.m.
+
+### Versions and discussion
+
+Every change — generation, edit, approval, revert — writes a revision with a
+change type and a summary (`kb_page_revisions`), and a version can be restored.
+Discussion (`kb_page_comments`) can be anchored to a section, so a remark about a
+claim sits next to the claim.
+
+### Locking
+
+A card can be locked with a required comment, so two curators do not edit the same
+card blind. The lock does not expire and does not block anyone: unlocking takes a
+`force` flag, and locking takes `card.lock`, which an editor has. It is a signal
+recorded in the audit log, not a permission — which is deliberate, because a lock
+that actually stops an admin is a lock that will be broken by a database edit.
+
+### Approval
+
+Approval is a separate decision from writing. Once approved:
+
+- the card is not rewritten by a background refresh; it is reported as **needing
+  review**;
+- any ontology change that affects it marks it **stale**, with the impact listed;
+- regeneration can still replace it, but only when a person asks for it
+  explicitly.
 
 ---
 
-## 5. Review Tiers & Escalation
+## 4. Claims and citations
 
-- **Tier 1—Field/local:** domain/operational data
-- **Tier 2—Regional:** regional SOP/strategy/conflicts
-- **Tier 3—HQ/Thematic:** policy/legal/global, high-impact decisions
-- Each tier has its own review queues, escalation paths, and audit policies.
+A card section is grounded: every factual sentence carries the evidence marker it
+came from, and a sentence that cites nothing is dropped before the card is saved.
+The three checks, in increasing strictness:
+
+1. **Markers present.** The prose must reference the numbered evidence it was
+   given.
+2. **Quotes verified.** When a framework score carries a passage, or a section
+   claims a quote, the quote is checked against the text the model actually read
+   (`citation_check.quote_in_excerpt`). An unverifiable quote keeps the score and
+   loses its trust — it is marked, not deleted.
+3. **A second reading, on request.** `POST …/sections/{key}/verify` re-reads a
+   section against its sources and raises a `citation_issue` suggestion when it
+   finds a claim the evidence does not support.
+
+The third is deliberately a suggestion and not an automatic edit. A checker that
+rewrites prose is a checker nobody trusts twice.
 
 ---
 
-## 6. Audit & QA
-- All reviewer actions are audit-trailed and appear in immutable logs
-- Curation actions update block/claim/fact status and provenance, and are propagated via the human retroaction feedback loop
-- All state transitions are documented for trust, governance, and reproducibility
-- The API and QA dashboards must reflect all live and historic decisions
+## 5. Freshness
+
+Two clocks, both explicit:
+
+- **Evidence freshness.** A card is stale when the documents informing its entity
+  are a superset of the ones it cites. Drafts can be regenerated automatically;
+  approved cards are named, not rewritten.
+- **Rule freshness.** A rule says *"a card of this type older than N days is
+  stale"*, and a run marks the cards it catches (`kb_resource_freshness`). The
+  rule is data, so a population card can expire in six months while an
+  institutional profile runs for two years.
+
+A fact superseded by a newer dated source stays in the entity's property history,
+marked `stale`, rather than being replaced. A reader is entitled to know the
+figure changed, not just what it changed to.
 
 ---
 
-See [PIPELINE.md](./PIPELINE.md) for knowledge flow and retroaction summary, [ARCHITECTURE.md](./ARCHITECTURE.md) for system context, and [API.md](./API.md) for ValidationCard/curation endpoints. 
+## 6. The ontology loop
+
+Unmapped signals are the raw material: a table column, a key, or a relationship
+the ontology does not declare. A signal that recurs above a threshold becomes an
+`ontology_refinement` suggestion, which is a patch to the ontology — and accepting
+it **publishes a new ontology version**.
+
+Three rules make that safe:
+
+- A version is immutable. Editing publishes; it never rewrites a version a card
+  was built against.
+- A refinement names the type its evidence came from. A label with no type context
+  is not proposed at all, because "add *Reviewer Comments* to every Entity" is a
+  schema change nobody can judge.
+- Publishing reports the impact: which templates and cards are affected, and how
+  many are now stale.
+
+---
+
+## 7. What is audited
+
+`kb_audit_events` is append-only and records every state transition with an actor,
+a target and structured detail — document status changes, extractions, index runs,
+suggestion creation and resolution, card creation, edits, approvals, regenerations,
+ontology publications, member changes.
+
+It is the record to read when the question is *who decided this, and on what
+evidence*. `GET /instances/{id}/pulse` surfaces the recent and the notable
+without paginating the whole log.
+
+---
+
+## 8. What curation is not
+
+- **It is not moderation of a feed.** Nothing arrives in a stream to be approved;
+  the corpus is finite and the queue is derived from it.
+- **It is not a merge queue you can rubber-stamp.** Merging two nodes changes the
+  provenance of both, and a bad merge is not undone by a later suggestion.
+- **It is not optional for publication.** There is no setting that lets cards be
+  created without a person. `auto_accept` covers updates to cards that already
+  exist.
+
+---
+
+For the schema behind all of this, see [DATABASE.md](./DATABASE.md). For the
+stages that produce the queue, see [PIPELINE.md](./PIPELINE.md).

@@ -1,50 +1,52 @@
-# Metamorph documentation
+# Metamorph — documentation guide
 
-An open-source, trustworthy, operational knowledge platform for evidence-based
-knowledge graphs — supporting hybrid retrieval, curator workflows, and agentic
-consumption.
+Six pages describe the system as it runs. Each one names the modules that
+implement what it describes, so a discrepancy between a page and the code is a
+bug in the page — and one worth reporting.
 
-This index is the canonical entry point. Every page below exists; if a link here
-is broken, that is a bug in this file.
+## Read in this order
 
-## Start here
-
-- [Get started](./get-started.md) — prerequisites, first run, first knowledge base
-- [System architecture](./ARCHITECTURE.md) — the layers, and the diagrams behind them
-
-## How it works
-
-- [Knowledge pipeline](./PIPELINE.md) — ingest → extract → reconcile → curate
-- [Database and data model](./DATABASE.md) — one database per knowledge base, the migration ledger
-- [Curation and review](./CURATION.md) — the queue, the audit trail, the retroaction loop
-- [Graph and vector store](./graph-vectorstore.md) — PostgreSQL-backed graph, pgvector index
-
-## Interfaces
-
-- [API, CLI and MCP](./API.md) — every surface, the auth model, and the agent tools
-- [Security and governance](./SECURITY.md) — authentication, authorisation, secrets, outbound policy
-- [Operations](./OPS.md) — deployment, systemd units, backup, migrations, troubleshooting
+1. **[get-started.md](./get-started.md)** — run it, ingest a document, read the
+   card that comes out. Start here if you have not used Metamorph.
+2. **[ARCHITECTURE.md](./ARCHITECTURE.md)** — the processes, the two databases,
+   the job queues, and the boundaries between them.
+3. **[PIPELINE.md](./PIPELINE.md)** — the seven stages from a URL to a card, and
+   the three checks that can stop a document or a card between them.
+4. **[DATABASE.md](./DATABASE.md)** — the control database and the per-instance
+   schema, the lifecycle statuses, and the migration ledger.
+5. **[CURATION.md](./CURATION.md)** — the review loop: the suggestion queue, the
+   card, approval, citations and freshness.
+6. **[graph-and-vectors.md](./graph-and-vectors.md)** — the relational graph and
+   the pgvector index: what the storage can express, what the three tiers mean,
+   and how search fuses and reranks.
 
 ## Reference
 
-- [Ontology](../ontology/README.md) — the UNHCR Knowledge Ontology (HKO)
-- [Architecture Decision Records](../adr/) — the decisions, with their reasoning
-- [Alignment plans](../plans/) — comparisons against VibeXP, Evidence Lab and iomeval
+- **[API.md](./API.md)** — the HTTP surface, the MCP tools, and the response
+  shapes an integration depends on.
+- **[OPS.md](./OPS.md)** — deployment, configuration, backup, and the failure
+  modes worth knowing before they happen.
+- **[SECURITY.md](./SECURITY.md)** — the threat model, authentication, the
+  permission matrix, SSRF policy and secret handling.
 
-## Project state
+## Working notes
 
-- [Implementation backlog](./IMPLEMENTATION_BACKLOG.md) — what is done, what is
-  deferred and why, and the known gaps
+- **[IMPLEMENTATION_BACKLOG.md](./IMPLEMENTATION_BACKLOG.md)** — what is open,
+  ordered by impact, with the measurement behind each entry.
+- **[archive/](./archive/)** — superseded design documents and one partially
+  implemented one, each with a banner saying what landed and what did not:
+  - `graph-vectorstore-design-2026-05.md` — the Neo4j graph proposal
+  - `curation-and-review-design.md` — validation cards, trust routing, consensus
+    workflows; the mapping table says which of them exist today
 
-## Reading order by role
+## Elsewhere
 
-**Evaluating the project** — start with the
-[overview page](../index.html), then [ARCHITECTURE.md](./ARCHITECTURE.md).
+- [`../adr/`](../adr/) — decision records: what was chosen, what was rejected, why.
+- [`../ontology/`](../ontology/) — the starter and organisational ontologies.
+- [`../plans/`](../plans/) — scoped plans for work not yet done.
 
-**Running it** — [get-started.md](./get-started.md), then [OPS.md](./OPS.md).
+---
 
-**Curating** — [CURATION.md](./CURATION.md), then the workspace panels described
-in the [frontend README](../../frontend/README.md).
-
-**Building an agent against it** — [API.md](./API.md) for the MCP tools and the
-HTTP surface.
+If a page here contradicts the code, the code wins. The pages that make claims
+about counts or lists say so in a form that can be checked — e.g. "43 modules in
+`app/services/kb/`" — and should be corrected rather than annotated.

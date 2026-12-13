@@ -1,14 +1,20 @@
-> **Status: superseded.** This is a design proposal from 2026-05-16, written when
-> the knowledge graph was expected to run on Neo4j. The shipped system does not
-> use Neo4j: the graph is relational in PostgreSQL
-> (`app/services/graph_store.py`, tables `kg_entities` / `kg_relationships`, with a
-> recursive CTE for traversal), and embeddings live in pgvector
-> (`app/services/vector_store.py`). The document is kept because the reasoning
-> about pre-computed card artifacts and graph cost still applies; read it as
-> design rationale, not as a description of the running system.
+> **Status: archived design proposal (2026-05-16, superseded).**
 >
-> For what actually runs: [ARCHITECTURE.md](./ARCHITECTURE.md),
-> [DATABASE.md](./DATABASE.md).
+> Written when the knowledge graph was expected to run on Neo4j. It does not
+> describe the running system, and two of its premises were abandoned:
+>
+> * the graph is **relational PostgreSQL**, not Neo4j — `kb_entities` /
+>   `kb_relationships` for a knowledge base, traversed with recursive CTEs
+>   (`app/services/kb/service.py`, `graph_store.py` for the legacy path);
+> * there is **no static card artifact cache**. A card is a row
+>   (`kb_wiki_pages`) regenerated from evidence, not a rendered Markdown file
+>   written beside a graph.
+>
+> It is kept because the reasoning about graph cost, provenance and cached
+> artifacts still informs the design. Read it as rationale, not as documentation.
+>
+> What actually runs: [../ARCHITECTURE.md](../ARCHITECTURE.md),
+> [../DATABASE.md](../DATABASE.md), [../graph-and-vectors.md](../graph-and-vectors.md).
 
 spec_version: "1.0"  
 name: "Knowledge Card Generation System"  

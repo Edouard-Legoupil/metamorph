@@ -5,7 +5,8 @@ base. All are reachable from an agent; only the HTTP API writes.
 
 - Base path: `/api/v1`
 - Interactive schema: `GET /docs` (OpenAPI), `GET /openapi.json`
-- 115 method+path pairs under `/api/v1/kb`, across 92 distinct paths
+- 137 method+path pairs under `/api/v1/kb`, across 112 distinct paths
+- 319 method+path pairs under `/api/v1` in total, across 256 paths
 
 ---
 
@@ -84,12 +85,15 @@ another knowledge base is a 404, not a cross-instance read.
 | GET | `/instances/{id}/documents` | The registry. `?site_id=` restricts to one source (`site_id=none` for documents with no source) |
 | POST | `…/documents/upload` | Upload files or a zip as candidates (multipart: `files`, optional `source_name` / `source_id`). Returns **202** with a `job_id` |
 | GET | `…/documents/upload-limits` | What this deployment accepts, so a UI can state it before an upload starts |
-| GET | `…/jobs/{job_id}` | Progress of one long operation |
+| GET | `…/jobs/{job_id}` | Progress of one long operation. `detail.dispatched_to` says whether it went to the queue or ran in-process |
 | GET | `…/jobs` | Recent jobs, newest first |
 | GET/PATCH/DELETE | `/instances/{id}/documents/{document_id}` | Read / decide / remove |
 | PATCH | `…/documents/{document_id}/content` | Correct the source text (new version) |
 | GET | `…/documents/{document_id}/versions` | Version history |
 | GET | `…/documents/{document_id}/sources` | Every source that included this document |
+| GET/DELETE | `…/pages/{page_id}` | Read a card / delete it (`?remember=true` keeps it from being proposed again) |
+| POST | `…/pages/bulk-delete` | Delete a set of cards: `{"page_ids": [...], "remember": true, "reason": "..."}` |
+| POST | `…/cards/regenerate-all` | Rewrite every card's sections as one job (`?background=true`, `?include_approved=true` to void approvals) |
 | GET/PUT | `…/pages/{page_id}/sections` | List every section of one card (see below) |
 | GET | `…/pages/{page_id}/sections/{section_key}` | One section, with its card for context |
 | PUT | `…/pages/{page_id}/sections/{section_key}` | Replace one section's prose |
@@ -255,8 +259,8 @@ deltas, and only runs a significance test when the sample supports one.
 | Design review | `POST /assistant/review` — `{kind: "ontology"\|"template", document}` returns mechanical findings plus optional model commentary |
 | Ontology | `GET/PUT /ontology`, `POST /ontology/preset` (`{"preset": "core"}` or `"unhcr"`; omitted = the instance's own), `GET /ontology/population`, `GET /ontology/unmapped` |
 | Templates | `GET/POST /templates`, `PATCH /templates/{id}`, `POST /templates/validate`, `POST /templates/generate-defaults` |
-| Pages (cards) | `GET/POST /pages`, `PATCH /pages/{id}`, `POST /pages/{id}/approve`, `…/regenerate`, `…/lock`, `…/revisions`, `…/comments` |
-| Suggestions | `GET /suggestions`, `POST /suggestions/generate`, `…/{id}/accept`, `…/dismiss`, `…/revert` |
+| Pages (cards) | `GET/POST /pages`, `PATCH /pages/{id}`, `DELETE /pages/{id}`, `POST /pages/bulk-delete`, `POST /pages/{id}/approve`, `…/regenerate`, `POST /cards/regenerate-all`, `…/lock`, `…/revisions`, `…/comments` |
+| Suggestions | `GET /suggestions`, `POST /suggestions/generate`, `…/{id}/accept`, `…/dismiss`, `…/revert`; `POST /suggestions/auto-accept` never creates cards |
 | Search | `GET /search`, `GET/PUT /settings/search` |
 | Governance | `GET/PUT /settings/governance`, `GET/POST /freshness/rules`, `POST /freshness/evaluate`, `GET/POST /relations` |
 | Evaluation | `GET/POST /evaluations/datasets`, `…/experiments`, `POST …/run`, `GET …/runs` |
@@ -336,6 +340,12 @@ answer as certainty.
 
 **`mcp/wiki` — 7 tools** — `wiki_search`, `wiki_list_cards`, `wiki_get_card`,
 `wiki_get_block`, `wiki_graph`, `wiki_sources`, `wiki_stats`.
+
+`mcp/wiki` is **legacy**: it reads `knowledge_cards` in the control database, which
+the knowledge-base builder does not write. On a deployment that only uses `/kb` it
+returns nothing, by construction. The surface is kept because the single-tenant
+endpoints still read that schema; do not build against it. The knowledge-base
+server (`mcp/kb`, per instance) is the supported one.
 
 A tool that cannot answer returns `{"error": ...}` with the allowed values named,
 rather than raising: a raising tool breaks the agent's turn, a structured error

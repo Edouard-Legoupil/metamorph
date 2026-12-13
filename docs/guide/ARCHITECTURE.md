@@ -1,306 +1,289 @@
-# Metamorph System Architecture
+# Metamorph — system architecture
 
-## 1. Platform Vision
-Metamorph is an open-source, cloud-agnostic knowledge graph system, designed to turn document collections into an auditable, highly curated, wiki/graph hybrid. It emphasizes explainability, provenance, curation, contradiction handling, and agent/context readiness.
+What runs, what talks to what, and where the boundaries are. Every component
+named here exists in the repository and runs in the reference deployment; the
+module that implements it is named so a reader can check.
 
----
-
-## 2. Design Principles & Layered Approach
-
-- **Preserve provenance, enable human curation, resolve contradiction, track temporal validity, ensure stable entities.**
-- **Multi-mode retrieval:** hybrid (vector, graph, lexical, wiki-block).
-- **Separation of storage:** original docs, normalized/markdown, claims+evidence, graph, wiki/cards, retrieval indices.
-- **Open-source, modular, infra/cloud-agnostic.**
+If you are looking for the *reasoning* behind a decision rather than its
+description, the records live in [`docs/adr/`](../adr/).
 
 ---
 
-## 3. Core Architecture Layers
+## 1. Six application processes, and their dependencies
 
-| Layer | Description |
+The reference deployment is a set of systemd quadlet units on one host. There is
+no Kubernetes, no message bus beyond Redis, and no graph database.
+
+| Process | Image | Port | Why it exists |
+|---|---|---|---|
+| `metamorph` | backend | 8000 (loopback) | FastAPI + gunicorn (2 workers). Serves the API **and** the built React SPA |
+| `metamorph-redis` | redis:7-alpine | 6379 (loopback) | Job broker. 512 MB, `noeviction` |
+| `metamorph-worker-model` | backend | — | Celery, queue `kb-model`, **concurrency 1** |
+| `metamorph-worker-io` | backend | — | Celery, queue `kb-io`, concurrency 2 |
+| `metamorph-kb-mcp@<slug>` | `mcp/kb` | one per instance | That knowledge base's MCP server, read-only |
+| `metamorph-wiki-mcp` | `mcp/wiki` | 8480 | The legacy single-tenant card surface (see §7) |
+| PostgreSQL 17 + pgvector | external | 5432 (loopback) | Control database + one database per knowledge base |
+| vLLM: `llm`, `embed`, `rerank` | external | 8001 / 8002 / 8006 | OpenAI-compatible chat, embeddings, cross-encoder |
+
+PostgreSQL and the three model servers are dependencies, not parts of this
+repository: four services the six processes above talk to. The compose file and
+the quadlet units assume they are already running on the same host.
+
+```mermaid
+flowchart TB
+  B["Browser<br/>the SPA, served by the API"] -->|HTTP| API["API<br/>FastAPI · gunicorn · :8000"]
+  A["Agent<br/>MCP client"] -->|MCP| MCP["MCP server<br/>one per knowledge base"]
+  API -->|enqueue| R[("Redis<br/>broker · noeviction")]
+  R -->|kb-model| WM["worker-model<br/>concurrency 1"]
+  R -->|kb-io| WI["worker-io<br/>concurrency 2"]
+  WM --> PG[("PostgreSQL 17 + pgvector<br/>control DB · one DB per knowledge base")]
+  WI --> PG
+  WM --> LLM["vLLM services<br/>llm :8001 · embed :8002 · rerank :8006"]
+  WI --> LLM
+  MCP -.->|read-only| PG
+```
+
+---
+
+## 2. Two databases, and what lives in which
+
+This is the split that explains most of the code layout.
+
+**The control database** (`metamorph`) holds what is true across knowledge bases:
+the instance registry (`kb_instances`), users and sessions
+(`app_users`, `app_user_sessions`, `app_auth_events`), per-instance membership
+(`kb_instance_members`), and the legacy single-tenant tables
+(`knowledge_cards`, `kg_entities`, `websites`, …) that the older surfaces still
+read.
+
+**Each knowledge base is its own database** (`kb_<slug>`). It owns its registry,
+chunks, embeddings, graph, cards, suggestions, ontology versions and audit log.
+Creating an instance provisions a database and allocates a loopback MCP port;
+deleting it drops the database.
+
+Isolation is structural rather than a filter: a document id from knowledge base A
+cannot resolve in B, because B's connection cannot see A's tables. The API opens
+one session per request against the instance named in the path
+(`app/services/kb/session.py`).
+
+Per-instance settings that the *control* database needs to know — the MCP port,
+the database name, the ontology version, the auto-accept threshold — are
+mirrored on the `kb_instances` row, which is why `_mirror_version` appears in the
+ontology code.
+
+---
+
+## 3. The request path
+
+```
+Browser ──▶ gunicorn ──▶ FastAPI route ──▶ instance_session(instance_id) ──▶ service function
+```
+
+- **Routing.** Every knowledge-base route lives under `/api/v1/kb/instances/{id}/…`
+  in `backend/app/api/v1/endpoints/kb.py`. Each handler resolves the control row,
+  opens that instance's database, and calls a function in
+  `app/services/kb/service.py` or a sibling module. The HTTP layer translates; it
+  does not decide.
+- **One address per instance.** `/<slug>/api/v1/x` is a rewrite to
+  `/api/v1/kb/instances/<id>/x` inside the same process, and `/<slug>/mcp` is a
+  streamed proxy to that instance's MCP process. A reader of the API sees
+  `GET /unhcr-kb/api/v1/documents`, not a template to fill in.
+- **Authentication** is one dependency (`app/core/security.py`): a service key in
+  `X-API-Key`, or a signed session cookie. Permissions are declared in
+  `app/core/authz.py` — four roles, eighteen permissions, the matrix asserted by
+  tests. See [SECURITY.md](./SECURITY.md).
+
+### Request or job?
+
+Work that can exceed the web server's worker timeout leaves the request and
+becomes a **job**. The job is a row (`kb_jobs`), and the row is the progress
+record — not an in-memory dict, because the deployment runs more than one worker
+and a restart must not erase the answer.
+
+| Runs in the request | Runs as a job |
 |---|---|
-| 0 | Source of Record – immutable original files, versioned with metadata |
-| 1 | Document Normalization – markdown, chunking, structural sec+table, layout |
-| 2 | Claims & Evidence – atomic claims with provenance, qualifiers, evidence spans |
-| 3 | Reconciled Knowledge – accepted/contradicted/superseded facts, trust-routing |
-| 4 | Knowledge Graph – canonical entities, relationships, conflicts, timelines |
-| 5 | Wiki / Knowledge Cards – human-friendly, context-rich, editable pages |
-| 6 | Retrieval & Agent Context – hybrid retrieval, agent endpoints, context packs |
-| 7 | Framework Mapping – documents classified against versioned strategic vocabularies |
-
-_(see diagrams below)_
-
-### Layer 7 — framework mapping
-
-Layers 0–6 answer *what does the corpus assert*. Layer 7 answers a different
-question: *which documents are evidence for strategic objective X, and how
-strongly*. A **framework** is a versioned vocabulary (GCM objectives, the IOM
-Strategic Results Framework) imported from its published files and immutable once
-published. Scoring a document against it produces one row per (document,
-component) with:
-
-- a **score**, and a **band** derived from that score by code — never accepted from
-  the model, so the mapper, the API and a run diff cannot disagree about a
-  boundary;
-- the **passage** the score rests on, above a relevance threshold, verified
-  against the text the model actually read (`citation_check.quote_in_excerpt`). An
-  unverifiable quote keeps the score but marks it unverified;
-- the **run** that produced it, so a re-run is a new row and two runs can be
-  diffed by band transition rather than by delta alone.
-
-A framework component is deliberately **not** an ontology entity type. An entity
-is something the corpus talks about (Kakuma, WFP); a component is a dimension to
-classify a document along ("GCM objective 7"). Putting components in the graph
-would make every extraction query ambiguous about which it meant, and would let an
-ontology-bound extractor invent objectives — the exact failure that binding exists
-to prevent. See
-[iomeval §F1.1](../plans/2026-12-10-iomeval-alignment-implementation-plan.md).
-
-### Cross-cutting: document access
-
-Every fetch of a user-supplied URL passes through one module
-(`app/services/document_access.py`), which resolves PDF.js viewer URLs to the
-document they display, presents a Cloudflare Access service token when one is
-configured, and classifies a refusal into *challenge*, *access* or *throttled* so
-the remedy matches the cause. Outbound requests additionally pass the SSRF guard
-in `app/services/net_guard.py`, which checks every redirect hop. See
-[ADR-0002](../adr/0002-document-access-cloudflare-and-viewers.md).
+| Read a card, list documents, search | Upload import / archive expansion |
+| Create an instance, edit the ontology | The pipeline (ingest → index → suggest) |
+| Regenerate **one** card section | Regenerate a whole card |
+| Approve a card, resolve a suggestion | Refresh every stale card, regenerate all cards |
 
 ---
 
-## 4. System Diagrams
+## 4. The job layer
 
-### 4.1 System Landscape Diagram
+`app/services/kb/jobs.py` owns the contract; `app/services/kb/job_tasks.py` owns
+the work.
 
-```mermaid
-flowchart LR
-    subgraph U[Users and Agents]
-        HF[Human users]
-        AG[Agentic systems]
-    end
-    subgraph FE[Presentation Layer]
-        UI[React Frontend]
-        WIKI[Wiki.js / Card Views]
-    end
-    subgraph API[Application Layer]
-        FASTAPI[FastAPI API]
-        MCP[MCP / Agent API]
-        WORKER[Celery Workers]
-    end
-    subgraph SRC[Source + Normalization]
-        S3[MinIO / S3-compatible storage]
-        PARSE[Parsing + OCR + Markdown normalization]
-        CHUNK[Structure-aware chunking]
-    end
-    subgraph KNOW[Knowledge Layer]
-        PG[(PostgreSQL)]
-        GRAPH[(Neo4j / Memgraph)]
-        VEC[(PostgreSQL - pgvector)]
-        SEARCH[(PostgreSQL -  FTS)]
-    end
-    subgraph MODEL[Model Layer]
-        LiteLLM[Inference: Cloud / Ollama]
-        NLP[spaCy / GLiNER / sentence-transformers]
-    end
-    subgraph GOV[Identity + Observability]
-        KC[Keycloak]
-        OBS[Prometheus + Grafana + OTel]
-    end
-    HF --> UI
-    HF --> WIKI
-    AG --> MCP
-    UI --> FASTAPI
-    WIKI --> FASTAPI
-    MCP --> FASTAPI
-    FASTAPI --> PG
-    FASTAPI --> GRAPH
-    FASTAPI --> VEC
-    FASTAPI --> SEARCH
-    FASTAPI --> S3
-    FASTAPI --> KC
-    FASTAPI --> WORKER
-    WORKER --> PARSE
-    PARSE --> CHUNK
-    PARSE --> S3
-    CHUNK --> PG
-    CHUNK --> VEC
-    CHUNK --> SEARCH
-    WORKER --> NLP
-    WORKER --> LiteLLM
-    WORKER --> PG
-    WORKER --> GRAPH
-    WORKER --> VEC
-    WORKER --> SEARCH
-    FASTAPI --> OBS
-    WORKER --> OBS
-```
+- **A job is named, not closed over.** `job_tasks.py` is a registry from a task
+  name to a handler taking JSON-serialisable parameters. That is what lets work
+  cross a process boundary — a closure capturing the request's session cannot.
+- **Two backends, one contract.** `KB_JOB_BACKEND=thread` runs jobs in a
+  `ThreadPoolExecutor` inside the web process (no Redis needed);
+  `KB_JOB_BACKEND=celery` sends them to a worker. The job row is the source of
+  truth either way, so switching backend does not change what `GET /jobs/{id}`
+  returns.
+- **Two queues, because they compete for different resources.** `kb-model` is
+  every task that calls the model server, at concurrency 1: six concurrent model
+  requests were enough to trigger the kernel's OOM killer on this host, and a
+  killed model server does not fail one request — it silently turns every card
+  in flight into a list of facts. `kb-io` parses and embeds documents, does not
+  compete for the reasoning model, and runs two at a time so an upload never
+  waits behind a card regeneration.
+- **Degradation is a documented path.** If Redis is unreachable, submission falls
+  back to the in-process executor and records why on the job
+  (`detail.dispatch_note`). A queue that is down must not mean a job that is
+  lost.
+- **Delivery is at-least-once.** `jobs._run` skips a job whose row is already
+  `complete` or `failed`, which is what makes a Celery redelivery safe.
+
+The queue also defines where an upload waits: the API writes the bytes to
+`KB_UPLOAD_STAGING_DIR`, and the job that imports them runs in a different
+container, so the API and both workers mount that path at the same location.
 
 ---
 
-### 4.2 Document-to-Knowledge Pipeline
+## 5. The knowledge layer
 
-```mermaid
-flowchart TD
-    A[Source document] --> B[Register file metadata]
-    B --> C[Store original in object storage]
-    C --> D[Layout analysis]
-    D --> E[Parser routing]
-    E --> F[Markdown conversion]
-    F --> G[Quality checks]
-    G --> H[Section tree + chunking]
-    H --> I[Claim extraction]
-    I --> J[Evidence linking]
-    J --> K[Entity resolution]
-    K --> L[Reconciliation]
-    L --> M{Outcome}
-    M -->|Confirmation| N[Increment source count]
-    M -->|Expansion| O[Proposed new accepted fact]
-    M -->|Update| P[Supersession workflow]
-    M -->|Contradiction| Q[Conflict record]
-    M -->|Insufficient evidence| R[Pending review]
-    N --> S[Graph materialization / update]
-    O --> T{Trust routing}
-    P --> T
-    Q --> T
-    R --> T
-    T -->|Auto-accept| S
-    T -->|Shadow| U[Shadow wiki state]
-    T -->|Human review| V[Curator queue]
-    S --> W[Wiki block regeneration]
-    U --> W
-    V --> W
-    W --> X[Vector/lexical index refresh]
-    X --> Y[Search and agent context assembly]
-```
+All of it is in the instance database. `app/services/kb/service.py` (the largest
+module, ~7,800 lines) orchestrates; the work is split across 43 modules in
+`app/services/kb/`.
 
----
+| Stage | Module | Writes |
+|---|---|---|
+| Discovery | `discovery.py`, `fetch_policy.py` | `kb_registry_documents` as `candidate` |
+| Conversion | `uploads.py`, `ingestion/` | `content_text`, `content_hash` |
+| Document gate | `document_quality.py` | rejects feeds, listing pages, empty scans |
+| Chunking | `chunking.py`, `section_typing.py` | `kb_chunks` with section labels |
+| Embedding | `vectors.py`, `providers.py` | `document_embeddings` (pgvector) |
+| Extraction | `extraction.py`, `entity_validation.py`, `gazetteer_discovery.py` | `kb_entities`, `kb_relationships`, `kb_entity_mentions` |
+| Graph writes | `service.index_document`, `eligibility.py` | entities in one of three tiers |
+| Framework mapping | `mapper.py`, `bands.py`, `citation_check.py` | `kb_mapping_runs`, `kb_document_mappings` |
+| Suggestion | `service.generate_suggestions`, `eligibility.py` | `kb_suggestions` |
+| Card generation | `narrative.py`, `service.py` | `kb_wiki_pages` |
+| Search | `search.py`, `rerank.py` | — (reads) |
+| Audit | `service._audit` | `kb_audit_events` |
 
-### 4.3 Context Assembly
+Two design rules are visible in that table and worth stating, because they
+explain most of the defensive code:
 
-```mermaid
-flowchart TD
-    A[Incoming claim] --> B[Find matching canonical facts]
-    B --> C[Normalize values and temporal scope]
-    C --> D[Conflict classification]
-    D --> E{Conflict?}
-    E -->|No| F[Accept or stage claim]
-    E -->|Yes| G[Create ConflictRecord]
-    G --> H[Attach claims, facts, and evidence]
-    H --> I[Route by severity/domain]
-    I --> J[Curator review page]
-    J --> K{Curator action}
-    K -->|Accept new fact| L[Supersede prior fact]
-    K -->|Keep current| M[Reject incoming claim]
-    K -->|Merge| N[Create curated statement]
-    K -->|Escalate| O[Send to higher review lane]
-    L --> P[Update graph + wiki + audit]
-    M --> P
-    N --> P
-    O --> P
-```
+1. **Extraction is recall-first; publication is precision-first.** The graph
+   tolerates a wrong node, because it is visible, mergeable and cheap. A card is
+   published to a reader, so an admission gate (`eligibility.py`) decides what
+   may carry one.
+2. **A failure is a failure.** An unreachable model, an unparseable reply, a
+   refused fetch — each is recorded with its reason. None becomes a zero, an
+   empty list or a silently missing document, because all three read as *"there
+   is nothing here"* and would be wrong.
+
+See [PIPELINE.md](./PIPELINE.md) for the stages in order and
+[DATABASE.md](./DATABASE.md) for the tables.
 
 ---
 
-### 4.4 Hybrid Retrieval
+## 6. The model layer
 
-```mermaid
-flowchart TD
-    A[User / agent query] --> B[Intent classifier]
-    B --> C[Retrieval planner]
-    C --> D[Lexical search]
-    C --> E[Vector retrieval]
-    C --> F[Graph traversal]
-    C --> G[Wiki block retrieval]
-    D --> H[Candidate set]
-    E --> H
-    F --> H
-    G --> H
-    H --> I[Reranker / score fusion]
-    I --> J[Context assembler]
-    J --> K[Compact context pack]
-    K --> L[Response generation or direct answer]
-    J --> M[Provenance bundle]
-    J --> N[Confidence + verification metadata]
-```
+Three vLLM services, all OpenAI-compatible, configured per instance through
+`kb_model_providers` with the environment as fallback (`providers.py`):
+
+| Kind | Default | Used by |
+|---|---|---|
+| `llm` | `LLM_BASE_URL` → `:8001`, `qwen3-30b` | Card prose, framework scoring, extraction (when enabled) |
+| `embedding` | `EMBED_BASE_URL` → `:8002`, `bge-m3` (1024 dims) | Chunk embedding, search, extraction relevance |
+| `rerank` | `RERANK_BASE_URL` → `:8006`, `bge-reranker-v2-m3` | Re-scoring the top of a search result list |
+
+Every call goes through one seam (`services/kb/llm.py`), so usage and cost are
+recorded per instance in `kb_llm_usage` and no call can bypass accounting.
+
+A model is an enhancement, not a dependency. Deterministic extraction
+(`KB_EXTRACTION_MODE=rules`, the default) needs no model at all; without one, a
+card section is labelled `facts only` and a mapping run fails with
+`model unavailable` rather than recording a zero.
 
 ---
 
-### 4.5 Knowledge Card Generation
+## 7. The agent surface
 
-```mermaid
-flowchart LR
-    A[Knowledge-card template] --> B[Section query definitions]
-    B --> C[Graph queries]
-    B --> D[Claim queries]
-    B --> E[Evidence aggregations]
-    B --> F[Curated editorial content]
-    C --> G[Block assembler]
-    D --> G
-    E --> G
-    F --> G
-    G --> H[Draft card]
-    H --> I{Publish policy}
-    I -->|Auto / low risk| J[Published card]
-    I -->|Review required| K[Curator validation]
-    K --> J
-```
+Every knowledge base is an MCP server (`mcp/kb`, 19 tools) started with one
+database name and no parameter that selects another. Every query is a `SELECT`
+and connections open `readonly=True`; a contract test asserts the query module
+contains no write verb. See [API.md](./API.md).
 
+`mcp/wiki` (7 tools) is a **legacy** surface: it reads `knowledge_cards` in the
+control database, which the knowledge-base builder does not write. It is kept
+because the single-tenant UI still reads that schema, and it is expected to
+return nothing on a deployment that only uses `/kb`. Do not build against it.
 
 ---
 
-## 5. Deployment Patterns
-
-- **Default stack:** FastAPI, PostgreSQL, Redis, Neo4j, MinIO, Qdrant, pgvector, Wiki.js, Keycloak, Prometheus, Grafana, Ollama/vLLM
-- **Minimal:** API, worker, frontend, Postgres, Redis, Neo4j, MinIO, vector db, basic model server
-- **Full production:** Adds OpenSearch, Wiki.js, Keycloak, advanced monitoring, multiple tier environments
-- **Everything is modular and adapter-enabled for cloud/on-prem/local use.**
-
----
-
-## 6. Principles
-
-- Claims are richer than triplets (hold provenance, qualifiers, time, review, status)
-- Hybrid retrieval is required—never only graph/vector/lexical
-- Contradiction and provenance are obligatory
-- The wiki is the curator interface but not the truth layer
-- Never auto-overwrite accepted facts
-- All operation is auditable; all state transitions are tracked
-
----
-
-## 7. Repo Structure
+## 8. Repository layout
 
 ```
-backend/                  FastAPI service — app/ (api, core, db, models, services), tests/
-frontend/                 React + TypeScript SPA (Vite)
-mcp/
-  kb/                     per-instance read-only MCP server (19 tools)
-  wiki/                   wiki MCP server (7 tools)
-deploy/                   systemd units for the MCP servers
-infrastructure/           compose profiles, Kubernetes manifests
-scripts/                  backup, MCP sync, graph bootstrap
-registry/                 source catalogue (sources.yaml)
-docs/
-  guide/                  this document set
-    README.md             index
-    get-started.md        quickstart
-    ARCHITECTURE.md       this file
-    PIPELINE.md           ingest → extract → reconcile → curate
-    DATABASE.md           schema and migration ledger
-    CURATION.md           the review loop
-    API.md                HTTP, CLI and MCP surfaces
-    SECURITY.md           authn/authz, secrets, outbound policy
-    OPS.md                deployment, backup, troubleshooting
-    IMPLEMENTATION_BACKLOG.md   what is built, deferred, or weak
-    graph-vectorstore.md  graph and vector storage
-  adr/                    architecture decision records
-  ontology/               the UNHCR Knowledge Ontology
-  plans/                  alignment plans with per-item evidence
-  prompt/                 the specifications this was built from
-  index.html              single-page overview
-README.md
-DEPLOYMENT.md
+backend/
+  app/
+    api/v1/endpoints/     HTTP: kb.py is the knowledge-base surface (~3,000 lines)
+    core/                 config, security, authz, logging
+    db/                   engine, migrations.py (the ordered ledger), migrate.py (CLI)
+    models/sql/           SQLAlchemy: kb.py is the instance schema
+    models/graph/         typed entity models for the legacy graph
+    services/kb/          43 modules: the knowledge-base pipeline
+    services/             legacy + shared: ingestion, extraction, trust, routing,
+                          reconciliation, graph_store, vector_store, net_guard
+    worker/               celery_app.py, tasks.py (one generic task)
+  tests/                  unit / integration / contract
+frontend/src/
+  pages/kb/               the workspace: WorkspacePage + 11 panels
+mcp/kb/                   19-tool read-only server, one process per instance
+mcp/wiki/                 7-tool legacy server
+deploy/                   quadlet units for the API and the per-instance MCP servers
+scripts/                  backup, graph maintenance, rebuild, reindex, pilot runs
+registry/                 sources.yaml, the master source catalogue
+docs/                     this guide, ADRs, ontology, plans
 ```
+
+The legacy services under `backend/app/services/` (ingestion, extraction,
+knowledge_graph, knowledge_cards, trust, routing, reconciliation) serve the
+single-tenant endpoints and the `mcp/wiki` schema. The knowledge-base path under
+`services/kb/` does not depend on them, with two named exceptions:
+`graph_store.py` (which replaced a Neo4j module and keeps its function names) and
+`document_access.py` / `net_guard.py` (fetching and SSRF, shared by both).
 
 ---
 
-For more details, see [PIPELINE.md](./PIPELINE.md), [DATABASE.md](./DATABASE.md), and [CURATION.md](./CURATION.md).
+## 9. Deployment
+
+Three ways, in order of what the repository actually uses:
+
+1. **Quadlet units** (canonical). `deploy/metamorph.container`,
+   `deploy/metamorph-kb-mcp@.container`, plus `metamorph-redis` and the two
+   workers. systemd supervises; the units bind loopback and Caddy is the
+   perimeter.
+2. **`docker-compose.yml`** (development). Same services, `network_mode: host`.
+3. **`start_c.sh`** (developer convenience). Builds, starts, waits for health.
+
+See [OPS.md](./OPS.md) for the units, backup, migration and troubleshooting.
+
+---
+
+## 10. What is deliberately absent
+
+Recording these matters as much as listing what exists, because a reader who
+assumes one of them is present will design the wrong thing.
+
+- **No graph database.** The graph is relational PostgreSQL; see
+  [DATABASE.md](./DATABASE.md).
+- **No object store.** `STORAGE_PROVIDER=local`; originals are files on a mounted
+  volume.
+- **No wiki product.** The card UI is a panel in the application.
+- **No identity provider.** Users, sessions and roles are local; OAuth
+  discovery is served so an external client can authenticate, not so this
+  application can delegate to one.
+- **No message bus for anything but jobs.** Redis carries Celery tasks and
+  nothing else.
+- **No prose relationship extraction, by default.** A rule that looks for
+  "X verb Y" cannot tell a statement from a fragment; measured, 139 edges of
+  which about four were true. Off unless `KB_EXTRACTION_PROSE_RELATIONS=on`.
+
+---
+
+See [PIPELINE.md](./PIPELINE.md) for the stages, [DATABASE.md](./DATABASE.md) for
+the schema, and [CURATION.md](./CURATION.md) for the review loop.

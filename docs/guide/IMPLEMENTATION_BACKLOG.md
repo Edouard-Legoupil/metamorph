@@ -35,6 +35,14 @@ known to be weak. The detailed plans with evidence per item live in
 | Export to a Word brief | Done |
 | Evaluation harness (retrieval, card section, extraction) | Done |
 | Per-instance LLM usage and cost | Done |
+| **Three-tier graph** — `proposed` / `mentioned` / `rejected`, with promotion and reversible rejection | Done. A name seen once is not a claim; a name attested in 50+ documents can carry a card |
+| **Type validation at write time** — name shape checked against its assigned type | Done. Rejects dates, quantities, clauses, and people typed as places |
+| **Document quality gate** — feeds, listing pages, site chrome, empty scans | Done. Applied at crawl, admission and rebuild, so all three agree |
+| **Duplicate detection across upload channels**, keeping the better conversion | Done. Detects reversed RTL and letter-spaced text |
+| **Card lifecycle** — delete one, bulk delete, regenerate every card as one job | Done. A deletion is remembered, so the card is not re-proposed |
+| **Background job queue** — Redis + Celery, two lanes, in-process fallback | Done. See ADR-0003 |
+| **Reranking** — cross-encoder on the top of a hybrid result list | Done. `search.rerank=auto`, per-result provenance |
+| **Bounded, retried model extraction** with a stated output budget | Done. A truncated reply is detected and retried at half budget |
 
 ### Document → framework mapping
 
@@ -143,6 +151,32 @@ crawlers, and an end-to-end run against a simulated Access application (403
 without the headers, 200 with them, with a negative control). It has **not** been
 exercised against a real Access application, because this deployment has no such
 credential configured. Treat the first real configuration as the proof.
+
+### The queue boundary is verified by hand, not by a test
+
+Uploading a file goes API → staging directory → worker container. It works, and it
+was checked by uploading a file and confirming from the *worker's* log that it
+imported the document. That check is manual. An integration test that starts a
+worker and asserts the import happened in a different process is open work, and it
+is the one place in the job design where a mount mismatch would fail silently
+until someone uploaded something.
+
+### Stale-job recovery depends on a restart
+
+A worker killed by `SIGKILL` leaves its job `running`, because the broker's
+visibility timeout is 12 hours (long enough that a legitimate regenerate-all is
+never re-delivered mid-run). `interrupt_stale` clears it at the next API startup.
+A periodic reaper — mark any job `running` past a threshold whose worker no longer
+holds it — would remove the dependency on a restart. Not done, because getting it
+wrong means double-running a long job.
+
+### One corpus has no extraction backfill
+
+1,848 documents are ingested; the facts in the graph come from the deterministic
+passes and the vocabulary scan. The model-assisted extractor (`llm` mode) has been
+measured but not run over the corpus: ~60 seconds per document, ~30 hours serial,
+and it must be serial because concurrent requests OOM the model server. The pilot
+is `scripts/llm_extraction_pilot.py`; the decision to spend the 30 hours is open.
 
 ### Legacy surfaces
 

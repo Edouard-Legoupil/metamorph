@@ -47,16 +47,36 @@ that into knowledge cards with per-claim citations.
 
 **Ingest.** Declare a reference site and Metamorph crawls it (respecting
 `robots.txt`, reading sitemaps, pacing requests) — or upload the files you
-already hold, singly or as a zip. Either way the text is extracted from HTML, PDF
-and Office files (OCR included for scans), and each candidate is recorded with
-its real metadata and a content hash, so a changed page becomes a new version
-while an unchanged one is a duplicate.
+already hold, singly or as a zip. Either way the text is extracted from HTML, PDF,
+Office and structured data (XML, spreadsheets, CSV, feeds — one section per
+record, so a 124-record IATI activity file stays 124 records), OCR included for
+scans, and each candidate is recorded with its real metadata and a content hash,
+so a changed page becomes a new version while an unchanged one is a duplicate.
 
 **Extract.** Each ingested document is chunked, embedded, and decomposed into
 ontology-bound facts. Extraction uses a closed vocabulary: a label the ontology
 does not know becomes an *unmapped signal* for a curator to review, never an
 invented graph node. Deterministic rules run by default, so the pipeline needs no
 model server; a model is an enhancement, not a dependency.
+
+The graph has three tiers, and the difference is the point. A **proposed** node
+is an assertion the extractor made, or a name wide enough attestation has
+promoted from the tier below. A **mentioned** node is a known name found in the
+text by a vocabulary scan — searchable, useful for coverage, and explicitly not
+something a card can be built on, because a document naming Afghanistan has not
+claimed anything about it. A **rejected** node is a name that cannot be a thing
+of its assigned type; it stays in the table, with its provenance and a reason, so
+the judgement is auditable and reversible. Three passes keep the first tier
+honest: every name is checked against the shape its type actually takes, the
+deterministic passes read structure, and a vocabulary scan runs over the prose
+that has none.
+
+Relationships are the part that is deliberately thin. A rule that looks for "X
+<verb> Y" cannot tell a statement from a sentence fragment — on 1,851 documents it
+produced 139 edges of which about four were true ("Due to the increase comparedTo
+Class I systems"). That pass ships off. Edges come from the model-assisted pass
+(`KB_EXTRACTION_MODE=llm`) or from structured input, and a graph with a hundred
+true edges is worth more than one with ten thousand plausible ones.
 
 **Classify.** Documents are scored against a **strategic framework** — a versioned
 vocabulary such as the GCM objectives or the IOM Strategic Results Framework. Every
@@ -68,8 +88,27 @@ objective X, and how strongly?*
 **Curate.** The curated layer is a wiki of knowledge cards built from six
 templates (donor intelligence, field context, outcome evidence, partner capacity,
 institutional track record, crisis political economy). Cards are prose with
-per-claim citations, a diff-style history and section-anchored discussion. The
-graph proposes; a person approves.
+per-claim citations, a diff-style history and section-anchored discussion.
+
+The graph proposes; a person approves. That is a real gate, not a slogan: the
+graph is built for recall, so a node can be wrong, while a card is published to a
+reader. A card is only proposed when the entity's name fits its assigned type, it
+carries facts from more than one document, and it satisfies its template's own
+contract (an outcome-evidence card needs an intervention category, not any node
+typed as one). Creating a card is never automatic — only updates to a card that
+already exists are. Cards can be deleted singly or as a set, and every card can be
+rewritten in one job after the corpus or the ontology changes; a deletion is
+remembered, so the engine does not propose the same card again.
+
+**Scale.** Long work runs as a job, and jobs run where capacity is. The job row
+in PostgreSQL is the progress record; the executor is either a thread in the web
+process or a worker container over Redis. Model work gets its own queue with a
+concurrency of one — six concurrent model requests are enough to kill a vLLM
+server on a shared-memory host, and a dead model server does not fail one request,
+it silently turns every card in flight into a list of facts. Ingestion gets a
+second queue so uploads do not wait behind a card regeneration. Everything
+degrades: if Redis is unreachable, submission falls back to the in-process
+executor and records why.
 
 **Serve.** Every knowledge base is also an MCP server. An agent connected to one
 instance can search, read cards, traverse the graph — and ask which documents are
@@ -86,9 +125,16 @@ evidence for a framework component — without write access of any kind.
 ./start_c.sh --help
 ```
 
-That starts **one service**: the backend image, which builds the React bundle,
-serves it from FastAPI, and reads PostgreSQL and the model endpoints from the
-host.
+That starts the stack: the backend image (which builds the React bundle and
+serves it from FastAPI), Redis, and two Celery workers — and reads PostgreSQL and
+the model endpoints from the host.
+
+The three queue services are optional. Set `KB_JOB_BACKEND=thread` in `.env` and
+jobs run in the backend process, needing no broker; that is also the default in
+`.env.example`. They are in the compose file and in `deploy/` because the
+reference deployment runs them, and because model work needs a lane of its own:
+six concurrent model requests are enough to OOM the reasoning server on a
+shared-memory host.
 
 | Surface | URL |
 |---|---|
@@ -103,8 +149,8 @@ OpenAI-compatible model endpoint. Without a model, extraction still runs in rule
 mode and every screen says so rather than failing.
 
 **Required environment** (see `.env.example`): `DATABASE_URL`, `MCP_API_KEY`,
-`SECRET_KEY`, and optionally `LLM_BASE_URL`, `EMBEDDING_VLLM_URL`,
-`VLLM_BASE_URL`, `RERANK_VLLM_URL`.
+`SECRET_KEY`, and optionally `LLM_BASE_URL`, `EMBED_BASE_URL`,
+`RERANK_BASE_URL`.
 
 ### The starting vocabulary
 
@@ -430,16 +476,28 @@ forms are recognised by the deterministic pass. A document in a language outside
 These are the commands CI runs on every push:
 
 ```bash
-cd backend && python -m ruff check app tests && python -m pytest tests
+cd backend && python -m ruff check app tests \
+  && python -m pytest tests/unit tests/integration
 cd frontend && npm run typecheck && npm run test:unit && npm run build
-cd mcp && python -m pytest kb/tests wiki/tests
+cd mcp && pip install -r kb/requirements.txt pytest pytest-asyncio \
+  && python -m pytest kb/tests wiki/tests
 ```
 
 The backend suite provisions its own schema when `DATABASE_URL` points at
 PostgreSQL, so a fresh database works without a manual migration step first.
+`KB_DOCS_DIR` must point at the repository's `docs/` when the backend runs outside
+the image — the ontology and card templates are authored artefacts, and several
+tests read them.
 
-Current state: **736 backend tests, 16 KB MCP contract tests, 32 wiki MCP contract
-tests**, all green.
+Current state: **1,068 backend tests pass** (unit and integration, against a
+PostgreSQL test database), **16 KB MCP contract tests** and **32 wiki MCP contract
+tests**. The MCP suites must run from the repository root layout — they resolve
+`registry/sources.yaml` by walking up from their own module — and they need the
+MCP SDK, which is why CI installs `mcp/kb/requirements.txt` before running them.
+
+Without a `DATABASE_URL` the backend suite still runs, but the tests that touch the
+legacy ingestion pipeline fail to connect rather than skip; set one when you want
+the number above.
 
 ### Documentation
 

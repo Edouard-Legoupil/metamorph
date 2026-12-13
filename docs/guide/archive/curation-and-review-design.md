@@ -1,4 +1,28 @@
-# Metamorph Curation & Review
+# Metamorph Curation & Review — design document
+
+> **Status: design document, partially implemented.** This describes a
+> Wikipedia-inspired model of validation cards, trust routing and consensus
+> workflows. It is **not** a description of how the running system curates; read
+> [../CURATION.md](../CURATION.md) for that.
+>
+> Where each concept actually landed:
+>
+> | Concept here | What exists today |
+> |---|---|
+> | Curated wiki surface | Knowledge cards (`kb_wiki_pages`) with named sections, per-claim citations, `draft`/`approved`/`stale` |
+> | Discussion surface | Section-anchored comments (`kb_page_comments`) |
+> | Revision and audit surface | `kb_page_revisions` (restorable) and `kb_audit_events` (append-only) |
+> | Validation cards | **Not adopted.** A `validation_cards` table exists in the control database and is empty; the knowledge-base path does not write it |
+> | Trust routing, verification states | **Legacy only.** `services/trust/`, `services/routing/` and `/api/v1/trust` exist for the single-tenant schema; the knowledge base uses the three graph tiers (`proposed` / `mentioned` / `rejected`) instead |
+> | Consensus workflows, agentic retroaction | **Not implemented.** No consensus mechanism; suggestions are resolved by one authorised curator |
+> | Conflict queues | Implemented as `contradiction` and `citation_issue` suggestions |
+>
+> Kept because the reasoning about separating curated knowledge from discussion
+> and audit still shapes the design, and because the parts that were not built are
+> still the honest answer to "what would a fuller review model need".
+
+---
+
 
 ## 1. Curation Overview
 

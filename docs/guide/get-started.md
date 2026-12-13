@@ -3,10 +3,14 @@
 Get Metamorph running locally, create a knowledge base, and ingest your first
 document.
 
-If you only read one thing: **the stack is one container.** The backend image
-builds the React bundle and serves it, and talks to PostgreSQL and a model
-endpoint on the host. There is no Neo4j, Redis, Celery, MinIO, Wiki.js or nginx
-in the default stack.
+If you only read one thing: **the application is one container.** The backend
+image builds the React bundle and serves it, and talks to PostgreSQL and a model
+endpoint on the host. There is no Neo4j, MinIO, Qdrant, Wiki.js or Keycloak.
+
+A job queue — Redis plus two Celery workers — is *optional* and off by default:
+with `KB_JOB_BACKEND=thread`, long work runs in the web process and needs no
+broker. Turn it on when you run more than one API worker or want the model lane
+serialized; see [§8](#8-optional-the-job-queue).
 
 ---
 
@@ -17,7 +21,7 @@ in the default stack.
 | Podman or Docker with `compose` | To run the stack |
 | PostgreSQL 15+ with `pgvector` | Every knowledge base is its own database |
 | An OpenAI-compatible model endpoint (optional) | Narrative generation and framework mapping |
-| Python 3.11 + Node 18 (only for native development) | Tests, lint, frontend work |
+| Python 3.11 + Node 22 (only for native development) | Tests, lint, frontend work. Vite 8 requires Node 20.19+ |
 
 A model endpoint is genuinely optional: without one, extraction runs in rules
 mode, card sections are labelled `facts only`, and a mapping run fails with
@@ -42,11 +46,23 @@ SECRET_KEY=<a different long random string>
 Optional, for generation and mapping:
 
 ```env
-LLM_BASE_URL=http://127.0.0.1:8001/v1     # OpenAI-compatible
-EMBEDDING_VLLM_URL=http://127.0.0.1:8002  # embeddings
-VLLM_BASE_URL=http://127.0.0.1:8001
-RERANK_VLLM_URL=http://127.0.0.1:8006
+LLM_BASE_URL=http://127.0.0.1:8001/v1      # chat, OpenAI-compatible
+LLM_MODEL=qwen3-30b
+
+EMBED_BASE_URL=http://127.0.0.1:8002/v1    # embeddings
+EMBEDDING_MODEL=bge-m3
+VECTOR_DIMENSIONS=1024                     # must match the model's output size
+
+RERANK_BASE_URL=http://127.0.0.1:8006/v1   # cross-encoder; unset = no reranking
+RERANK_MODEL=bge-reranker-v2-m3
 ```
+
+These are the *environment fallbacks*. An instance can override any of them in
+`kb_model_providers`, which is what makes two knowledge bases able to use
+different models in one deployment. `RERANK_BASE_URL` must point at a
+cross-encoder: on the reference host :8006 is the reranker and :8003 is
+speech-to-text, and a wrong port here is worse than leaving it unset, because
+every search that uses it will fail.
 
 Generate the secrets rather than inventing them:
 
@@ -226,13 +242,55 @@ text the model actually read. An unverifiable quote keeps the score but marks it
 
 ---
 
-## 8. Run the tests
+## 8. Optional: the job queue
+
+Long work (upload import, the pipeline, card regeneration) always becomes a job
+whose progress is a row. *Where* it runs is a setting:
+
+```env
+KB_JOB_BACKEND=thread   # default: a thread pool inside the API. No broker.
+# KB_JOB_BACKEND=celery # a worker container, over Redis
+```
+
+Choose `celery` when you run more than one API worker, or when you want model work
+serialized across the whole deployment rather than per process. Start the three
+extra services (the compose file defines them, as do the quadlet units):
 
 ```bash
-# Backend — 736 tests; provisions its own schema against DATABASE_URL
+podman compose up -d redis worker-model worker-io
+```
+
+| Service | Queue | Concurrency | Why |
+|---|---|---|---|
+| `redis` | — | — | Broker. 512 MB, `noeviction` |
+| `worker-model` | `kb-model` | **1** | Every task that calls the model server |
+| `worker-io` | `kb-io` | 2 | Upload import and parsing |
+
+The model lane is one wide on purpose: six concurrent model requests were enough
+to trigger the kernel's OOM killer on the reference host, and a killed model
+server silently turns every card in flight into a list of facts rather than failing
+loudly.
+
+Two consequences worth knowing before you switch:
+
+- **The API and both workers must mount the same upload staging directory**
+  (`KB_UPLOAD_STAGING_DIR`). An upload is written by the API and read by a worker
+  in a different container.
+- **If Redis is unreachable, submission falls back to `thread`** and records why on
+  the job (`detail.dispatch_note`). The job is not lost.
+
+The job row is the progress record either way, so `GET /jobs/{id}` behaves
+identically under both backends. See
+[ADR-0003](../adr/0003-background-jobs-redis-and-celery.md).
+
+## 9. Run the tests
+
+```bash
+# Backend — 960 tests pass in the unit suite; provisions its own schema against
+# DATABASE_URL when one is set, and skips the PostgreSQL-backed ones when it is not
 cd backend
 python -m ruff check app tests
-python -m pytest tests
+python -m pytest tests/unit
 
 # Frontend
 cd frontend
@@ -277,7 +335,7 @@ npm run dev      # http://localhost:3000, proxying /api and /mcp to :8000
 | Path | What |
 |---|---|
 | `backend/app/main.py` | App factory, middleware, SPA mount |
-| `backend/app/services/kb/` | The knowledge base — 30 modules |
+| `backend/app/services/kb/` | The knowledge base — 43 modules |
 | `backend/app/services/document_access.py` | Cloudflare + PDF.js viewer resolution |
 | `backend/app/services/net_guard.py` | Outbound SSRF guard |
 | `backend/app/db/migrations.py` | The migration list |
@@ -298,6 +356,9 @@ npm run dev      # http://localhost:3000, proxying /api and /mcp to :8000
 | Mapping run `failed: model unavailable` | No endpoint, or it refused | Check the endpoint; nothing was written |
 | Migration waits 30s then errors | Another process holds the advisory lock | Inspect `pg_locks` for the holder |
 | `pgvector` extension missing | `template1` lacks it | `CREATE EXTENSION vector;` in `template1` before creating instances |
+| Job stays `queued`, `dispatch_note: queue unavailable` | Redis stopped | Start `metamorph-redis`; the job ran in-process meanwhile |
+| Job stays `running` after a crash | Broker visibility timeout (12 h) holds the delivery | Restart the API — `interrupt_stale` marks it `failed / Interrupted` |
+| Card sections come back `facts only` while the model looks healthy | The model server was killed mid-run | `journalctl --user -u llm-reasoning \| grep -i oom`; see [OPS.md](./OPS.md#the-model-server-is-oom-killed-under-load) |
 
 More in [OPS.md](./OPS.md).
 
@@ -307,5 +368,5 @@ More in [OPS.md](./OPS.md).
 
 - [Architecture](./ARCHITECTURE.md) — how the layers fit, including framework mapping
 - [Curation](./CURATION.md) — the review loop and the audit trail
-- [API, CLI and MCP](./API.md) — every surface, including the 19 agent tools
+- [API and MCP](./API.md) — every surface, including the 19 agent tools
 - [Backlog](./IMPLEMENTATION_BACKLOG.md) — what is built, deferred, or deliberately absent

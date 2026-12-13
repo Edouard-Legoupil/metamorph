@@ -19,19 +19,33 @@ This guide provides comprehensive instructions for deploying the Metamorph syste
 
 ### System Requirements
 
-- **Docker**: Version 20.10+ with Docker Compose v2
-- **Hardware**: Minimum 4 CPU cores, 8GB RAM, 50GB disk space
-- **Operating System**: Linux (Ubuntu 20.04/22.04 recommended)
-- **Domain**: Configured domain name with SSL certificates
-- **Network**: Ports 80, 443, 8000, 3000, 5432, 6379, 9000-9001 open
+- **Podman or Docker** with Compose v2 (the reference deployment uses Podman
+  quadlet units; see `deploy/`)
+- **Hardware**: 4 CPU cores and 8 GB RAM for the application. A local reasoning
+  model is a separate question: a 30B model on unified memory needs most of a
+  59 GB host, which is why `llm-reasoning` is sized separately
+- **Operating System**: Linux (Ubuntu 22.04+ recommended)
+- **Network**: `127.0.0.1:8000` for the API and `:6379` for the broker, both
+  loopback. Expose nothing directly; put a reverse proxy in front if the host is
+  public
 
 ### Required Services
 
-- **PostgreSQL**: Version 13+ with pgvector extension
-- **Redis**: Version 6+ for caching and task queue
-- **MinIO/S3**: Object storage for file uploads
-- **Wiki.js**: For documentation (optional but recommended)
-- **LiteLLM Proxy**: For LLM integration (optional)
+- **PostgreSQL 17** with `pgvector` — the control database and one database per
+  knowledge base. Compose files assume it runs on the host
+- **A model endpoint** (optional): an OpenAI-compatible chat server, plus an
+  embeddings server and a cross-encoder if you want semantic search and
+  reranking. Without them the pipeline runs in rules mode
+
+Nothing else is required. There is **no object store** (`STORAGE_PROVIDER=local`
+writes originals to a mounted volume), **no graph database** (the graph is
+PostgreSQL tables), **no search engine** (pgvector plus a term match in the same
+database) and **no wiki product** (cards are rows rendered by the application).
+
+**Redis is optional.** It is the broker for the Celery workers and carries
+nothing else — not a cache, not a session store. With `KB_JOB_BACKEND=thread`
+(the default in `.env.example`) jobs run inside the API process and Redis is not
+needed at all.
 
 ## Environment Setup
 
@@ -176,11 +190,13 @@ docker compose logs -f frontend
 ### 4. Health Checks
 
 ```bash
-# Backend health check
-curl -f http://localhost:8000/health
+# The SPA is served by the backend, so one check covers both surfaces.
+curl -f http://127.0.0.1:8000/health
+curl -f http://127.0.0.1:8000/config.js      # runtime config the SPA reads
 
-# Frontend health check  
-curl -f http://localhost:3000
+# With KB_JOB_BACKEND=celery, also confirm the queue is alive:
+podman exec metamorph-redis redis-cli ping
+podman exec metamorph-worker-model celery -A app.worker.celery_app:celery_app inspect active
 ```
 
 ## Kubernetes Deployment
@@ -299,11 +315,15 @@ corpus is indexed.
 
 ### Caching
 
-There is **no Redis in the default stack**. The application caches what it needs
+Redis is **a job broker, not a cache**. The application caches what it needs
 in-process: model responses inside a request, the per-instance engine pool, and
-the SPA bundle via HTTP caching. Redis appears only in
-`docker-compose.open-source.yml`, which is an alternative profile for deployments
-that already run one.
+the SPA bundle via HTTP caching. Redis carries Celery task messages and the two
+worker queues (`kb-model`, `kb-io`) and nothing else, which is why it runs with
+`noeviction`: for a queue, an evicted message is a dropped job with no error
+anywhere a person would see.
+
+`KB_JOB_BACKEND=thread` removes the need for it entirely. See
+[docs/adr/0003](docs/adr/0003-background-jobs-redis-and-celery.md).
 
 ## Troubleshooting
 
@@ -315,9 +335,10 @@ that already run one.
 - Test connection: `psql -h localhost -U metamorph_user -d metamorph_prod`
 
 **Frontend not loading**:
-- Check Nginx configuration
-- Verify API proxy settings
-- Test backend endpoint: `curl http://localhost:8000/api/health`
+- The SPA is served by the backend image itself — there is no separate frontend
+  container or proxy in this stack. Check the backend is up first
+- Confirm the bundle exists in the image: `podman exec metamorph ls /app/frontend_dist`
+- Test the API directly: `curl http://127.0.0.1:8000/health`
 
 **File upload failures**:
 - Check MinIO/S3 credentials
@@ -430,7 +451,8 @@ docker compose exec backend alembic upgrade head
 
 For issues and support:
 
-- **Documentation**: Check the Wiki.js instance
+- **Documentation**: [docs/guide/](docs/guide/README.md) — there is no separate
+  wiki product; the guide is Markdown in this repository
 - **Issues**: Open GitHub issues
 - **Community**: Join our Discord/Slack channel
 - **Enterprise Support**: Contact support@metamorph.example.com
