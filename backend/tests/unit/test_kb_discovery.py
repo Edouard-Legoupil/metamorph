@@ -678,3 +678,29 @@ def test_labels_are_optional_and_do_not_change_the_old_contract():
     )
     assert documents == ["https://site.example/a.pdf"]
     assert pages == [] and skipped == []
+
+
+def test_ocr_output_keeps_its_page_and_line_structure():
+    """A flattened scan cannot be chunked or extracted from.
+
+    OCR pages used to be joined with spaces and whitespace-collapsed, so a
+    20-page scan arrived as a single paragraph: no heading, no paragraph break,
+    and therefore one enormous chunk. Page boundaries survive as blank lines.
+    """
+    pages = [
+        "REPORT HEADER\nCoverage reached 80 percent.",
+        "Latrine coverage improved across three districts.",
+    ]
+    text = discovery.ocr_pages_to_text(pages)
+    assert "\n\n" in text
+    assert text.split("\n\n")[0] == "REPORT HEADER\nCoverage reached 80 percent."
+
+
+def test_ocr_text_becomes_more_than_one_paragraph():
+    pages = [
+        "Coverage reached 80 percent across the region. The programme continued.",
+        "Latrine coverage improved. Funding gaps remained in two districts.",
+    ]
+    markdown = discovery.plain_text_to_markdown(discovery.ocr_pages_to_text(pages))
+    assert markdown.count("\n\n") >= 1
+    assert "Latrine coverage" in markdown

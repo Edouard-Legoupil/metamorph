@@ -251,10 +251,23 @@ def ocr_pdf(content: bytes, max_pages: int = OCR_MAX_PAGES) -> Tuple[str, Option
             except Exception:
                 continue
 
-        text = _clean(" ".join(texts))
+        text = ocr_pages_to_text(texts)
         if not text:
             return "", "OCR produced no text"
         return text[:MAX_TEXT_CHARS], f"OCR ({len(pages)} page(s))"
+
+
+def ocr_pages_to_text(pages: List[str]) -> str:
+    """Join per-page OCR output without flattening it.
+
+    The page texts used to be joined with spaces and collapsed, so a 20-page
+    scan reached the chunker as one paragraph with no structure: it could not
+    be split at a heading, extraction saw none, and the document produced one
+    enormous chunk. A page boundary is a paragraph boundary, and tesseract's
+    own line breaks are what let the text joiner rebuild paragraphs inside each
+    page.
+    """
+    return "\n\n".join(item.strip() for item in pages if item and item.strip())
 
 
 def extract_binary_markdown(
