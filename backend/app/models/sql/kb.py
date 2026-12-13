@@ -162,6 +162,11 @@ class KBCardTemplate(KBBase):
     name = Column(String(200), nullable=False)
     description = Column(Text, nullable=True)
     sections = Column(JSON, nullable=False, default=list)
+    # What a card of this kind must be built on before it may be proposed:
+    # required properties or relationships, a minimum number of supporting
+    # documents, or membership in a concept list. Empty means the type-wide
+    # gate in ``services/kb/eligibility.py`` is the whole contract.
+    eligibility = Column(JSON, nullable=False, default=dict)
     ontology_version = Column(Integer, nullable=False, default=0)
     # Increments on every accepted edit, so a card can say which template
     # revision produced it and a reviewer can tell what changed.
@@ -181,6 +186,7 @@ class KBCardTemplate(KBBase):
             "name": self.name,
             "description": self.description,
             "sections": self.sections or [],
+            "eligibility": self.eligibility or {},
             "ontology_version": self.ontology_version,
             "version": self.version,
             "updated_by": self.updated_by,
@@ -600,6 +606,68 @@ class KBEntity(KBBase):
         }
 
 
+class KBEntityMention(KBBase):
+    """Where an entity is actually named in the corpus.
+
+    Extraction records the document and chunk a node came from. The suggestion
+    engine used to count support with ``content_text ILIKE '%name%'``, which
+    matched a two-letter name inside unrelated words and could not distinguish
+    "the document mentions Kenya" from "the document is about Kenya". A mention
+    row is a verified occurrence: the name matched on word boundaries, in a
+    named chunk, so one row is one piece of real evidence.
+
+    There is one row per (entity, document): ``occurrence`` counts the
+    word-boundary matches in the document's text, ``chunk_id`` names the first
+    chunk that contains the name, and ``snippet`` shows that first match in
+    context. The pair is unique, so re-extraction replaces a document's rows
+    instead of adding a second copy and inflating the count.
+
+    A character offset is deliberately not stored: the text is replaced on
+    re-extraction, so an offset into the old text would point at the wrong
+    place, while the chunk and the snippet stay meaningful.
+    """
+
+    __tablename__ = "kb_entity_mentions"
+    __table_args__ = (
+        UniqueConstraint(
+            "entity_id", "document_id", name="uq_kb_mention_entity_document"
+        ),
+        Index("ix_kb_mention_entity", "instance_id", "entity_id"),
+        Index("ix_kb_mention_document", "instance_id", "document_id"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: new_id("kbm"))
+    instance_id = Column(
+        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    entity_id = Column(
+        String(64), ForeignKey("kb_entities.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id = Column(
+        String(64),
+        ForeignKey("kb_registry_documents.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    chunk_id = Column(String(64), nullable=True)
+    occurrence = Column(Integer, nullable=False, default=1)
+    # The matched text as written, so a curator can see the basis ("UNHCR
+    # Kenya") rather than the normalised node name.
+    snippet = Column(String(500), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "instance_id": self.instance_id,
+            "entity_id": self.entity_id,
+            "document_id": self.document_id,
+            "chunk_id": self.chunk_id,
+            "occurrence": self.occurrence,
+            "snippet": self.snippet,
+        }
+
+
 class KBRelationship(KBBase):
     """A directed, typed edge in the instance knowledge graph."""
 
@@ -933,6 +1001,12 @@ class KBUnmappedSignal(KBBase):
     )
     kind = Column(String(40), nullable=False)  # entity | relationship | property
     label = Column(String(300), nullable=False)
+    # The type the label was read under, when there was one. A column in a
+    # Country table is evidence for a Country property; the same word in free
+    # prose is not evidence for anything. Without it the refinement loop
+    # attached every unresolved column to the abstract root, which is a schema
+    # change nobody can judge.
+    entity_type = Column(String(120), nullable=True)
     occurrences = Column(Integer, nullable=False, default=1)
     examples = Column(JSON, nullable=False, default=list)
     resolved = Column(Boolean, nullable=False, default=False)
@@ -945,6 +1019,7 @@ class KBUnmappedSignal(KBBase):
             "instance_id": self.instance_id,
             "kind": self.kind,
             "label": self.label,
+            "entity_type": self.entity_type,
             "occurrences": self.occurrences,
             "examples": self.examples or [],
             "resolved": self.resolved,

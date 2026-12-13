@@ -563,6 +563,47 @@ MIGRATIONS: List[Migration] = [
             """,
         ),
     ),
+    Migration(
+        version="0021",
+        name="kb_entity_mentions_and_template_eligibility",
+        scope="instance",
+        apply=_create_instance_tables("kb_entity_mentions"),
+        statements=(
+            # A template states what a card of its kind must be built on, so the
+            # suggestion engine can refuse a card the concept cannot carry.
+            "ALTER TABLE kb_card_templates "
+            "ADD COLUMN IF NOT EXISTS eligibility JSON NOT NULL DEFAULT '{}'",
+            "CREATE INDEX IF NOT EXISTS ix_kb_mention_entity "
+            "ON kb_entity_mentions (instance_id, entity_id)",
+            "CREATE INDEX IF NOT EXISTS ix_kb_mention_document "
+            "ON kb_entity_mentions (instance_id, document_id)",
+        ),
+    ),
+    Migration(
+        version="0022",
+        name="kb_unmapped_signal_type_context",
+        scope="instance",
+        statements=(
+            "ALTER TABLE kb_unmapped_signals ADD COLUMN IF NOT EXISTS entity_type VARCHAR(120)",
+        ),
+    ),
+    Migration(
+        version="0023",
+        name="kb_entity_mentions_unique_per_document",
+        scope="instance",
+        statements=(
+            # One mention row per (entity, document). Without the constraint a
+            # re-index could leave a second row for the same pair and double the
+            # evidence count; the oldest row is kept and the rest are dropped.
+            # The model declares the same constraint, so a fresh database gets it
+            # from create_all and this statement is a no-op there.
+            "DELETE FROM kb_entity_mentions a USING kb_entity_mentions b "
+            "WHERE a.entity_id = b.entity_id AND a.document_id = b.document_id "
+            "AND a.ctid < b.ctid",
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_mention_entity_document "
+            "ON kb_entity_mentions (entity_id, document_id)",
+        ),
+    ),
 ]
 
 

@@ -216,3 +216,55 @@ def test_guidance_comes_from_the_template_when_available(kb):
     section = service.get_page_section(db, instance.id, page.id, "overview")["section"]
     assert section["instructions"] == "Say what is known."
     assert section["word_limit"] == 300
+
+
+def test_a_pool_is_not_truncated_to_nothing(kb):
+    """`limit=0` means "no limit" in a pool build, not "at most zero".
+
+    Reading it the other way broke the loop after the first passage, so a
+    country mentioned in 212 documents produced a card of ten coverage gaps —
+    the card looked like an absence of evidence when the evidence was right
+    there.
+    """
+    from app.models.sql.kb import KBChunk, KBEntity, KBRegistryDocument
+    from app.services.kb import narrative
+
+    db, instance = kb
+    entity = KBEntity(
+        instance_id=instance.id,
+        entity_type="Country",
+        name="Kenya",
+        properties={},
+        provenance={"documents": []},
+        confidence=0.8,
+        status="proposed",
+    )
+    db.add(entity)
+    db.commit()
+    db.refresh(entity)
+
+    for index in range(6):
+        doc = KBRegistryDocument(
+            instance_id=instance.id,
+            canonical_url=f"upload:doc-{index}",
+            content_hash=f"hash-{index}",
+            title=f"Kenya report {index}",
+            content_type="text/markdown",
+            status="ingested",
+            crawl_metadata={},
+            content_text=f"Kenya hosts refugees in camp {index}. Sanitation coverage rose.",
+        )
+        db.add(doc)
+        db.commit()
+        db.add(
+            KBChunk(
+                instance_id=instance.id,
+                document_id=doc.id,
+                chunk_index=0,
+                content=f"Kenya hosts refugees in camp {index}. Sanitation coverage rose.",
+            )
+        )
+    db.commit()
+
+    pool = narrative.build_pool(db, instance, entity)
+    assert len(pool) > 1, f"pool collapsed to {len(pool)} item(s)"

@@ -355,6 +355,58 @@ CARD_ENTITY_TYPE = {
     "KC-6": "Situation",
 }
 
+# What a card of each code must rest on, beyond the type-wide evidence gate.
+#
+# A card is a claim about a *concept*, and the concept it names must be the one
+# the card is written for. KC-3 is the case that exposed this: it is authored as
+# "a synthesis of evidence for a strategic outcome", anchored to the intervention
+# categories, but the code attached it to any node typed InterventionType — so a
+# nuclear company and a sanctions list each got an "Outcome Evidence Card".
+#
+# The keys are the contract the eligibility check understands:
+#   required_any_properties / required_any_relationships — evidence the card needs
+#   min_documents — independent sources
+#   required_concepts — the node must be one of the declared category labels
+#
+# A YAML card may override its entry with an `eligibility:` mapping.
+CARD_ELIGIBILITY = {
+    "KC-1": {
+        "min_documents": 3,
+        "required_any_relationships": ["funds", "fundedBy", "allocatedTo"],
+    },
+    "KC-2": {
+        "min_documents": 2,
+        "required_any_properties": ["iso3", "populationFigure", "countryCode"],
+    },
+    "KC-3": {
+        "min_documents": 2,
+        "required_concepts": [
+            "Protection",
+            "Shelter and Settlement",
+            "Water, Sanitation and Hygiene",
+            "Health and Nutrition",
+            "Education",
+            "Livelihoods and Economic Inclusion",
+            "Cash-Based Intervention",
+            "Durable Solutions",
+            "Registration and Documentation",
+            "GBV Prevention and Response",
+        ],
+    },
+    "KC-4": {
+        "min_documents": 2,
+        "required_any_relationships": ["implementsProject", "implementedBy"],
+    },
+    "KC-5": {
+        "min_documents": 2,
+        "required_any_relationships": ["respondsTo", "committedTo", "representsOperation"],
+    },
+    "KC-6": {
+        "min_documents": 2,
+        "required_any_relationships": ["compounds", "escalatedTo", "updates", "respondsTo"],
+    },
+}
+
 
 def parse_card_templates(yaml_text: str) -> List[Dict[str, Any]]:
     """Normalise the authored knowledge-card YAML into template documents."""
@@ -386,6 +438,9 @@ def parse_card_templates(yaml_text: str) -> List[Dict[str, Any]]:
                 "card_code": code,
                 "name": card.get("template_name") or code,
                 "entity_type": CARD_ENTITY_TYPE.get(code, "Entity"),
+                "eligibility": card.get("eligibility")
+                if isinstance(card.get("eligibility"), dict)
+                else dict(CARD_ELIGIBILITY.get(code) or {}),
                 "description": _clean(card.get("description")),
                 "valid_until_default": str(card.get("valid_until_default") or ""),
                 "graph_query_anchors": card.get("graph_query_anchors") or [],

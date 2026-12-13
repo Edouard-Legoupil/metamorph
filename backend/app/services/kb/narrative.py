@@ -31,7 +31,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.models.sql.kb import (
@@ -48,6 +48,16 @@ from app.services.kb.prompts import MULTILINGUAL_RULE
 MAX_PASSAGES = 6
 MAX_FACTS = 14
 MIN_SECTION_FACTS = 3
+# The pool build's ceiling. A card has at most a dozen sections; more passages
+# than this cannot be used, and loading them was minutes per card.
+POOL_MAX_PASSAGES = 60
+# How many distinct documents a card draws passages from. Ten sections need
+# breadth; sixty passages from three documents give the model one report
+# repeated ten times.
+POOL_MAX_DOCUMENTS = 40
+POOL_PASSAGES_PER_DOCUMENT = 2
+# Chunks read per document before choosing its passages.
+CHUNKS_PER_DOCUMENT_SCAN = 8
 MAX_PASSAGE_CHARS = 1200
 DEFAULT_TIMEOUT = float(os.getenv("KB_NARRATIVE_TIMEOUT", "120"))
 TARGET_WORDS = 220
@@ -278,51 +288,51 @@ def _passages(
     if not doc_ids:
         return []
 
-    rows = (
-        db.query(KBChunk)
-        .filter(
-            KBChunk.instance_id == instance_id,
-            KBChunk.document_id.in_(doc_ids),
-        )
-        .all()
-    )
-    if not rows:
-        return []
-
     quoted_terms = set()
     for source in section.get("graph_sources") or []:
         quoted_terms |= _tokens(str(source))
     quoted_terms |= section_tokens
 
-    def score(chunk: KBChunk) -> float:
-        tokens = _tokens(chunk.content)
-        overlap = len(quoted_terms & tokens)
-        # A passage that names the entity is more likely to be about it, but that
-        # signal alone is weak: every passage in a country's documents names the
-        # country. Section overlap has to carry the ranking.
-        mention = 1 if entity.name.lower() in (chunk.content or "").lower() else 0
-        return overlap + mention
-
-    ranked = sorted(rows, key=score, reverse=True)
+    # Choose per document, not by one global scan. A short name ("US") matches
+    # almost every chunk, so a single scan with a row limit returns whatever
+    # happens to be first in the table — ten chunks from two documents, and the
+    # card came out as ten coverage gaps. Taking a couple of chunks from each of
+    # the entity's top documents gives every section breadth instead.
+    entity_name = (entity.name or "").lower()
     out: List[Evidence] = []
-    for chunk in ranked:
-        if not complete and score(chunk) <= 0:
-            continue
-        doc = db.get(KBRegistryDocument, chunk.document_id)
-        text = re.sub(r"\s+", " ", chunk.content or "").strip()
-        if len(text) > MAX_PASSAGE_CHARS:
-            text = text[:MAX_PASSAGE_CHARS].rsplit(" ", 1)[0] + "…"
-        out.append(
-            Evidence(
-                kind="passage",
-                text=f"Excerpt from “{doc.title}”: {text}" if doc else text,
-                document_id=chunk.document_id,
-                title=doc.title if doc else None,
-                url=doc.canonical_url if doc else None,
-            )
-        )
-        if len(out) >= limit:
+    seen: set = set()
+    for doc_id in doc_ids:
+        if limit and len(out) >= limit:
             break
+        query = db.query(KBChunk, KBRegistryDocument.title, KBRegistryDocument.canonical_url).join(
+            KBRegistryDocument, KBRegistryDocument.id == KBChunk.document_id
+        ).filter(KBChunk.instance_id == instance_id, KBChunk.document_id == doc_id)
+        if entity_name:
+            query = query.filter(KBChunk.content.ilike(f"%{entity_name}%"))
+        rows = query.limit(CHUNKS_PER_DOCUMENT_SCAN).all()
+        if not rows:
+            continue
+        for chunk, title, url in sorted(
+            rows, key=lambda row: _tokens(row[0].content or "") & quoted_terms, reverse=True
+        )[:POOL_PASSAGES_PER_DOCUMENT]:
+            key = (chunk.document_id, chunk.chunk_index)
+            if key in seen:
+                continue
+            seen.add(key)
+            text = re.sub(r"\s+", " ", chunk.content or "").strip()
+            if len(text) > MAX_PASSAGE_CHARS:
+                text = text[:MAX_PASSAGE_CHARS].rsplit(" ", 1)[0] + "…"
+            out.append(
+                Evidence(
+                    kind="passage",
+                    text=f"Excerpt from “{title}”: {text}" if title else text,
+                    document_id=chunk.document_id,
+                    title=title,
+                    url=url,
+                )
+            )
+            if limit and len(out) >= limit:
+                break
     return out
 
 
@@ -378,10 +388,48 @@ def build_pool(
             visited.add(other.id)
             queue.append((other, node_depth + 1))
 
-    docs = _entity_documents(db, instance.id, entity) + _mentions(db, instance.id, entity)
-    for passage in _passages(db, instance.id, entity, {}, set(), docs, 0, complete=True):
+    # Rank the entity's documents by how often they name it. A country is
+    # mentioned in 200 documents; reading the first 400 chunks of an arbitrary
+    # one of them gave every section the same report. The mention count is a
+    # real relevance signal and it is already recorded (kb_entity_mentions).
+    docs = _ranked_documents(db, instance.id, entity)
+    for passage in _passages(
+        db, instance.id, entity, {}, set(), docs, POOL_MAX_PASSAGES, complete=True
+    ):
         pool.add(passage)
     return pool.items
+
+
+def _ranked_documents(
+    db: Session, instance_id: str, entity: KBEntity, *, limit: int = POOL_MAX_DOCUMENTS
+) -> List[str]:
+    """The entity's documents, most-mentioning first.
+
+    Prefers verified mentions, then falls back to provenance, then to a textual
+    match — the same order of trust used everywhere else.
+    """
+    from app.models.sql.kb import KBEntityMention
+
+    rows = (
+        db.query(KBEntityMention.document_id, func.sum(KBEntityMention.occurrence))
+        .filter(
+            KBEntityMention.instance_id == instance_id,
+            KBEntityMention.entity_id == entity.id,
+        )
+        .group_by(KBEntityMention.document_id)
+        .order_by(func.sum(KBEntityMention.occurrence).desc())
+        .limit(limit)
+        .all()
+    )
+    ordered = [row[0] for row in rows]
+    for doc_id in _entity_documents(db, instance_id, entity) + _mentions(
+        db, instance_id, entity
+    ):
+        if doc_id not in ordered:
+            ordered.append(doc_id)
+        if len(ordered) >= limit:
+            break
+    return ordered[:limit]
 
 
 def _section_tokens(section: Dict[str, Any]) -> set:

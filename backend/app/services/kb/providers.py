@@ -44,7 +44,8 @@ _ENV_FALLBACK = {
         "dimensions": lambda: None,
     },
     "rerank": {
-        "base_url": lambda: os.getenv("RERANK_BASE_URL") or "http://127.0.0.1:8003/v1",
+        # :8006 is the cross-encoder on this host; :8003 was speech-to-text.
+        "base_url": lambda: os.getenv("RERANK_BASE_URL") or "http://127.0.0.1:8006/v1",
         "model": lambda: os.getenv("RERANK_MODEL") or "bge-reranker-v2-m3",
         "dimensions": lambda: None,
     },

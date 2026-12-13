@@ -27,7 +27,11 @@ MAX_CANDIDATES = int(os.getenv("RERANK_MAX_CANDIDATES", "30"))
 
 
 def base_url() -> str:
-    return (os.getenv("RERANK_BASE_URL") or "http://127.0.0.1:8003/v1").rstrip("/")
+    # The fallback used to be :8003, which on this host serves speech-to-text.
+    # The default is only a fallback — ``available()`` still requires the
+    # variable — but a wrong default is a trap for whoever sets it next, so it
+    # now names the reranker port and says why.
+    return (os.getenv("RERANK_BASE_URL") or "http://127.0.0.1:8006/v1").rstrip("/")
 
 
 def model_name() -> str:
@@ -35,6 +39,12 @@ def model_name() -> str:
 
 
 def available() -> bool:
+    """Whether a reranker is configured at all.
+
+    Deliberately not a reachability probe: a search must not pay a network
+    round-trip on every call to find out, and ``rerank()`` already degrades
+    gracefully when the server is down.
+    """
     return bool(os.getenv("RERANK_BASE_URL"))
 
 

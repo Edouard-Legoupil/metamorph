@@ -573,6 +573,314 @@ def csv_to_markdown(content: bytes, filename: str = "") -> Tuple[str, Optional[s
 
 
 # ----------------------------------------------------------------------
+# XML
+# ----------------------------------------------------------------------
+
+# Elements whose text names the thing it belongs to. Used only to build a
+# heading — nothing is inferred from the vocabulary beyond "this text is a
+# name", so a schema this module has never seen still gets readable headings.
+_XML_LABEL_TAGS = (
+    "title", "name", "label", "subject", "headline", "summary",
+    "identifier", "id", "ref",
+)
+# A single record's heading is bounded: some schemas put a whole paragraph in
+# the first name-like element, and a heading is a label, not a summary.
+_XML_LABEL_CHARS = 160
+# Group headings repeat the record label so a chunk taken from the middle of a
+# long record still says which record it belongs to. The chunker splits on
+# headings and does not carry a parent heading down, which is why this is
+# repeated rather than inherited.
+_XML_MAX_DEPTH = 12
+# An XML file is measured in megabytes of structure, not pages of prose. 124 IATI
+# activity records convert to 8.6M characters, so the ceiling is sized to hold a
+# full reporting file rather than trimmed to the prose budget. When it does bite
+# it stops at a record boundary and names how many records were kept.
+XML_MAX_CHARS = 12_000_000
+
+
+def _xml_local(tag: str) -> str:
+    """``{namespace}name`` → ``name``, so namespaces do not leak into headings."""
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _xml_children(element) -> List[Any]:
+    """Element children, comments dropped."""
+    return [child for child in element if isinstance(child.tag, str)]
+
+
+def _xml_text(element) -> str:
+    """All descendant text, collapsed to one line."""
+    return _collapse("".join(element.itertext()))
+
+
+def _xml_lang(element) -> str:
+    for key, value in element.attrib.items():
+        if _xml_local(key) == "lang":
+            return (value or "").lower()
+    return ""
+
+
+def _xml_attrs(element, *, skip: Tuple[str, ...] = ()) -> str:
+    """`` (code: 72010, percentage: 73.26)`` — the facts carried as attributes.
+
+    An attribute is data, not decoration: a sector's code and a budget's
+    currency are attributes, and dropping them would leave a table of numbers
+    with no units.
+    """
+    parts = []
+    for key, value in element.attrib.items():
+        name = _xml_local(key)
+        if name in skip or not value:
+            continue
+        parts.append(f"{name}: {value}")
+    return f" ({', '.join(parts)})" if parts else ""
+
+
+def _xml_leaf(element) -> bool:
+    return not _xml_children(element)
+
+
+def _xml_display_text(element) -> str:
+    """The one line worth showing for this element, in one language.
+
+    A ``<title>`` holding five ``<narrative>`` children is not five titles, and
+    joining them produced headings like "The AmericasBureau regional du HCR".
+    English wins when the schema says which is which; otherwise the first
+    non-empty leaf does.
+    """
+    leaves = [
+        leaf for leaf in element.iter() if isinstance(leaf.tag, str) and _xml_leaf(leaf)
+    ]
+    for leaf in leaves:
+        if _xml_lang(leaf).startswith("en"):
+            text = _xml_text(leaf)
+            if text:
+                return text
+    for leaf in leaves:
+        text = _xml_text(leaf)
+        if text:
+            return text
+    return _xml_text(element)
+
+
+def _xml_record_label(element, index: int) -> str:
+    """A heading for one record: its own name, else its identifier, else a number.
+
+    English is preferred when the schema tags its languages, because a heading
+    built by concatenating five translations is unreadable — the earlier
+    prototype produced exactly that. Non-English text is still ingested; it is
+    the heading that picks one.
+    """
+    for tag in _XML_LABEL_TAGS:
+        matches = [c for c in _xml_children(element) if _xml_local(c.tag) == tag]
+        if not matches:
+            continue
+        english = [c for c in matches if _xml_lang(c).startswith("en")]
+        for candidate in (english + matches):
+            text = _xml_display_text(candidate)
+            if text:
+                return text[:_XML_LABEL_CHARS]
+    for key in ("ref", "id", "code", "identifier"):
+        for actual, value in element.attrib.items():
+            if _xml_local(actual) == key and value:
+                return f"{_xml_local(element.tag)} {value}"[: _XML_LABEL_CHARS]
+    return f"{_xml_local(element.tag)} {index + 1}"
+
+
+def _xml_bullet(element) -> str:
+    """One leaf as a bullet: ``- **tag** (attrs): text``."""
+    text = _xml_text(element)
+    attributes = _xml_attrs(element)
+    if not text:
+        return f"- **{_xml_local(element.tag)}**{attributes}".rstrip()
+    return f"- **{_xml_local(element.tag)}**{attributes}: {text}"
+
+
+def _xml_group_children(element) -> List[Tuple[str, List[Any]]]:
+    """Children grouped by tag, in first-seen order.
+
+    Grouping is what turns twenty sibling ``budget`` elements into one field
+    with a count instead of twenty unrelated bullets, and it is what makes the
+    count meaningful.
+    """
+    order: List[str] = []
+    groups: Dict[str, List[Any]] = {}
+    for child in _xml_children(element):
+        tag = _xml_local(child.tag)
+        if tag not in groups:
+            order.append(tag)
+            groups[tag] = []
+        groups[tag].append(child)
+    return [(tag, groups[tag]) for tag in order]
+
+
+def _xml_render_fields(
+    element,
+    lines: List[str],
+    *,
+    indent: str = "",
+    record_label: str = "",
+    depth: int = 0,
+) -> None:
+    """Render an element's children as bullets, headings only for groups.
+
+    Leaf fields stay bullets even when a document has a thousand of them: a
+    heading per budget line would give the chunker a thousand four-line
+    sections, which is worse for retrieval than one long one.
+    """
+    def add_bullet(text: str) -> None:
+        """A top-level bullet starts a new block; a nested one stays attached.
+
+        The chunker splits an oversized block at sentence ends, which cut
+        bullets in half and produced chunks that read "2025-12-31)" or "(code:
+        3)". One fact per block means the packer can only cut between facts.
+        """
+        if not indent:
+            lines.append("")
+        lines.append(f"{indent}{text}")
+
+    if depth > _XML_MAX_DEPTH:
+        add_bullet(f"- … (nested deeper than {_XML_MAX_DEPTH} levels)")
+        return
+
+    for tag, group in _xml_group_children(element):
+        if all(_xml_leaf(item) for item in group):
+            for item in group:
+                add_bullet(_xml_bullet(item))
+            continue
+
+        if len(group) == 1:
+            item = group[0]
+            own = _collapse(item.text)
+            # The tag name has to be printed even when the element only holds
+            # children: without this line, a `reporting-org`'s narratives were
+            # nested under whichever bullet happened to precede it.
+            head = f"- **{tag}**{_xml_attrs(item)}"
+            if own:
+                head += f": {own}"
+            add_bullet(head)
+            _xml_render_fields(
+                item, lines, indent=indent + "  ", record_label=record_label, depth=depth + 1
+            )
+            continue
+
+        suffix = f" — {record_label}" if record_label else ""
+        lines.append("")
+        lines.append(f"### {tag} ({len(group)}){suffix}")
+        lines.append("")
+        for index, item in enumerate(group):
+            label = _xml_record_label(item, index)
+            bullet = f"- **{tag}**{_xml_attrs(item)}"
+            if label and label != f"{tag} {index + 1}":
+                bullet += f": {label}"
+            add_bullet(bullet)
+            _xml_render_fields(
+                item, lines, indent="  ", record_label=record_label, depth=depth + 1
+            )
+
+
+def _xml_parse(content: bytes):
+    """Parse conservatively: no entity expansion, no external references.
+
+    ``defusedxml`` refuses the constructs that make XML parsers a denial of
+    service — a billion laughs and an external entity that reads a local file —
+    and an ingested file is untrusted by definition.
+    """
+    try:
+        from defusedxml import ElementTree as SafeET
+
+        return SafeET.fromstring(content), None
+    except ImportError:  # pragma: no cover - requirement, but do not crash without it
+        import xml.etree.ElementTree as ET
+
+        try:
+            return ET.fromstring(content), None
+        except Exception as exc:
+            return None, f"XML could not be parsed: {type(exc).__name__}"
+    except Exception as exc:
+        return None, f"XML could not be parsed: {type(exc).__name__}"
+
+
+def _xml_records(root) -> List[Any]:
+    """The repeating unit of the document.
+
+    A record file is a root holding many siblings of one tag (124 activities,
+    50 feed items). A profile file is a root holding one child whose own fields
+    are the content (one organisation with a thousand budgets). The two need
+    different treatment: the first becomes many sections, the second one.
+    """
+    children = _xml_children(root)
+    if not children:
+        return []
+    tags = {_xml_local(child.tag) for child in children}
+    if len(tags) == 1 and len(children) > 1:
+        return children
+    if len(children) == 1:
+        return [children[0]]
+    return children
+
+
+def xml_to_markdown(content: bytes, filename: str = "") -> Tuple[str, Optional[str]]:
+    """XML → Markdown, one section per record, every attribute kept.
+
+    The plain-text branch used to swallow XML whole: a 7.7 MB IATI activity
+    file became a single paragraph of raw tags, so the chunker could not split
+    it, extraction saw no sentences, and every token was a tag name. Structured
+    data needs structured output for the same reason a PDF does.
+
+    What is kept: one ``##`` section per repeating record, named by the record's
+    own title or identifier; every field as a bullet with its attributes; every
+    language of a narrative (measured at 17% overhead on the reference file, and
+    dropping the French one would be a silent content loss); repeated groups
+    under one heading with a count, so twenty budgets read as twenty budgets.
+
+    What is not: the XML tree, the comments, and any claim about meaning. The
+    converter does not know what an ``iati-activity`` is, which is why it works
+    on schemas it has never seen.
+    """
+    root, error = _xml_parse(content)
+    if root is None:
+        return "", error
+
+    records = _xml_records(root)
+    if not records:
+        return "", "the XML has no elements"
+
+    if filename:
+        header = f"# {filename.rsplit('/', 1)[-1]}{_xml_attrs(root)}"
+    else:
+        header = f"# {_xml_local(root.tag)}{_xml_attrs(root)}"
+    parts: List[str] = [header]
+    budget = XML_MAX_CHARS - len(header)
+    kept = 0
+    for index, record in enumerate(records):
+        label = _xml_record_label(record, index)
+        section: List[str] = ["", f"## {label}", ""]
+        _xml_render_fields(record, section, record_label=label)
+        block = re.sub(r"\n{3,}", "\n\n", "\n".join(section)).strip()
+        # Truncation stops at a record boundary. Splitting mid-record would leave
+        # a section with a heading and half its fields, which reads as a document
+        # that says less than it does.
+        if len(block) > budget:
+            break
+        parts.append(block)
+        budget -= len(block)
+        kept += 1
+
+    markdown = "\n\n".join(parts).strip()
+    if not markdown:
+        return "", "the XML has no readable text"
+
+    note = None
+    if kept < len(records):
+        note = (
+            f"ingested {kept} of {len(records)} record(s); the remainder was not "
+            f"converted (the {XML_MAX_CHARS:,}-character ceiling for one document)"
+        )
+    return markdown, note
+
+
+# ----------------------------------------------------------------------
 # Dispatcher
 # ----------------------------------------------------------------------
 
@@ -606,18 +914,30 @@ def to_markdown(
     # at all and every such document stayed flat. The XML is rendered as text
     # rather than parsed into a model: what a curator needs from a feed entry is
     # its title, link and date, and those are legible in the source.
-    is_xml_like = kind in {
-        "application/rss+xml",
-        "application/atom+xml",
-        "application/xml",
-        "text/xml",
-        "application/json",
-    }
+    is_xml = (
+        kind in {
+            "application/xml",
+            "text/xml",
+            "application/rss+xml",
+            "application/atom+xml",
+        }
+        or lower.endswith(".xml")
+    )
+    is_xml_like = kind == "application/json"
 
     if is_markdown:
         return content.decode("utf-8", errors="replace"), "markdown", None
     if is_html:
         return html_to_markdown(content.decode("utf-8", errors="replace")), "html", None
+    if is_xml:
+        markdown, note = xml_to_markdown(content, filename)
+        if markdown:
+            return markdown, "xml", note
+        # Malformed XML still has text a curator may need; say that the structure
+        # was lost rather than returning nothing, and never claim "xml" ran.
+        fallback = _text_to_markdown(content.decode("utf-8", errors="replace"))
+        reason = note or "XML structure could not be read"
+        return fallback, "text", f"{reason}; structure was lost, the raw text was kept"
     if is_csv:
         markdown, note = csv_to_markdown(content, filename)
         if markdown:

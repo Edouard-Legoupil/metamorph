@@ -103,18 +103,52 @@ def test_definition_sentence_creates_typed_entity(ontology):
     ]
 
 
-def test_relationship_sentence_becomes_triple(ontology):
+def test_a_prose_relation_is_not_guessed_by_default(ontology):
+    """Prose relations are off by default, and this pins the reason.
+
+    A regex cannot tell a statement from a fragment. On a real corpus it
+    produced 139 edges of which about four were true — "Due to the increase
+    comparedTo Class I systems", "Faso targeting mainly nomad refugees partOf
+    Mali". Two names in a sentence is not a relationship; it is two names in a
+    sentence.
+    """
     result = extract_document(
         "USAID funds the 2024 HIP.",
         ontology,
         document_title="funding note",
     )
-    assert result.triples, "a known relationship verb must produce a triple"
-    triple = result.triples[0]
-    assert triple["predicate"] == "funds"
-    assert triple["subject_type"] == "Donor"
-    assert triple["object_type"] == "Operation"
-    assert triple["subject"] == "USAID"
+    assert result.triples == []
+    # The names are still found — the sentence is not without value.
+    names = {entity["name"] for entity in result.entities}
+    assert any("USAID" in name for name in names)
+
+
+def test_a_prose_relation_can_be_enabled_and_then_needs_established_operands(
+    ontology, monkeypatch
+):
+    """When an operator opts in, the operand rule still applies.
+
+    Both operands must be things the document establishes, not substrings the
+    pattern captured, or the edge is a fragment with a verb in the middle.
+    """
+    from app.services.kb import extraction as module
+
+    monkeypatch.setattr(module, "PROSE_RELATIONS_ENABLED", True)
+
+    fragment = extract_document(
+        "Due to the increase comparedTo Class I systems.",
+        ontology,
+        document_title="fragment",
+    )
+    assert fragment.triples == [], "neither operand is an established entity"
+
+    declared = extract_document(
+        "## Donor: USAID\n\n## Operation: 2024 HIP\n\nUSAID funds the 2024 HIP.",
+        ontology,
+        document_title="declared",
+    )
+    assert declared.triples, "two established entities make the edge usable"
+    assert declared.triples[0]["predicate"] == "funds"
 
 
 def test_unknown_table_column_is_reported_as_unmapped(ontology):
@@ -170,18 +204,22 @@ def test_ontology_index_maps_labels_and_identifiers(ontology):
     assert index.property_for("Population", None)[0] == "population"
 
 
-def test_relation_operands_are_short_noun_phrases(ontology):
+def test_relation_operands_are_short_noun_phrases(ontology, monkeypatch):
     """A clause is not a node name.
 
     Regression: an unbounded capture turned "the EU funds the Kakuma WASH
     project, implemented by a Kenyan NGO partner" into two entities whose names
     were whole clauses.
     """
+    from app.services.kb import extraction as module
+
+    monkeypatch.setattr(module, "PROSE_RELATIONS_ENABLED", True)
     a, b = "European Union", "Kakuma WASH Project"
-    sentence = (
-        f"{a} funds the {b} 2024, implemented by a Kenyan NGO partner."
+    text = (
+        f"## Donor: {a}\n\n## Operation: {b}\n\n"
+        f"{a} funds the {b}, implemented by a Kenyan NGO partner."
     )
-    result = extract_document(sentence, ontology, document_title="t")
+    result = extract_document(text, ontology, document_title="t")
     assert result.triples, "the relationship must still be found"
     triple = result.triples[0]
     assert triple["subject"] == a
@@ -255,14 +293,21 @@ def test_real_names_are_not_rejected_as_fragments():
         assert _plausible_name(name), name
 
 
-def test_prose_with_a_relation_verb_yields_no_clause_operand():
+def test_prose_with_a_relation_verb_yields_no_clause_operand(monkeypatch):
     """The sentence that produced two fragments in production.
 
     Reproduces the exact shape: a relation declared on the ontology **root**
     (``affects``, domain and range ``Entity``) matched across a clause boundary,
     so the operands were "Pre-eclampsia is a hypertensive disorder that" and
     "In Asia". Neither is a name, and both became nodes in the graph.
+
+    Run with prose relations enabled, because that is the configuration in which
+    the failure appeared. The point is that the guard holds there — and with the
+    feature off, as it ships, nothing is produced at all.
     """
+    from app.services.kb import extraction as module
+
+    monkeypatch.setattr(module, "PROSE_RELATIONS_ENABLED", True)
     root_typed = {
         "name": "root-typed",
         "entity_types": [
@@ -291,9 +336,10 @@ def test_prose_with_a_relation_verb_yields_no_clause_operand():
     ), result.triples
 
     # And the emptiness above is the guard at work, not a fixture that cannot
-    # extract at all: the same ontology over a clean sentence yields a triple.
+    # extract at all: the same ontology over a sentence whose operands are
+    # established entities yields the triple.
     clean = extract_document(
-        "Flooding affects Kakuma.", root_typed, document_title="clean"
+        "## Entity: Flooding\n\nFlooding affects Kakuma.", root_typed, document_title="clean"
     )
     assert clean.triples, "the fixture must be able to produce a fact"
     assert clean.triples[0]["subject"] == "Flooding"
@@ -324,3 +370,148 @@ def test_a_dated_name_survives_the_quantity_guard():
 
     for name in ["109 States", "2024 Global Report", "12 million people reached by 2024"]:
         assert _plausible_name(name), name
+
+
+# ----------------------------------------------------------------------
+# An unmapped signal is a field, not a sentence
+# ----------------------------------------------------------------------
+def test_prose_before_a_colon_is_not_reported_as_a_field(ontology):
+    """The refinement loop asked a curator to add a sentence to the ontology.
+
+    "This indicator is primarily associated with Outcome Area 11" was recorded
+    as an unmapped property, then queued as an ontology change — a vocabulary
+    edit nobody could act on. A real column ("Age", "Custodians") still is.
+    """
+    text = """
+## Country: Kenya
+
+This indicator is primarily associated with Outcome Area 11: 4.2 million.
+Age: 18-59
+"""
+    result = extract_document(text, ontology, document_title="indicator sheet")
+    labels = {signal["label"] for signal in result.unmapped}
+    assert "Age" in labels, "a real field name must still be reported"
+    assert not any("primarily associated" in label for label in labels), labels
+
+
+def test_an_unmapped_column_records_the_type_it_was_read_under(ontology):
+    """A column in a Country table is evidence about Country, not about Entity.
+
+    Without the type, the refinement loop proposed attaching every unresolved
+    column to the abstract root — "add 'Reviewer Comments' to every Entity" —
+    which is a schema change nobody can judge.
+    """
+    text = """
+## Country: Kenya
+
+| Name | Voter Turnout |
+|---|---|
+| Kenya | 71% |
+"""
+    result = extract_document(text, ontology, document_title="kenya")
+    signal = next(u for u in result.unmapped if u["label"] == "Voter Turnout")
+    assert signal.get("entity_type") == "Country"
+
+
+# ----------------------------------------------------------------------
+# The model reply must fit
+# ----------------------------------------------------------------------
+def test_a_truncated_reply_is_retried_with_a_smaller_budget(ontology, monkeypatch):
+    """7 of 12 documents came back truncated and were silently thrown away.
+
+    With no stated budget the model wrote until the token cap, the JSON ended
+    mid-string, the parse failed, and the document degraded to rules — the cost
+    paid and nothing learned. A reply that reports ``finish_reason: length`` is
+    now detected, and one retry asks for less.
+    """
+    import httpx
+
+    from app.services.kb import extraction
+
+    attempts = []
+
+    class Response:
+        def __init__(self, payload, finish_reason):
+            self.status_code = 200
+            self._payload = payload
+            self._finish = finish_reason
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {"content": self._payload},
+                        "finish_reason": self._finish,
+                    }
+                ]
+            }
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            attempts.append(json["messages"][1]["content"])
+            if len(attempts) == 1:
+                return Response('{"entities":[{"name":"Kakuma"', "length")
+            return Response(
+                '{"entities":[{"name":"Kenya","entity_type":"Country"}],'
+                '"triples":[],"properties":[]}',
+                "stop",
+            )
+
+    monkeypatch.setenv("LLM_BASE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setattr(httpx, "Client", Client)
+
+    result = extraction.extract_document(
+        "Kakuma", ontology, document_title="d", mode="llm"
+    )
+    assert len(attempts) == 2, "a truncated reply must be retried once"
+    # The retry asks for less.
+    first = attempts[0]
+    second = attempts[1]
+    assert "at most 20 entities" in first
+    assert "at most 10 entities" in second
+    assert any(e["name"] == "Kenya" for e in result.entities)
+
+
+def test_a_hyphenated_heading_is_not_a_type_declaration(ontology):
+    """`## budget-line (5) — X` is a heading about budget-lines, not a `Budget`.
+
+    The generic "Type — Name" rule split on the hyphen, read "budget" as the
+    type — which is a real ontology type, so the declaration was accepted — and
+    took "line (5) — The UN Refugee Agency" as the name. Downstream the name
+    check rejected it for starting in lower case, so every structured XML record
+    file produced a handful of rejected entities per document.
+    """
+    text = """
+## budget-line (5) — The UN Refugee Agency
+
+- **budget-line** (ref: 1): Refugee programme
+"""
+    result = extract_document(text, ontology, document_title="organisation")
+
+    names = {(entity["name"], entity["entity_type"]) for entity in result.entities}
+    assert not any(name.lower().startswith("line ") for name, _ in names)
+    assert ("line (5) — The UN Refugee Agency", "Budget") not in names
+
+
+def test_a_spaced_dash_still_declares_a_type(ontology):
+    """The rule tightened to "a free-standing dash separates"; this must survive."""
+    text = """
+## Country — Kenya
+
+Population: 55100586
+"""
+    result = extract_document(text, ontology, document_title="Kenya")
+
+    assert any(
+        entity["name"] == "Kenya" and entity["entity_type"] == "Country"
+        for entity in result.entities
+    )

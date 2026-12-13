@@ -466,7 +466,12 @@ DEFAULT_SEARCH_SETTINGS = {
     "recency_weight": 0.0,
     "field_boost": 0.0,
     "min_score_percentile": 0.0,
-    "rerank": "off",
+    # "auto" uses the local cross-encoder when one is configured and skips
+    # silently when none is, so a deployment that has a reranker gets it and one
+    # that does not is unaffected. It shipped as "off" and stayed off for months
+    # with a working reranker on :8006 — a capability nobody switched on is a
+    # capability nobody has.
+    "rerank": "auto",
 }
 
 
@@ -497,8 +502,8 @@ def update_search_settings(
         raise ValueError("field_boost must be between 0 and 1 (1.0 is a hard filter)")
     if "min_score_percentile" in payload and not (0 <= float(payload["min_score_percentile"]) <= 0.9):
         raise ValueError("min_score_percentile must be between 0 and 0.9")
-    if "rerank" in payload and payload["rerank"] not in {"off", "local"}:
-        raise ValueError("rerank must be off or local")
+    if "rerank" in payload and payload["rerank"] not in {"off", "auto", "local"}:
+        raise ValueError("rerank must be off, auto or local")
     if "rrf_k" in payload and int(payload["rrf_k"]) < 1:
         raise ValueError("rrf_k must be a positive integer")
 

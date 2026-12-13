@@ -30,7 +30,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from sqlalchemy import or_, text
 from sqlalchemy.orm import Session
@@ -176,12 +176,40 @@ def _lexical(db: Session, instance_id: str, query: str, limit: int) -> List[Hit]
 
 
 def _excerpt(haystack: str, terms: List[str], width: int = 260) -> str:
-    position = min(
-        (haystack.find(term) for term in terms if haystack.find(term) >= 0),
-        default=0,
-    )
-    start = max(0, position - width // 3)
-    return haystack[start : start + width].strip()
+    """The window of text that best answers the query.
+
+    Anchoring on the *earliest* occurrence across all terms is wrong for a large
+    record file: "target Refugees and Asylum-seekers Moldova" matched "refugees"
+    in the file's own header, so every hit on a 8,588-chunk activity file showed
+    its first line and the matching passage was never visible. A window is chosen
+    by how many distinct terms it contains, then by how early it starts, so the
+    snippet shows the densest part of the answer rather than the nearest one.
+    """
+    if not haystack:
+        return ""
+    positions: Dict[str, List[int]] = {}
+    for term in terms:
+        found: List[int] = []
+        start = haystack.find(term)
+        # A handful per term is enough to find a dense window and keeps a long
+        # document from turning the snippet into a scan of the whole file.
+        while start >= 0 and len(found) < 200:
+            found.append(start)
+            start = haystack.find(term, start + 1)
+        if found:
+            positions[term] = found
+    if not positions:
+        return haystack[:width].strip()
+
+    candidates = sorted({max(0, p - width // 3) for ps in positions.values() for p in ps})
+
+    def score(start: int) -> Tuple[int, int]:
+        window = haystack[start : start + width]
+        distinct = sum(1 for term in terms if term in window)
+        return distinct, -start
+
+    best = max(candidates, key=score)
+    return haystack[best : best + width].strip()
 
 
 # ----------------------------------------------------------------------
@@ -455,10 +483,17 @@ def hybrid_search(
     # cross-encoder should judge relevance, and the deterministic adjustments
     # then apply on top of a relevance order rather than fighting it.
     rerank_reason: Optional[str] = None
-    if ranked and (config.get("rerank") == "local"):
+    rerank_mode = str(config.get("rerank") or "auto").lower()
+    if ranked and rerank_mode != "off":
         from app.services.kb import rerank as rerank_lib
 
-        ranked, rerank_reason = rerank_lib.rerank(query, ranked, limit=max(limit * 4, 30))
+        # "auto" means "use it if there is one". Not calling it when nothing is
+        # configured keeps a deployment without a reranker silent rather than
+        # reporting a degradation on every search.
+        if rerank_mode == "local" or rerank_lib.available():
+            ranked, rerank_reason = rerank_lib.rerank(
+                query, ranked, limit=max(limit * 4, 30)
+            )
 
     # Post-processing, in the order that makes each step meaningful: recency and
     # field boost change the ranking, the cut then trims the tail.

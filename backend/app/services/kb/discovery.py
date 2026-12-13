@@ -75,7 +75,17 @@ MAX_SITEMAP_URLS = int(os.getenv("KB_DISCOVERY_MAX_SITEMAP_URLS", "200"))
 RESPECT_ROBOTS = os.getenv("KB_DISCOVERY_RESPECT_ROBOTS", "true").lower() != "false"
 OCR_MAX_PAGES = int(os.getenv("KB_OCR_MAX_PAGES", "15"))
 OCR_DPI = int(os.getenv("KB_OCR_DPI", "200"))
-MAX_TEXT_CHARS = 200_000
+# Prose is capped low on purpose: 200k characters of a web page or a PDF is
+# already far more than a card or a chunk will ever use, and a runaway page
+# should not become a runaway row.
+MAX_TEXT_CHARS = int(os.getenv("KB_DISCOVERY_MAX_TEXT_CHARS", "200000"))
+# A record file is not prose. 124 IATI activities convert to 8.6M characters and
+# every one of them is a distinct fact, so the prose ceiling would have kept the
+# first three activities and dropped the rest without saying so. Kept in step
+# with ``markdown.XML_MAX_CHARS``: the converter reports what it dropped, and
+# this ceiling must not drop more afterwards.
+MAX_STRUCTURED_CHARS = int(os.getenv("KB_DISCOVERY_MAX_STRUCTURED_CHARS", "12000000"))
+STRUCTURED_PARSERS = {"xml"}
 
 DOCUMENT_EXTENSIONS = (
     ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
@@ -268,7 +278,7 @@ def extract_binary_markdown(
 
     body, parser, note = markdown_lib.to_markdown(content, content_type, url)
     if body:
-        return body[:MAX_TEXT_CHARS], parser, note
+        return _capped(body, parser, note)
 
     lower = (url or "").lower()
     is_pdf = "pdf" in (content_type or "").lower() or lower.endswith(".pdf")
@@ -278,6 +288,22 @@ def extract_binary_markdown(
             return plain_text_to_markdown(ocr_text)[:MAX_TEXT_CHARS], "ocr", ocr_note
         return "", "none", f"PDF has no text layer and {ocr_note}"
     return "", "none", note or f"no extractor for {content_type or 'unknown type'}"
+
+
+def _capped(
+    body: str, parser: Optional[str], note: Optional[str]
+) -> Tuple[str, Optional[str], Optional[str]]:
+    """Apply the size ceiling for this format, and say when it bites.
+
+    The truncation used to be silent for every format. A curator reading
+    "ingested" had no way to learn that 97% of a file never made it, which is the
+    same failure as claiming a converter ran when it did not.
+    """
+    ceiling = MAX_STRUCTURED_CHARS if (parser or "") in STRUCTURED_PARSERS else MAX_TEXT_CHARS
+    if len(body) <= ceiling:
+        return body, parser, note
+    message = f"text truncated at {ceiling:,} characters; the remainder was not ingested"
+    return body[:ceiling], parser, f"{note}; {message}" if note else message
 
 
 def extract_binary_text(content: bytes, content_type: str, url: str) -> Tuple[str, Optional[str]]:

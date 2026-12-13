@@ -412,10 +412,14 @@ def test_a_feed_is_converted_rather_than_dropped():
       <item><title>Floods in Niger</title><link>https://example.org/1</link></item>
     </channel></rss>"""
     out, parser, note = md.to_markdown(feed, "application/rss+xml", "disasters.xml")
-    assert parser == "text"
+    # A feed is XML with repeated records, so it gets the XML converter rather
+    # than the plain-text branch: each item becomes a field list under one
+    # heading, and the channel's title names the section.
+    assert parser == "xml"
     assert note is None
-    assert "ReliefWeb - Disasters" in out
+    assert "## ReliefWeb - Disasters" in out
     assert "Floods in Niger" in out
+    assert "https://example.org/1" in out
 
 
 def test_needs_reconversion_is_about_the_recorded_converter(instance_env):
@@ -459,3 +463,125 @@ def test_needs_reconversion_is_about_the_recorded_converter(instance_env):
         db.commit()
         assert service.needs_reconversion(legacy) is True
         assert service.needs_reconversion(modern) is False
+
+
+# ----------------------------------------------------------------------
+# XML: record files, not prose
+# ----------------------------------------------------------------------
+_ACTIVITIES = b"""<?xml version="1.0" encoding="utf-8"?>
+<iati-activities version="2.03">
+  <iati-activity default-currency="USD">
+    <iati-identifier>XM-DAC-41121-2025-AME-RB</iati-identifier>
+    <title>
+      <narrative xml:lang="en">Regional Bureau for the Americas (2025)</narrative>
+      <narrative xml:lang="fr">Bureau regional pour les Ameriques (2025)</narrative>
+    </title>
+    <sector code="72010" percentage="73.26" vocabulary="1">
+      <narrative>Material relief assistance and services</narrative>
+    </sector>
+    <sector code="93010" percentage="26.74" vocabulary="1">
+      <narrative>Refugees' rights</narrative>
+    </sector>
+    <budget status="2" type="1">
+      <period-start iso-date="2025-01-01"/>
+      <value currency="USD" value-date="2025-12-31">17397020</value>
+    </budget>
+  </iati-activity>
+  <iati-activity default-currency="USD">
+    <iati-identifier>XM-DAC-41121-2025-GREECE</iati-identifier>
+    <title><narrative xml:lang="en">UNHCR operation in Greece (2025)</narrative></title>
+    <location ref="GRC">
+      <name><narrative xml:lang="en">Greece</narrative></name>
+      <point srsName="http://www.opengis.net/def/crs/EPSG/0/4326"><pos>37.9 23.7</pos></point>
+    </location>
+  </iati-activity>
+</iati-activities>"""
+
+
+def test_xml_becomes_one_section_per_record():
+    """124 activities were one paragraph of tags before this.
+
+    The plain-text branch collapsed a 7.7 MB file into a single block, so the
+    chunker could not split it and extraction saw no sentences — and 97% of it
+    was then dropped by the prose ceiling without a word.
+    """
+    out, parser, note = md.to_markdown(_ACTIVITIES, "text/xml", "activities.xml")
+
+    assert parser == "xml"
+    assert note is None
+    assert out.count("\n## ") == 2
+    assert "## Regional Bureau for the Americas (2025)" in out
+    assert "## UNHCR operation in Greece (2025)" in out
+    # The identifier is what a curator searches by, and the English title heads
+    # the section rather than five translations concatenated.
+    assert "XM-DAC-41121-2025-AME-RB" in out
+    assert "Bureau regional pour les Ameriques (2025)" in out
+
+
+def test_xml_keeps_attributes_because_they_are_the_units():
+    """A sector without its code, or a value without its currency, is not a fact."""
+    out, _parser, _note = md.to_markdown(_ACTIVITIES, "text/xml", "activities.xml")
+
+    assert "code: 72010" in out
+    assert "percentage: 73.26" in out
+    assert "currency: USD" in out
+    assert "value-date: 2025-12-31" in out
+    assert "- **value**" in out and "17397020" in out
+
+
+def test_xml_repeated_groups_get_a_count_and_a_heading():
+    out, _parser, _note = md.to_markdown(_ACTIVITIES, "text/xml", "activities.xml")
+
+    assert "### sector (2)" in out
+    # The record label is repeated in the group heading: the chunker splits on
+    # headings and does not carry the parent down, so a chunk taken mid-record
+    # would otherwise not say which activity it belongs to.
+    assert "### sector (2) — Regional Bureau for the Americas (2025)" in out
+
+
+def test_malformed_xml_becomes_text_and_says_structure_was_lost():
+    """Never claim a conversion that did not happen."""
+    broken = b"<root><item>Water coverage in Kakuma</item>"
+    out, parser, note = md.to_markdown(broken, "text/xml", "broken.xml")
+
+    assert parser == "text"
+    assert "Water coverage in Kakuma" in out
+    assert note and "structure" in note.lower()
+
+
+def test_a_ceiling_stops_at_a_record_boundary(monkeypatch):
+    """Dropping records is allowed; truncating one in half is not."""
+    monkeypatch.setattr(md, "XML_MAX_CHARS", 900)
+    out, parser, note = md.to_markdown(_ACTIVITIES, "text/xml", "activities.xml")
+
+    assert parser == "xml"
+    assert note and "of 2 record(s)" in note
+    # Whatever it kept is complete: no section ends mid-field.
+    assert "\n## " in out
+    assert "XM-DAC-41121-2025-AME-RB" in out
+
+
+def test_an_xml_document_is_not_cut_at_the_prose_ceiling():
+    """8.6M characters of activities kept only the first three activities.
+
+    The 200k ceiling is right for prose and wrong for a record file, where every
+    record is a distinct fact.
+    """
+    from app.services.kb import discovery
+
+    body = "## record\n\n" + ("- **field**: value\n" * 40_000)
+    capped, parser, note = discovery._capped(body, "xml", None)
+
+    assert parser == "xml"
+    assert len(capped) > discovery.MAX_TEXT_CHARS
+    assert note is None
+
+
+def test_prose_truncation_is_reported_rather_than_silent():
+    from app.services.kb import discovery
+
+    body = "x" * (discovery.MAX_TEXT_CHARS + 10)
+    capped, _parser, note = discovery._capped(body, "html", None)
+
+    assert len(capped) == discovery.MAX_TEXT_CHARS
+    assert note and "truncated" in note

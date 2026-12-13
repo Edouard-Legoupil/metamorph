@@ -36,7 +36,7 @@ import re
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from sqlalchemy import func, or_, text
 from sqlalchemy.exc import IntegrityError
@@ -339,6 +339,7 @@ def _seed_preset_templates(
                         name=template["name"],
                         description=template["description"],
                         sections=template["sections"],
+                        eligibility=template.get("eligibility") or {},
                         ontology_version=version,
                         is_default=True,
                     )
@@ -382,7 +383,19 @@ def instance_counts(db: Session, instance_id: str) -> Dict[str, Any]:
         "documents": sum(docs.values()),
         "documents_by_status": docs,
         "entities": db.query(KBEntity)
-        .filter(KBEntity.instance_id == instance_id)
+        .filter(
+            KBEntity.instance_id == instance_id,
+            KBEntity.status.notin_(("rejected", "mentioned")),
+        )
+        .count(),
+        # The other two tiers, stated rather than hidden: a graph of 5,000 nodes
+        # where 4,000 are names seen in passing is a different thing from 5,000
+        # assertions, and a single count would let a reader believe the second.
+        "entities_mentioned": db.query(KBEntity)
+        .filter(KBEntity.instance_id == instance_id, KBEntity.status == "mentioned")
+        .count(),
+        "entities_rejected": db.query(KBEntity)
+        .filter(KBEntity.instance_id == instance_id, KBEntity.status == "rejected")
         .count(),
         "relationships": db.query(KBRelationship)
         .filter(KBRelationship.instance_id == instance_id)
@@ -646,9 +659,22 @@ def seed_demo_instance(db: Session, instance: KBInstance, *, actor: str = "demo-
     ensure_default_template(db, instance, "Settlement", actor=actor)
     db.commit()
 
-    generate_suggestions(db, instance, actor=actor)
+    # The demo's facts are authored, not extracted, so it bypasses the evidence
+    # gate; its suggestions are then accepted by the seed itself, because there
+    # is no curator in a demo to review them. ``auto_accept`` is not used: it is
+    # a pipeline shortcut, and creating cards is exactly what it no longer does.
+    generate_suggestions(db, instance, actor=actor, enforce_eligibility=False)
     _seed_merge_suggestion(db, instance, actor=actor)
-    auto_accept(db, instance, actor=actor)
+    for suggestion in (
+        db.query(KBSuggestion)
+        .filter(
+            KBSuggestion.instance_id == instance.id,
+            KBSuggestion.status == "pending",
+            KBSuggestion.suggestion_type == "new_card",
+        )
+        .all()
+    ):
+        resolve_suggestion(db, instance, suggestion.id, decision="accept", actor=actor)
 
     # Approve the demo's field-context card so Phase 10 has something to read.
     kenya_page = (
@@ -829,7 +855,10 @@ def ontology_population(db: Session, instance_id: str) -> Dict[str, Any]:
 
     rows = (
         db.query(KBEntity.entity_type, func.count())
-        .filter(KBEntity.instance_id == instance_id)
+        .filter(
+            KBEntity.instance_id == instance_id,
+            KBEntity.status.notin_(("rejected", "mentioned")),
+        )
         .group_by(KBEntity.entity_type)
         .all()
     )
@@ -1030,6 +1059,35 @@ def validate_template(
     )
 
 
+_ELIGIBILITY_KEYS = {
+    "required_any_properties",
+    "required_any_relationships",
+    "required_concepts",
+    "min_documents",
+}
+
+
+def _normalise_eligibility(value: Any) -> Dict[str, Any]:
+    """Keep only the contract keys, with list values as lists of strings.
+
+    An unknown key is dropped rather than stored: a typo ("required_property")
+    would otherwise sit in the row looking like a rule that runs.
+    """
+    if not value:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("eligibility must be an object")
+    out: Dict[str, Any] = {}
+    for key, raw in value.items():
+        if key not in _ELIGIBILITY_KEYS:
+            continue
+        if key == "min_documents":
+            out[key] = max(0, int(raw or 0))
+        else:
+            out[key] = [str(item) for item in (raw or []) if str(item).strip()]
+    return out
+
+
 def create_template(db: Session, instance: KBInstance, payload: Dict[str, Any], *, actor: str) -> Dict[str, Any]:
     template = {
         "entity_type": payload.get("entity_type"),
@@ -1038,6 +1096,9 @@ def create_template(db: Session, instance: KBInstance, payload: Dict[str, Any], 
         "description": payload.get("description") or "",
         "sections": payload.get("sections") or [],
     }
+    eligibility_contract = payload.get("eligibility")
+    if eligibility_contract is not None and not isinstance(eligibility_contract, dict):
+        raise ValueError("eligibility must be an object")
     report = validate_template(db, instance, template)
     if not report["valid"]:
         raise ValueError("; ".join(item["message"] for item in report["errors"]))
@@ -1049,6 +1110,7 @@ def create_template(db: Session, instance: KBInstance, payload: Dict[str, Any], 
         name=template["name"],
         description=template["description"],
         sections=template["sections"],
+        eligibility=_normalise_eligibility(payload.get("eligibility")),
         ontology_version=instance.ontology_version,
         version=1,
         updated_by=actor,
@@ -1100,6 +1162,8 @@ def update_template(
         "description": payload.get("description", row.description),
         "sections": payload.get("sections", row.sections),
     }
+    if "eligibility" in payload:
+        row.eligibility = _normalise_eligibility(payload.get("eligibility"))
 
     report = validate_template(db, instance, proposed, template_id=template_id)
     if not report["valid"]:
@@ -1239,6 +1303,7 @@ def ensure_default_template(
         name=f"{definition.get('label') or entity_type} Card",
         description=f"Default template generated for the {entity_type} entity type.",
         sections=sections,
+        eligibility={},
         ontology_version=instance.ontology_version,
         is_default=True,
     )
@@ -3392,6 +3457,7 @@ def extract_document_record(
             signal.get("kind") or "property",
             signal.get("label") or "",
             examples=signal.get("examples") or [title],
+            entity_type=signal.get("entity_type"),
         )
 
     _audit(
@@ -3733,8 +3799,55 @@ def index_document(
     property_facts = (doc.crawl_metadata or {}).get("properties") or []
     declared_entities = (doc.crawl_metadata or {}).get("entities") or []
 
+    # The index boundary checks the facts it is given, not only the extractor
+    # that made them. Extraction validates its own output, but the registry
+    # also holds facts written before that check existed, and facts a caller
+    # supplied by hand — neither has been through it.
+    from app.services.kb import entity_validation
+
+    concepts = entity_validation.concepts_by_type(document)
+
+    def _fits(name: Any, entity_type: Any) -> bool:
+        return entity_validation.validate_name(
+            str(name or ""), entity_type, concepts_by_type=concepts
+        ).ok
+
+    declared_before = (len(declared_entities), len(triples), len(property_facts))
+
+    def _keep_declarations(items: List[Any]) -> List[Any]:
+        return [
+            item
+            for item in items
+            if _fits((item or {}).get("name"), (item or {}).get("entity_type"))
+        ]
+
+    def _keep_triples(items: List[Any]) -> List[Any]:
+        kept = []
+        for item in items:
+            # Two shapes exist in the registry: the documented object form and a
+            # legacy positional list. Reading ``.get`` here crashed on every
+            # seeded document until this ran against a real database — which is
+            # why the unpackers exist and are used rather than assumed.
+            subject, subject_type, _predicate, obj, object_type, _confidence = _unpack_triple(item)
+            if _fits(subject, subject_type) and _fits(obj, object_type):
+                kept.append(item)
+        return kept
+
+    def _keep_properties(items: List[Any]) -> List[Any]:
+        kept = []
+        for item in items:
+            entity_name, entity_type = _unpack_property(item)[:2]
+            if _fits(entity_name, entity_type):
+                kept.append(item)
+        return kept
+
+    declared_entities = _keep_declarations(declared_entities)
+    triples = _keep_triples(triples)
+    property_facts = _keep_properties(property_facts)
+
     entities_created = 0
     relationships_created = 0
+    mentioned: Dict[str, KBEntity] = {}
 
     # Entities the extractor declared outright (a heading "Country: Kenya", a
     # definition sentence, a table's name column) must exist even when no
@@ -3746,7 +3859,7 @@ def index_document(
         if not name or entity_type not in types:
             _record_unmapped(db, instance.id, "entity", str(name or ""), examples=[doc.title])
             continue
-        _resolve_entity(
+        mentioned[name] = _resolve_entity(
             db,
             instance,
             name,
@@ -3754,6 +3867,9 @@ def index_document(
             provenance={**provenance_base, "confidence": declaration.get("confidence")},
             confidence=float(declaration.get("confidence") or 0.7),
             actor=actor,
+            # A name found by the vocabulary scan is recorded as mentioned: it
+            # is how search finds the document, not a claim the document makes.
+            status="mentioned" if declaration.get("basis") == "gazetteer" else "proposed",
         )
         entities_created += 1
 
@@ -3791,6 +3907,8 @@ def index_document(
         if _upsert_relationship(db, instance, subject, predicate, object_entity, provenance_base, confidence, doc):
             relationships_created += 1
         entities_created += 1
+        mentioned[subject.name] = subject
+        mentioned[object_name] = object_entity
 
     for fact in property_facts:
         entity_name, entity_type, prop_name, value, datatype, fact_date, confidence = _unpack_property(fact)
@@ -3799,7 +3917,14 @@ def index_document(
             continue
         props = _type_properties(document, entity_type)
         if prop_name not in props:
-            _record_unmapped(db, instance.id, "property", prop_name, examples=[doc.title])
+            _record_unmapped(
+                db,
+                instance.id,
+                "property",
+                prop_name,
+                examples=[doc.title],
+                entity_type=entity_type,
+            )
             continue
         entity = _resolve_entity(
             db,
@@ -3821,6 +3946,9 @@ def index_document(
             source=provenance_base,
             confidence=float(confidence or 0.8),
         )
+        mentioned[entity_name] = entity
+
+    _record_mentions(db, instance, doc, mentioned)
 
     doc.crawl_metadata = {**(doc.crawl_metadata or {}), "indexed": True}
     doc.extraction_state = "extracted" if extraction else doc.extraction_state
@@ -3831,7 +3959,15 @@ def index_document(
         actor=actor,
         target_type="document",
         target_id=doc.id,
-        detail={"entities": entities_created, "relationships": relationships_created},
+        detail={
+            "entities": entities_created,
+            "relationships": relationships_created,
+            "withheld": {
+                "entities": declared_before[0] - len(declared_entities),
+                "triples": declared_before[1] - len(triples),
+                "properties": declared_before[2] - len(property_facts),
+            },
+        },
     )
     db.commit()
     return {
@@ -3840,6 +3976,74 @@ def index_document(
         "entities": entities_created,
         "relationships": relationships_created,
     }
+
+
+def _word_boundary_pattern(name: str) -> "re.Pattern[str]":
+    """A pattern that matches a name as words, not as a substring.
+
+    ``ILIKE '%US%'`` matched "because". A name is a sequence of tokens, so the
+    boundary is on the outside of the whole phrase and flexible whitespace is
+    allowed inside it.
+    """
+    parts = [re.escape(part) for part in (name or "").split() if part]
+    if not parts:
+        return re.compile(r"(?!x)x")  # matches nothing
+    body = r"\s+".join(parts)
+    return re.compile(rf"(?<![\w]){body}(?![\w])", re.IGNORECASE | re.UNICODE)
+
+
+def _record_mentions(
+    db: Session,
+    instance: KBInstance,
+    doc: KBRegistryDocument,
+    entities: Dict[str, KBEntity],
+) -> None:
+    """Record where each resolved entity is actually named in this document.
+
+    A mention is evidence a card can count on, unlike a substring search at
+    suggestion time: it is computed here, once, against the text extraction
+    actually read. Existing rows for this document are replaced so a
+    re-indexing cannot inflate the count.
+    """
+    from app.models.sql.kb import KBChunk, KBEntityMention
+
+    if not entities:
+        return
+    text = doc.content_text or doc.snippet or ""
+    db.query(KBEntityMention).filter(
+        KBEntityMention.instance_id == instance.id,
+        KBEntityMention.document_id == doc.id,
+    ).delete(synchronize_session=False)
+
+    chunk_rows = (
+        db.query(KBChunk.id, KBChunk.content)
+        .filter(KBChunk.instance_id == instance.id, KBChunk.document_id == doc.id)
+        .all()
+    )
+
+    for entity in entities.values():
+        pattern = _word_boundary_pattern(entity.name)
+        matches = list(pattern.finditer(text[:400_000])) if text else []
+        if not matches:
+            continue
+        first = matches[0]
+        snippet = text[max(0, first.start() - 40) : first.end() + 40].strip()
+        chunk_id = None
+        for chunk_id_value, content in chunk_rows:
+            if content and pattern.search(content):
+                chunk_id = chunk_id_value
+                break
+        db.add(
+            KBEntityMention(
+                instance_id=instance.id,
+                entity_id=entity.id,
+                document_id=doc.id,
+                chunk_id=chunk_id,
+                occurrence=len(matches),
+                snippet=snippet[:500],
+            )
+        )
+    db.flush()
 
 
 def _unpack_triple(triple: Any) -> Tuple[Any, ...]:
@@ -3885,6 +4089,7 @@ def _resolve_entity(
     provenance: Dict[str, Any],
     confidence: float,
     actor: str,
+    status: str = "proposed",
 ) -> KBEntity:
     name = (name or "").strip()
     target = _normalise(name)
@@ -3897,8 +4102,18 @@ def _resolve_entity(
     exact = next((c for c in candidates if _normalise(c.name) == target), None)
     if exact is not None:
         _merge_provenance(db, instance, exact, provenance, confidence, actor)
+        # An assertion outranks a mention: a node first seen only as a name in
+        # a document becomes a real entity the moment something is asserted
+        # about it.
+        if status == "proposed" and exact.status == "mentioned":
+            exact.status = "proposed"
         return exact
 
+    # A declared alias is an identity, and merging on it is safe. String
+    # similarity is not: at 0.9 it merged "UN's work" into "EU's work",
+    # "UN personnel" into "UNHCR personnel" and "18. If the ad hoc SRM" into
+    # "If the ad hoc SRM". Those are *proposals* for a curator, and the merge
+    # queue exists precisely for them, so nothing here auto-merges on similarity.
     best: Optional[KBEntity] = None
     best_ratio = 0.0
     for candidate in candidates:
@@ -3907,18 +4122,20 @@ def _resolve_entity(
             best_ratio = ratio
             best = candidate
 
-    if best is not None and best_ratio >= 0.9:
-        _merge_provenance(db, instance, best, provenance, confidence, actor)
+    aliases = [c for c in candidates if target in _declared_aliases(c)]
+    if aliases:
+        target_entity = min(aliases, key=lambda c: len(c.name))
+        _merge_provenance(db, instance, target_entity, provenance, confidence, actor)
         _audit(
             db,
             instance.id,
             "entity_merged",
             actor=actor,
             target_type="entity",
-            target_id=best.id,
-            detail={"alias": name, "ratio": round(best_ratio, 3), "automatic": True},
+            target_id=target_entity.id,
+            detail={"alias": name, "matched": target_entity.name, "basis": "declared alias"},
         )
-        return best
+        return target_entity
 
     entity = KBEntity(
         instance_id=instance.id,
@@ -3931,12 +4148,21 @@ def _resolve_entity(
             "orphaned_documents": [],
         },
         confidence=confidence,
+        status=status,
         low_confidence_merge=bool(best is not None and best_ratio >= 0.75),
     )
     db.add(entity)
     db.flush()
 
-    if best is not None and best_ratio >= 0.75:
+    # Similarity alone proposed "UN's work" → "EU's work": two strings can be
+    # close and name different things. Require a shared substantive token or a
+    # prefix relationship before spending a curator's attention on it.
+    if (
+        status == "proposed"
+        and best is not None
+        and best_ratio >= 0.85
+        and _names_related(name, best.name)
+    ):
         pending_merges = (
             db.query(KBSuggestion)
             .filter(
@@ -3985,6 +4211,31 @@ def _resolve_entity(
         detail={"name": name, "type": entity_type, "confidence": confidence},
     )
     return entity
+
+
+def _names_related(left: str, right: str) -> bool:
+    """Whether two similar strings plausibly name the same thing.
+
+    A merge proposal is cheap to make and expensive to read, and the queue
+    filled with pairs that only shared an apostrophe or a suffix. Two names are
+    related when one contains the other or they share a token of three or more
+    characters.
+    """
+    a, b = _normalise(left), _normalise(right)
+    if not a or not b:
+        return False
+    if a in b or b in a:
+        return True
+    return bool({t for t in a.split() if len(t) >= 3} & {t for t in b.split() if len(t) >= 3})
+
+
+def _declared_aliases(entity: KBEntity) -> set:
+    """Normalised strings an entity has been declared to also be called."""
+    prov = entity.provenance or {}
+    raw = prov.get("aliases") or []
+    if isinstance(raw, str):
+        raw = [raw]
+    return {_normalise(value) for value in raw if value} | {_normalise(entity.name)}
 
 
 def _merge_provenance(
@@ -4162,6 +4413,7 @@ def _record_unmapped(
     *,
     examples: Optional[List[str]] = None,
     increment: int = 1,
+    entity_type: Optional[str] = None,
 ) -> None:
     label = (label or "").strip()
     if not label:
@@ -4181,6 +4433,7 @@ def _record_unmapped(
                 instance_id=instance_id,
                 kind=kind,
                 label=label,
+                entity_type=entity_type,
                 occurrences=increment,
                 examples=examples or [],
                 last_seen_at=now(),
@@ -4188,6 +4441,8 @@ def _record_unmapped(
         )
     else:
         row.occurrences = (row.occurrences or 0) + increment
+        if entity_type and not row.entity_type:
+            row.entity_type = entity_type
         merged = list(dict.fromkeys(list(row.examples or []) + (examples or [])))[:20]
         row.examples = merged
         row.last_seen_at = now()
@@ -4679,7 +4934,12 @@ def list_suggestions(
         query = query.filter(KBSuggestion.status == status)
     if suggestion_type:
         query = query.filter(KBSuggestion.suggestion_type == suggestion_type)
-    rows = query.order_by(KBSuggestion.created_at.desc()).all()
+    # Strongest first. A queue ordered by creation time buries the best
+    # proposal under whatever ran last, and confidence is now an evidence score,
+    # so it is the order a curator wants to work in.
+    rows = query.order_by(
+        KBSuggestion.confidence.desc(), KBSuggestion.created_at.desc()
+    ).all()
     instance = db.get(KBInstance, instance_id)
     out = []
     for row in rows:
@@ -4693,30 +4953,115 @@ def list_suggestions(
 
 
 def _evidence_document_ids(db: Session, instance_id: str, entity: KBEntity) -> List[str]:
-    """Documents that support an entity: graph provenance plus textual mentions.
+    """Documents that genuinely support an entity.
 
-    Provenance alone under-counts: an entity extracted from one document is often
-    named in others that did not yield a triple. Counting mentions is a better
-    coverage signal for suggestion confidence, and it is what a curator would do
-    by searching the registry for the entity name.
+    This used to search the registry with ``content_text ILIKE '%name%'``. For
+    a short or generic name that matches most of the corpus, so the count
+    saturated and every such entity scored as maximally supported — which is how
+    a date and a person became 0.97-confidence card proposals.
+
+    Evidence is now what the pipeline actually recorded: the documents
+    extraction ran over (``provenance``) plus verified mentions on word
+    boundaries. A name that appears only as a substring of unrelated words is not
+    support.
     """
-    ids = list(_docs_for_entity(db, instance_id, entity))
-    mentions = (
-        db.query(KBRegistryDocument.id)
-        .filter(
-            KBRegistryDocument.instance_id == instance_id,
-            KBRegistryDocument.status.in_(["validated", "ingested"]),
-            KBRegistryDocument.content_text.ilike(f"%{entity.name}%"),
+    from app.services.kb import eligibility
+
+    return eligibility.supporting_documents(db, instance_id, entity)
+
+
+def promote_corroborated_mentions(
+    db: Session,
+    instance: KBInstance,
+    *,
+    actor: str = ACTOR_DEFAULT,
+    min_documents: int = 5,
+) -> Dict[str, Any]:
+    """Turn a well-attested name into an assertion.
+
+    The ``mentioned`` tier exists so that a name seen once is not treated as a
+    fact. But a name that hundreds of documents independently use *is* a fact
+    about the corpus: Kenya is a country this knowledge base is about, and saying
+    so is not a guess.
+
+    Promotion is the honest bridge between the two tiers, and it is deliberately
+    narrow:
+
+    * the name must already have passed type validation, so nothing that cannot
+      be a thing of its type is promoted;
+    * it must appear on word boundaries in ``min_documents`` distinct documents,
+      not as a substring;
+    * the promotion is audited with the count, and the basis is recorded on the
+      entity, so a reader can tell an asserted-but-uncorroborated node from a
+      corroborated one.
+
+    What it does not do is invent a property or a relationship. A promoted entity
+    carries mentions, not facts, and the card that may follow is written from the
+    passages that mention it.
+    """
+    from app.models.sql.kb import KBEntityMention
+
+    rows = (
+        db.query(
+            KBEntity.id,
+            KBEntity.name,
+            KBEntity.entity_type,
+            func.count(func.distinct(KBEntityMention.document_id)).label("documents"),
         )
+        .join(KBEntityMention, KBEntityMention.entity_id == KBEntity.id)
+        .filter(
+            KBEntity.instance_id == instance.id,
+            KBEntity.status == "mentioned",
+            KBEntityMention.instance_id == instance.id,
+        )
+        .group_by(KBEntity.id, KBEntity.name, KBEntity.entity_type)
+        .having(func.count(func.distinct(KBEntityMention.document_id)) >= min_documents)
         .all()
     )
-    for (doc_id,) in mentions:
-        if doc_id not in ids:
-            ids.append(doc_id)
-    return ids
+
+    promoted = []
+    for entity_id, name, entity_type, documents in rows:
+        entity = db.get(KBEntity, entity_id)
+        if entity is None:
+            continue
+        entity.status = "proposed"
+        provenance = dict(entity.provenance or {})
+        provenance["promotion"] = {
+            "basis": "corroborated mentions",
+            "documents": int(documents),
+            "actor": actor,
+        }
+        entity.provenance = provenance
+        promoted.append({"name": name, "entity_type": entity_type, "documents": int(documents)})
+
+    if promoted:
+        _audit(
+            db,
+            instance.id,
+            "mentions_promoted",
+            actor=actor,
+            target_type="instance",
+            target_id=instance.id,
+            detail={"count": len(promoted), "min_documents": min_documents},
+        )
+    db.commit()
+    return {"promoted": len(promoted), "entities": promoted[:50]}
 
 
-def generate_suggestions(db: Session, instance: KBInstance, *, actor: str = ACTOR_DEFAULT) -> List[Dict[str, Any]]:
+def generate_suggestions(
+    db: Session,
+    instance: KBInstance,
+    *,
+    actor: str = ACTOR_DEFAULT,
+    enforce_eligibility: bool = True,
+) -> List[Dict[str, Any]]:
+    """Propose reviewable actions: new cards, updates, merges, refinements.
+
+    ``enforce_eligibility`` is the admission gate. It is off only for the demo
+    fixture, whose facts are authored rather than extracted and whose documents
+    are a handful of seeded pages — a corpus that a real evidence threshold
+    would rightly refuse.
+    """
     created: List[Dict[str, Any]] = []
 
     templates_by_type: Dict[str, KBCardTemplate] = {}
@@ -4734,45 +5079,78 @@ def generate_suggestions(db: Session, instance: KBInstance, *, actor: str = ACTO
         if page.entity_id
     }
 
-    entities = db.query(KBEntity).filter(KBEntity.instance_id == instance.id).all()
+    # Asserted nodes only: a name found by the vocabulary scan is not a claim
+    # the corpus makes, so it cannot carry a card about itself.
+    entities = (
+        db.query(KBEntity)
+        .filter(
+            KBEntity.instance_id == instance.id,
+            KBEntity.status.notin_(("rejected", "mentioned")),
+        )
+        .all()
+    )
+    from app.services.kb import eligibility, entity_validation
+
+    # Loaded once for the whole pass. The ontology does not change while a
+    # suggestion run is in flight, and re-reading it per entity — then again per
+    # template contract — made a pass over hundreds of nodes thousands of
+    # identical reads.
+    ontology = ontology_document(db, instance.id)
+    concepts = entity_validation.concepts_by_type(ontology)
+
+    skipped: Dict[str, int] = {}
     for entity in entities:
         template = templates_by_type.get(entity.entity_type)
         if template is None:
             continue
-        docs = _evidence_document_ids(db, instance.id, entity)
-        relationships = (
-            db.query(KBRelationship)
-            .filter(
-                KBRelationship.instance_id == instance.id,
-                or_(
-                    KBRelationship.subject_id == entity.id,
-                    KBRelationship.object_id == entity.id,
-                ),
-            )
-            .count()
-        )
 
         page = pages_by_entity.get(entity.id)
         if page is None:
             if _has_open_suggestion(db, instance.id, "new_card", entity.id):
                 continue
-            confidence = min(0.97, 0.72 + 0.04 * len(docs) + 0.02 * min(relationships, 5))
+            # The admission gate. A node can exist in the graph on the strength
+            # of one mention; a card is a claim that the corpus has something to
+            # say about a concept, and that needs a name that fits its type and
+            # facts from more than one document.
+            admission = eligibility.evaluate(
+                db,
+                instance.id,
+                entity,
+                template,
+                ontology=ontology,
+                concepts=concepts,
+            )
+            if enforce_eligibility and not admission.ok:
+                # Counted, not recorded row by row. The summary audit below says
+                # why the queue is empty; one row per withheld entity added 1,600
+                # rows to an audit table that is meant to be read.
+                reason = admission.reasons[0] if admission.reasons else "insufficient evidence"
+                skipped[reason] = skipped.get(reason, 0) + 1
+                continue
+            # The evidence list is needed only for a suggestion that is actually
+            # created, so it is read here rather than for every candidate.
+            docs = _evidence_document_ids(db, instance.id, entity)
+            confidence = eligibility.suggestion_confidence(admission.signals)
             suggestion = KBSuggestion(
                 instance_id=instance.id,
                 suggestion_type="new_card",
                 entity_type=entity.entity_type,
                 title=f"Create {template.card_code} card for {entity.name}",
                 summary=(
-                    f"{entity.name} is a {entity.entity_type} mentioned in {len(docs)} "
-                    f"document(s) with {relationships} graph relationship(s), and has no card."
+                    f"{entity.name} is a {entity.entity_type} supported by "
+                    f"{admission.signals.get('documents', len(docs))} document(s), "
+                    f"{admission.signals.get('properties', 0)} propert(ies) and "
+                    f"{admission.signals.get('relationships', 0)} "
+                    "relationship(s), and has no card."
                 ),
-                justification="Recurring entity with no card.",
+                justification="Entity clears the evidence gate and has no card.",
                 confidence=round(confidence, 3),
                 payload={
                     "entity_id": entity.id,
                     "entity_name": entity.name,
                     "template_id": template.id,
                     "card_code": template.card_code,
+                    "signals": admission.signals,
                 },
                 evidence=[{"document_id": d} for d in docs],
                 template_id=template.id,
@@ -4790,6 +5168,7 @@ def generate_suggestions(db: Session, instance: KBInstance, *, actor: str = ACTO
                 detail={"type": "new_card", "confidence": suggestion.confidence},
             )
         else:
+            docs = _evidence_document_ids(db, instance.id, entity)
             newest_doc = docs[-1] if docs else None
             if newest_doc and newest_doc not in (page.source_document_ids or []) and not _has_open_suggestion(
                 db, instance.id, "card_update", entity.id
@@ -4814,7 +5193,21 @@ def generate_suggestions(db: Session, instance: KBInstance, *, actor: str = ACTO
                 db.add(suggestion)
                 created.append({"type": "card_update", "title": suggestion.title, "confidence": 0.82})
 
+    if skipped:
+        # One audit row, not one per entity: the reason a queue is empty is
+        # worth recording, but a thousand identical rows are not.
+        _audit(
+            db,
+            instance.id,
+            "suggestions_withheld_summary",
+            actor=actor,
+            target_type="instance",
+            target_id=instance.id,
+            detail={"reasons": skipped},
+        )
+
     # Ontology refinements from recurring unmapped signals.
+    ontology_types = _ontology_types(ontology_document(db, instance.id))
     signals = (
         db.query(KBUnmappedSignal)
         .filter(
@@ -4847,9 +5240,16 @@ def generate_suggestions(db: Session, instance: KBInstance, *, actor: str = ACTO
                 "description": f"Proposed from {signal.occurrences} unmapped extractions.",
             }
         else:
+            # A column read under a concrete type is evidence for that type's
+            # schema. Without a type the label is a word in prose, and adding
+            # it to the abstract root produced proposals like "Attach
+            # 'Reviewer Comments' to every Entity", which nobody can judge.
+            target_type = signal.entity_type
+            if target_type not in ontology_types:
+                continue
             patch = {
                 "op": "add_property",
-                "entity_type": "Entity",
+                "entity_type": target_type,
                 "name": signal.label,
                 "label": signal.label,
                 "datatype": "string",
@@ -4877,12 +5277,28 @@ def generate_suggestions(db: Session, instance: KBInstance, *, actor: str = ACTO
 
 
 def _has_open_suggestion(
-    db: Session, instance_id: str, suggestion_type: str, entity_id: Optional[str], key: Optional[str] = None
+    db: Session,
+    instance_id: str,
+    suggestion_type: str,
+    entity_id: Optional[str],
+    key: Optional[str] = None,
+    *,
+    respect_dismissal: bool = True,
 ) -> bool:
+    """Whether this proposal is already queued, or was already turned down.
+
+    A dismissal is a decision, and re-proposing the same card on the next run
+    made the queue re-litigate it every time — a curator dismissed 21 cards and
+    had them proposed again. ``dismissed`` therefore counts as "answered" unless
+    the caller explicitly asks to ignore it (a manual re-run may want to).
+    """
+    statuses = ["pending", "approved", "auto_accepted"]
+    if respect_dismissal:
+        statuses.append("dismissed")
     query = db.query(KBSuggestion).filter(
         KBSuggestion.instance_id == instance_id,
         KBSuggestion.suggestion_type == suggestion_type,
-        KBSuggestion.status.in_(["pending", "approved", "auto_accepted"]),
+        KBSuggestion.status.in_(statuses),
     )
     if entity_id:
         query = query.filter(KBSuggestion.entity_id == entity_id)
@@ -4934,6 +5350,17 @@ def resolve_suggestion(
 
 
 def auto_accept(db: Session, instance: KBInstance, *, actor: str = "auto-accept") -> Dict[str, Any]:
+    """Apply the suggestions that are safe to apply without a curator.
+
+    Creating a card is not one of them. A new card asserts that a concept exists
+    and that the corpus has something to say about it; only a person can weigh
+    that, and auto-accepting it put 59 unreviewed cards into a knowledge base.
+    Updating an existing card from new evidence is different: the card, its
+    subject and the curator's approval of it already exist.
+
+    ``new_card`` suggestions stay available to the queue with their confidence,
+    which is now an evidence score rather than a mention count.
+    """
     threshold = instance.auto_accept_threshold or 0.9
     pending = (
         db.query(KBSuggestion)
@@ -4941,7 +5368,7 @@ def auto_accept(db: Session, instance: KBInstance, *, actor: str = "auto-accept"
             KBSuggestion.instance_id == instance.id,
             KBSuggestion.status == "pending",
             KBSuggestion.confidence >= threshold,
-            KBSuggestion.suggestion_type.in_(["new_card", "card_update"]),
+            KBSuggestion.suggestion_type.in_(["card_update"]),
         )
         .all()
     )
@@ -6385,6 +6812,265 @@ def cards_needing_refresh_endpoint_payload(
     }
 
 
+# ----------------------------------------------------------------------
+# Card lifecycle: delete, bulk delete, regenerate everything
+# ----------------------------------------------------------------------
+def _deleted_card_note(db: Session, instance_id: str, page: KBWikiPage, *, actor: str, remember: bool) -> None:
+    """Record that this card was deleted, and keep it from being re-proposed.
+
+    A card is derived from the graph, so the suggestion engine would recreate a
+    deleted one on its next run. A deletion is a curator's decision, and the
+    engine already treats a dismissals as an answer; recording deletion as a
+    dismissal is what makes the decision stick. ``remember=False`` is for a
+    deliberate clean-out, where the point is to start from nothing.
+    """
+    if not remember or not page.entity_id:
+        return
+    entity = db.get(KBEntity, page.entity_id)
+    exists = (
+        db.query(KBSuggestion)
+        .filter(
+            KBSuggestion.instance_id == instance_id,
+            KBSuggestion.suggestion_type == "new_card",
+            KBSuggestion.entity_id == page.entity_id,
+            KBSuggestion.status.in_(["pending", "approved", "auto_accepted", "dismissed"]),
+        )
+        .first()
+    )
+    if exists is not None:
+        exists.status = "dismissed"
+        exists.resolved_at = now()
+        exists.resolved_by = actor
+        exists.resolution_reason = "card deleted by a curator"
+        return
+    db.add(
+        KBSuggestion(
+            instance_id=instance_id,
+            suggestion_type="new_card",
+            entity_type=page.entity_type,
+            title=f"Create {page.card_code or 'card'} for {entity.name if entity else 'entity'}",
+            summary="Withheld: the card built from this entity was deleted by a curator.",
+            justification="A deleted card is not proposed again.",
+            confidence=0.0,
+            status="dismissed",
+            auto_accepted=False,
+            resolved_at=now(),
+            resolved_by=actor,
+            resolution_reason="card deleted by a curator",
+            payload={"entity_id": page.entity_id, "withheld": True},
+            entity_id=page.entity_id,
+            template_id=page.template_id,
+        )
+    )
+
+
+def delete_page(
+    db: Session,
+    instance: KBInstance,
+    page_id: str,
+    *,
+    actor: str = ACTOR_DEFAULT,
+    remember: bool = True,
+    reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Delete one card, keeping the record that it existed.
+
+    The entity, its facts and its sources are untouched: a card is a view built
+    from the graph, and deleting the view must not delete the knowledge. Comments,
+    revisions, freshness marks and embeddings go with it through their foreign
+    keys. The audit event carries the card's identity and content size so the
+    deletion is answerable later without the row.
+    """
+    row = db.get(KBWikiPage, page_id)
+    if row is None or row.instance_id != instance.id:
+        raise KeyError("Page not found")
+
+    detail = {
+        "title": row.title,
+        "card_code": row.card_code,
+        "entity_type": row.entity_type,
+        "entity_id": row.entity_id,
+        "status": row.status,
+        "sections": len(row.sections or {}),
+        "source_documents": len(row.source_document_ids or []),
+        "reason": reason,
+    }
+    _deleted_card_note(db, instance.id, row, actor=actor, remember=remember)
+    page_id_value, title = row.id, row.title
+    db.delete(row)
+    db.flush()
+    _audit(
+        db,
+        instance.id,
+        "card_deleted",
+        actor=actor,
+        target_type="page",
+        target_id=page_id_value,
+        detail=detail,
+    )
+    db.commit()
+    return {"deleted": True, "page_id": page_id_value, "title": title}
+
+
+def delete_pages(
+    db: Session,
+    instance: KBInstance,
+    page_ids: Sequence[str],
+    *,
+    actor: str = ACTOR_DEFAULT,
+    remember: bool = True,
+    reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Delete a set of cards in one transaction.
+
+    Bulk cleanup is the operation a curator needs after a corpus turns out to
+    have produced the wrong cards, and doing it one request at a time meant
+    both a slow UI and a half-cleaned knowledge base when one id was wrong. An
+    unknown id is reported, not fatal: the set is what the caller meant, and the
+    rest of it should still go.
+    """
+    wanted = [page_id for page_id in dict.fromkeys(page_ids or []) if page_id]
+    deleted: List[Dict[str, Any]] = []
+    missing: List[str] = []
+    for page_id in wanted:
+        row = db.get(KBWikiPage, page_id)
+        if row is None or row.instance_id != instance.id:
+            missing.append(page_id)
+            continue
+        _deleted_card_note(db, instance.id, row, actor=actor, remember=remember)
+        deleted.append(
+            {
+                "page_id": row.id,
+                "title": row.title,
+                "card_code": row.card_code,
+                "entity_type": row.entity_type,
+            }
+        )
+        db.delete(row)
+    db.flush()
+    _audit(
+        db,
+        instance.id,
+        "cards_deleted",
+        actor=actor,
+        target_type="instance",
+        target_id=instance.id,
+        detail={
+            "count": len(deleted),
+            "cards": deleted,
+            "missing": missing,
+            "reason": reason,
+        },
+    )
+    db.commit()
+    return {"deleted": len(deleted), "cards": deleted, "missing": missing}
+
+
+def regenerate_all_cards(
+    db: Session,
+    instance: KBInstance,
+    *,
+    actor: str = ACTOR_DEFAULT,
+    force: bool = False,
+    include_approved: bool = False,
+    on_progress: Optional[Callable[[str, int, int], None]] = None,
+) -> Dict[str, Any]:
+    """Rewrite every section of every card in one operation.
+
+    Regenerating one card leaves the other sixty inconsistent with the corpus
+    that has moved on, and doing it by hand is not a workflow. Cards are
+    processed one at a time and each reports its own section results, so one bad
+    card costs that card and not the run.
+
+    Approved cards are skipped unless ``include_approved`` — replacing the text
+    under an approval voids the approval, and that must be asked for explicitly.
+    Hand-edited sections are skipped inside each card unless ``force``.
+    """
+    rows = (
+        db.query(KBWikiPage.id, KBWikiPage.title, KBWikiPage.status)
+        .filter(KBWikiPage.instance_id == instance.id)
+        .order_by(KBWikiPage.entity_type.asc(), KBWikiPage.title.asc())
+        .all()
+    )
+    # Ids, not ORM instances. A run over a large corpus takes minutes, and a
+    # curator may delete a card while it runs; holding detached instances made
+    # the run write a revision for a page that no longer existed and abort with a
+    # foreign-key error on the *next* card, because the failed flush left the
+    # session in a rollback-only state. Looking each card up as it is reached
+    # makes "this card is gone" an ordinary outcome.
+    targets = [(row.id, row.title) for row in rows if include_approved or row.status != "approved"]
+    skipped_approved = len(rows) - len(targets)
+
+    results: List[Dict[str, Any]] = []
+    sections_total = 0
+    failures = 0
+    deleted = 0
+    for position, (page_id, title) in enumerate(targets, start=1):
+        if on_progress:
+            on_progress(f"Regenerating “{title}” ({position} of {len(targets)})", position, len(targets))
+        if db.get(KBWikiPage, page_id) is None:
+            deleted += 1
+            results.append({"page_id": page_id, "title": title, "status": "deleted"})
+            continue
+        try:
+            result = regenerate_page(db, instance, page_id, force=force, actor=actor)
+            sections = len(result.get("report") or [])
+            sections_total += sections
+            results.append(
+                {"page_id": page_id, "title": title, "status": "regenerated", "sections": sections}
+            )
+        except Exception as exc:  # one card must not stop the run
+            # A failed flush leaves the session unusable until it is rolled back;
+            # without this, the *next* card failed with PendingRollbackError and
+            # took the whole run with it.
+            db.rollback()
+            # The card may have been deleted between being reached and being
+            # written. A revision for a page that no longer exists is a foreign
+            # key violation, and that is a deletion, not a failure — the run was
+            # asked to rewrite a card that someone else removed.
+            if db.get(KBWikiPage, page_id) is None:
+                deleted += 1
+                results.append({"page_id": page_id, "title": title, "status": "deleted"})
+                continue
+            failures += 1
+            log.warning("Card %s could not be regenerated: %s: %s", page_id, type(exc).__name__, exc)
+            results.append(
+                {
+                    "page_id": page_id,
+                    "title": title,
+                    "status": "failed",
+                    "error": f"{type(exc).__name__}: {exc}"[:300],
+                }
+            )
+
+    _audit(
+        db,
+        instance.id,
+        "cards_regenerated_all",
+        actor=actor,
+        target_type="instance",
+        target_id=instance.id,
+        detail={
+            "cards": len(targets),
+            "sections": sections_total,
+            "failed": failures,
+            "deleted_during_run": deleted,
+            "skipped_approved": skipped_approved,
+            "forced": force,
+        },
+    )
+    db.commit()
+    return {
+        "cards": len(targets),
+        "regenerated": len(targets) - failures - deleted,
+        "failed": failures,
+        "deleted": deleted,
+        "skipped_approved": skipped_approved,
+        "sections": sections_total,
+        "results": results,
+    }
+
+
 def edit_page_section(
     db: Session, instance: KBInstance, page_id: str, section_key: str, content: str, *, actor: str
 ) -> Dict[str, Any]:
@@ -6629,13 +7315,64 @@ def list_entity_records(
     }
 
 
-def graph_view(db: Session, instance_id: str, *, limit: int = 200) -> Dict[str, Any]:
+def restore_entity(
+    db: Session, instance: KBInstance, entity_id: str, *, actor: str = ACTOR_DEFAULT
+) -> Dict[str, Any]:
+    """Undo a rejection.
+
+    Rejection is a heuristic's judgement about a name, and a heuristic is
+    sometimes wrong. A curator who disagrees must be able to put the node back
+    without editing the database, so the fact that it was once rejected stays in
+    its provenance and the decision is answerable either way.
+    """
+    entity = db.get(KBEntity, entity_id)
+    if entity is None or entity.instance_id != instance.id:
+        raise KeyError("Entity not found")
+    if entity.status != "rejected":
+        return entity.as_dict()
+    entity.status = "proposed"
+    provenance = dict(entity.provenance or {})
+    rejection = provenance.pop("rejection", None)
+    if rejection:
+        restores = list(provenance.get("restorations") or [])
+        restores.append({**rejection, "restored_by": actor, "restored_at": iso(now())})
+        provenance["restorations"] = restores
+        provenance["aliases"] = sorted(
+            set(provenance.get("aliases") or []) | {entity.name}
+        )
+    entity.provenance = provenance
+    _audit(
+        db,
+        instance.id,
+        "entity_restored",
+        actor=actor,
+        target_type="entity",
+        target_id=entity.id,
+        detail={"name": entity.name, "type": entity.entity_type},
+    )
+    db.commit()
+    db.refresh(entity)
+    return entity.as_dict()
+
+
+def graph_view(
+    db: Session,
+    instance_id: str,
+    *,
+    limit: int = 200,
+    include_rejected: bool = False,
+    status: Optional[str] = None,
+) -> Dict[str, Any]:
+    # A rejected node is one a curator (or the type check) has decided is not a
+    # thing of this corpus. It stays in the table so the decision is auditable,
+    # but the graph a reader sees is the accepted one.
+    query = db.query(KBEntity).filter(KBEntity.instance_id == instance_id)
+    if status:
+        query = query.filter(KBEntity.status == status)
+    elif not include_rejected:
+        query = query.filter(KBEntity.status.notin_(("rejected", "mentioned")))
     entities = (
-        db.query(KBEntity)
-        .filter(KBEntity.instance_id == instance_id)
-        .order_by(KBEntity.entity_type, KBEntity.name)
-        .limit(limit)
-        .all()
+        query.order_by(KBEntity.entity_type, KBEntity.name).limit(limit).all()
     )
     ids = {e.id for e in entities}
     relationships = [
@@ -6847,6 +7584,17 @@ def metrics(db: Session, instance_id: str) -> Dict[str, Any]:
             "reverted_merges": merge_reverts,
             "precision": round(1 - (merge_reverts / merges), 3) if merges else 1.0,
             "low_confidence_nodes": low_confidence,
+            # The three tiers, stated separately. A node total alone let a graph
+            # of names-read-in-passing look like a graph of assertions.
+            "asserted": db.query(KBEntity)
+            .filter(KBEntity.instance_id == instance_id, KBEntity.status == "proposed")
+            .count(),
+            "mentioned": db.query(KBEntity)
+            .filter(KBEntity.instance_id == instance_id, KBEntity.status == "mentioned")
+            .count(),
+            "rejected": db.query(KBEntity)
+            .filter(KBEntity.instance_id == instance_id, KBEntity.status == "rejected")
+            .count(),
         },
         "ontology": {
             "entity_types": population["summary"]["entity_types"],

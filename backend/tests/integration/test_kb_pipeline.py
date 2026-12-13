@@ -129,7 +129,16 @@ ECHO funds the Kenya operation.
             .all()
         )
         assert entities, "a real document must create graph entities"
-        assert relationships, "a known relationship verb must create an edge"
+        # No prose relationship is expected here, and that is the policy rather
+        # than a regression: a "X verb Y" pattern cannot tell a statement from a
+        # sentence fragment (measured: 139 edges, about four true), so it is off
+        # unless KB_EXTRACTION_PROSE_RELATIONS is set. The structured passes,
+        # which this fixture exercises through its headings and tables, produce
+        # entities and properties. The opt-in path has its own test in
+        # tests/unit/test_kb_extraction.py.
+        assert relationships == [], [
+            (r.predicate, r.subject_id, r.object_id) for r in relationships
+        ]
 
         names = {e.name for e in entities}
         assert "Kenya" in names, names
@@ -141,10 +150,6 @@ ECHO funds the Kenya operation.
         assert kakuma.entity_type == "Settlement"
         assert kakuma.properties.get("populationFigure"), kakuma.properties
 
-        # A known relationship verb produces a typed edge.
-        assert any(r.predicate == "funds" for r in relationships), [
-            r.predicate for r in relationships
-        ]
 
 
 def test_reextraction_is_versioned_and_idempotent(instance_env):

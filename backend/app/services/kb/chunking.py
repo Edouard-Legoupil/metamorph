@@ -182,6 +182,11 @@ def _blocks(text: str) -> List[str]:
     return blocks
 
 
+# Below this, a piece produced by splitting an oversized block is a fragment
+# rather than content.
+_SPLIT_SLIVER_CHARS = 80
+
+
 def _split_oversize(block: str, max_tokens: int) -> List[str]:
     """Split one block into pieces under the budget, preferring sentence ends."""
     if count_tokens(block) <= max_tokens:
@@ -217,7 +222,19 @@ def _split_oversize(block: str, max_tokens: int) -> List[str]:
                 current = candidate
         if current:
             out.append(" ".join(current))
-    return [p for p in out if p.strip()]
+
+    # A split can end on a tail too short to stand alone — "2025-12-31)" out of
+    # a bullet the budget cut through. It is not a fact, and a chunk made of it
+    # is noise in the index, so a sliver rides with the piece before it. The
+    # piece becomes slightly larger than the budget, which costs nothing: the
+    # budget is a retrieval granularity, not a model limit.
+    merged: List[str] = []
+    for piece in (p for p in out if p.strip()):
+        if merged and len(piece.strip()) < _SPLIT_SLIVER_CHARS:
+            merged[-1] = f"{merged[-1]} {piece.strip()}"
+        else:
+            merged.append(piece)
+    return merged
 
 
 def _sections(text: str) -> List[List[str]]:
@@ -239,6 +256,18 @@ def _sections(text: str) -> List[List[str]]:
     if current:
         sections.append(current)
     return sections
+
+
+def _heading_only(text: str) -> bool:
+    """Whether a block carries nothing but its heading line(s).
+
+    Such a block must never become a chunk on its own: it would be embedded as a
+    document that says "### document-link (18)" and returned by search with no
+    content behind it. Structured XML exposed this — every repeated group opens
+    with a heading, so a record file produced a thousand heading-only chunks.
+    """
+    lines = [line for line in (text or "").splitlines() if line.strip()]
+    return bool(lines) and all(_HEADING_LINE.match(line) for line in lines)
 
 
 def chunk_text(
@@ -299,6 +328,13 @@ def chunk_text(
             for part in _split_oversize(block, max_tokens):
                 candidate = f"{current}\n\n{part}"
                 if count_tokens(candidate) > max_tokens:
+                    if _heading_only(current):
+                        # Put the heading at the top of its first block rather
+                        # than flushing it alone. Slightly over budget is the
+                        # better trade: a heading with no text is not a section.
+                        current = candidate
+                        merged_here = merged_here or short
+                        continue
                     pieces.append(current)
                     absorbed_sliver[len(pieces) - 1] = merged_here
                     current = part

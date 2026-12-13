@@ -153,3 +153,24 @@ def test_a_misparsed_footnote_does_not_delete_the_document():
     specs = chunking.chunk_text(text)
     assert specs, "the document must not disappear"
     assert sum(len(spec.text) for spec in specs) > 0
+
+
+def test_a_heading_is_never_its_own_chunk():
+    """A chunk that says only "### document-link (18)" is noise.
+
+    Structured XML made this visible: every repeated group opens with a heading,
+    so one 7.7 MB IATI file produced 1,183 chunks under 50 tokens, most of them a
+    bare heading. The heading now rides with the block it introduces.
+    """
+    body = "\n".join(f"- item {n}" for n in range(400))
+    text = f"### budget-line (400)\n\n{body}"
+    specs = chunking.chunk_text(text, max_tokens=120, min_tokens=10)
+    assert specs
+    assert all(spec.text.strip() != "### budget-line (400)" for spec in specs)
+    assert specs[0].text.startswith("### budget-line (400)")
+
+
+def test_a_heading_with_no_body_is_still_kept():
+    """A document whose last section is only a heading loses nothing."""
+    specs = chunking.chunk_text("## Results\n", max_tokens=120)
+    assert [spec.text for spec in specs] == ["## Results"]

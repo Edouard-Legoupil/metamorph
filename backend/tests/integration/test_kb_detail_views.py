@@ -224,7 +224,34 @@ def test_suggestion_reasoning_explains_evidence_and_consequence(instance_env):
     from app.services.kb import service
 
     with instance_session(instance.id) as (local, db):
-        _seed_evidence(db, local)
+        _site, upload, _web_doc, _upload_doc = _seed_evidence(db, local)
+
+        # A second, independent document about Kenya. The eligibility gate
+        # requires facts from two distinct sources, and rightly: one document
+        # establishes that a document mentioned something, not that the corpus
+        # has anything to say about it. Seeding one source and expecting a
+        # suggestion would be testing the gate as if it did not exist.
+        second = service.upsert_candidate(
+            db,
+            local,
+            upload,
+            {
+                "title": "Kenya operations note",
+                "canonical_url": "upload:field-dumps/kenya-note.docx",
+                "content_type": "text/plain",
+                "content_text": (
+                    "## Country: Kenya\n\n"
+                    "Kenya hosts refugee settlements in Turkana County.\n\n"
+                    "| Name | ISO3 |\n|---|---|\n| Kenya | KEN |\n"
+                ),
+                "status": "ingested",
+            },
+            actor="test",
+        )
+        service.extract_document_record(db, local, second, actor="test")
+        service.index_document(db, local, second, actor="test")
+        db.commit()
+
         service.generate_suggestions(db, local, actor="test")
         suggestions = service.list_suggestions(db, local.id)
 
