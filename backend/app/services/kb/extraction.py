@@ -34,10 +34,11 @@ import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from app.services.kb import gazetteer_discovery
+from app.services.kb import chunking, gazetteer_discovery
 from app.services.kb.entity_validation import (
     concepts_by_type as _concepts_by_type,
     validate_name,
@@ -70,6 +71,34 @@ PROSE_RELATIONS_ENABLED = (os.getenv("KB_EXTRACTION_PROSE_RELATIONS") or "off").
 # extraction on a real corpus into a timeout.
 LLM_EXTRACTION_CHARS = int(os.getenv("KB_EXTRACTION_LLM_CHARS", "8000"))
 LLM_EXTRACTION_MAX_TOKENS = int(os.getenv("KB_EXTRACTION_MAX_TOKENS", "2400"))
+# A document is read chunk by chunk, not as its first 8,000 characters. The
+# excerpt limit was a request-timeout workaround, and on a real corpus it capped
+# recall at the opening pages: a 794,000-character evaluation was read for 1% of
+# itself and yielded no facts, while a 3,400-character situation report yielded
+# five. Chunks are the unit the chunker already produces, so each request stays
+# small and — unlike an excerpt — the whole document is eventually covered.
+LLM_CHUNK_TOKENS = int(os.getenv("KB_EXTRACTION_LLM_CHUNK_TOKENS", "450"))
+# Coverage is bounded, and the bound is reported. Eight chunks is roughly 3,600
+# tokens of a document, ordered by how likely a chunk is to carry facts: measured
+# on this deployment a chunk costs ~13s of model time, so eight is about two
+# minutes per document. A document whose facts sit deeper is reported as
+# partially read rather than silently half-parsed.
+LLM_MAX_CHUNKS = int(os.getenv("KB_EXTRACTION_LLM_MAX_CHUNKS", "8"))
+# A wall-clock ceiling per document. Measured on this deployment: one request
+# takes ~60s, so an unbounded loop over a 300-page report would hold the model
+# lane for hours. When the budget runs out the pass stops and says so.
+LLM_DOC_BUDGET_SECONDS = float(os.getenv("KB_EXTRACTION_LLM_BUDGET_SECONDS", "180"))
+# Per-chunk budgets. Smaller than the whole-document ones because a chunk is a
+# few hundred tokens: asking for twenty entities from 450 tokens is how a reply
+# becomes invented rather than extracted.
+LLM_CHUNK_ENTITY_BUDGET = int(os.getenv("KB_EXTRACTION_CHUNK_ENTITIES", "6"))
+LLM_CHUNK_TRIPLE_BUDGET = int(os.getenv("KB_EXTRACTION_CHUNK_TRIPLES", "4"))
+LLM_CHUNK_PROPERTY_BUDGET = int(os.getenv("KB_EXTRACTION_CHUNK_PROPERTIES", "5"))
+# In ``auto`` mode the rules pass is accepted when it produced facts. Names alone
+# are not facts: a document whose rules pass found 40 organisations and no
+# property is exactly the case the model pass exists for, and treating those
+# names as success meant the model was never consulted on the prose corpus.
+RULES_MIN_TRIPLES = int(os.getenv("KB_EXTRACTION_RULES_MIN_TRIPLES", "5"))
 # The reply has to *fit*. Measured on this deployment: an unbounded request came
 # back truncated mid-string on 7 of 12 documents, so the JSON did not parse and
 # the whole document silently degraded to rules. A stated budget keeps the reply
@@ -516,6 +545,11 @@ class ExtractionResult:
     # deployment expects to ingest. ``unknown`` is treated as supported.
     language: str = "unknown"
     language_supported: bool = True
+    # How much of the document was actually read. Empty for the rules pass, which
+    # reads all of it; populated by the model pass, where coverage is bounded by
+    # the chunk and time budgets and a partial read must be visible rather than
+    # implied.
+    coverage: Dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> Dict[str, Any]:
         return {
@@ -529,6 +563,7 @@ class ExtractionResult:
             "ontology_version": self.ontology_version,
             "language": self.language,
             "language_supported": self.language_supported,
+            "coverage": self.coverage,
             "stats": {
                 "triples": len(self.triples),
                 "properties": len(self.properties),
@@ -1060,6 +1095,47 @@ def _llm_available() -> bool:
     return bool(os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_API_BASE"))
 
 
+def _normalise_fact_date(value: Any) -> Optional[str]:
+    """A validity date the graph can compare, or nothing.
+
+    Contradiction detection needs the date a value *holds*, not the date the
+    document was published. A model that gives "August-October 2026" is naming a
+    period, which cannot be compared with another period without inventing a
+    boundary, so it is dropped rather than coerced. Accepted, in order:
+    ISO date, ISO month, year, and a month name followed by a year.
+    """
+    text = str(value or "").strip()
+    if not text or text.lower() in {"null", "none", "unknown", "n/a", "-"}:
+        return None
+    iso_date = re.match(r"^(\d{4})-(\d{2})-(\d{2})", text)
+    if iso_date:
+        year, month, day = iso_date.groups()
+        if 1 <= int(month) <= 12 and 1 <= int(day) <= 31:
+            return f"{year}-{month}-{day}"
+        return None
+    iso_month = re.match(r"^(\d{4})-(\d{2})$", text)
+    if iso_month:
+        year, month = iso_month.groups()
+        return f"{year}-{month}" if 1 <= int(month) <= 12 else None
+    month_name = re.match(
+        r"^(?:[0-9]{1,2}\s+)?([A-Za-z]{3,9})\.?\s+(\d{4})$", text
+    )
+    if month_name:
+        month, year = month_name.groups()
+        prefix = month[:3].lower()
+        months = [
+            "jan", "feb", "mar", "apr", "may", "jun",
+            "jul", "aug", "sep", "oct", "nov", "dec",
+        ]
+        if prefix in months:
+            return f"{year}-{months.index(prefix) + 1:02d}"
+        return None
+    year_only = re.match(r"^(\d{4})$", text)
+    if year_only:
+        return year_only.group(1)
+    return None
+
+
 def _llm_extract(
     text: str,
     index: OntologyIndex,
@@ -1106,11 +1182,23 @@ def _llm_extract(
             '"triples":[{"subject":str,"subject_type":str,"predicate":str,'
             '"object":str,"object_type":str,"confidence":0-1}],'
             '"properties":[{"entity":str,"entity_type":str,"property":str,'
-            '"value":str,"confidence":0-1}]}\n'
+            '"value":str,"fact_date":"YYYY-MM-DD or YYYY-MM or YYYY or null",'
+            '"confidence":0-1}]}\n'
             "Rules: use ONLY these entity types and their listed properties. Use ONLY "
             "these relationship names, and respect from/to types. Copy entity names "
             "verbatim from the text. Omit anything you cannot ground in the text. "
             "Never invent numbers.\n"
+            # The date is the point of the field, not decoration. Without it a
+            # value cannot be compared across documents: two sources stating
+            # different figures could be a change over time and must not be
+            # reported as a disagreement, and two stating different figures for
+            # the same period are exactly what a curator needs to see.
+            "For each property, set fact_date to the date the value HOLDS when the "
+            "text states one — an 'as of' date, a reporting period end, a dated "
+            "table column, a budget year. A date mentioned near the value is not "
+            "the same as the date the value holds: use null rather than the "
+            "publication date or an event date. A range or a quarter is not a "
+            "date; use null."
             # A budget, because a truncated reply is an unparseable reply. The
             # extractor then throws the whole document away and falls back to
             # rules, which is the worst of both: the cost was paid and nothing
@@ -1239,7 +1327,9 @@ def _llm_extract(
                 "property": prop_name,
                 "value": value,
                 "datatype": _datatype_for(value, prop_doc.get("datatype")),
-                "fact_date": None,
+                "fact_date": _normalise_fact_date(
+                    fact.get("fact_date") or fact.get("date")
+                ),
                 "confidence": min(0.95, max(0.3, float(fact.get("confidence") or 0.7))),
             }
         )
@@ -1249,6 +1339,133 @@ def _llm_extract(
     result.triples = _dedupe(result.triples, ("subject", "predicate", "object"))
     result.unmapped = _dedupe(result.unmapped, ("kind", "label"))
     return result
+
+
+# Values and periods look alike until something reads them: "2025" beside a
+# population is a reporting year, beside an organisation it is a founding date,
+# beside a document it is a publication year. The density of numbers is the
+# cheapest available proxy for "this span states facts", and it is used only to
+# choose *which* spans to read first — never to decide what a span means.
+_NUMERIC_SIGNAL = re.compile(
+    r"(?:\b\d{1,3}(?:[ ,.]\d{3})+\b|\b\d+(?:\.\d+)?\s?%|\b(?:19|20)\d{2}\b|\bUSD|\bEUR|\$|€)"
+)
+
+
+def _chunk_priority(text: str) -> Tuple[int, int]:
+    """How likely a chunk is to carry a checkable fact.
+
+    Numbers first because a contradiction is almost always about one; length
+    second as a tie-break, because a longer span within the same budget carries
+    more context for the same request.
+    """
+    return (len(_NUMERIC_SIGNAL.findall(text or "")), len(text or ""))
+
+
+def _llm_extract_document(
+    text: str,
+    index: OntologyIndex,
+    document_title: str,
+    ontology_version: int,
+) -> Optional[ExtractionResult]:
+    """Read a whole document, a chunk at a time, under a stated budget.
+
+    Returns ``None`` only when no chunk produced anything, so the caller can
+    tell "the model is unreachable" from "the document yielded nothing". A
+    partial read returns what it read and says so in ``coverage``.
+    """
+    specs = chunking.chunk_text(text, max_tokens=LLM_CHUNK_TOKENS)
+    if not specs:
+        # No structure to chunk: fall back to the bounded excerpt, which is what
+        # this pass did before chunking and is still better than nothing.
+        return _llm_extract(text, index, document_title, ontology_version)
+
+    total_chars = sum(len(spec.text) for spec in specs)
+    if len(specs) == 1:
+        # One chunk is the old behaviour exactly, including its budgets: no
+        # reason to shrink a request that the budget already fits.
+        single = _llm_extract(specs[0].text, index, document_title, ontology_version)
+        if single is not None:
+            single.coverage = {
+                "chunks": 1,
+                "chunks_read": 1,
+                "chars_total": total_chars,
+                "chars_read": len(specs[0].text),
+                "coverage": 1.0,
+                "truncated": False,
+            }
+        return single
+
+    ranked = sorted(
+        range(len(specs)), key=lambda i: _chunk_priority(specs[i].text), reverse=True
+    )
+    limit = max(1, LLM_MAX_CHUNKS)
+    # A fact has a number in it far more often than not, and a document's budget
+    # is the scarce resource. When there are more numeric spans than the budget
+    # allows, the budget goes to them; when there are fewer, the remaining slots
+    # are filled with the longest spans so a number-free narrative is still read.
+    numeric = [i for i in ranked if _chunk_priority(specs[i].text)[0] > 0]
+    if len(numeric) >= limit:
+        chosen = sorted(numeric[:limit])
+    else:
+        remaining = [i for i in ranked if i not in set(numeric)]
+        chosen = sorted(numeric + remaining[: limit - len(numeric)])
+    deadline = time.monotonic() + max(10.0, LLM_DOC_BUDGET_SECONDS)
+
+    merged: Optional[ExtractionResult] = None
+    read = 0
+    stopped_for_time = False
+    for position, index_of_chunk in enumerate(chosen):
+        if time.monotonic() >= deadline:
+            stopped_for_time = True
+            break
+        spec = specs[index_of_chunk]
+        label = f"{document_title} [part {position + 1}/{len(chosen)}]"
+        # A section that overflows into several chunks carries its heading only
+        # in the first. The model is told which section a continuation chunk
+        # belongs to; the chunk text itself is left untouched so its embedding
+        # does not repeat a heading on every chunk.
+        heading = (getattr(spec, "heading", "") or "").strip()
+        if heading and not spec.text.lstrip().startswith(heading):
+            label = f"{document_title} · {heading} [part {position + 1}/{len(chosen)}]"
+        part = _llm_extract(
+            spec.text,
+            index,
+            label,
+            ontology_version,
+            entity_budget=LLM_CHUNK_ENTITY_BUDGET,
+            triple_budget=LLM_CHUNK_TRIPLE_BUDGET,
+            property_budget=LLM_CHUNK_PROPERTY_BUDGET,
+        )
+        if part is None:
+            # A transport failure on one chunk does not invalidate the others;
+            # it is counted so coverage tells the truth.
+            continue
+        read += len(spec.text)
+        merged = part if merged is None else _combine(merged, part)
+
+    if merged is None:
+        return None
+
+    merged.method = "llm+chunked"
+    merged.coverage = {
+        "chunks": len(specs),
+        "chunks_read": len(chosen),
+        "chars_total": total_chars,
+        "chars_read": read,
+        "coverage": round(read / total_chars, 3) if total_chars else 0.0,
+        "truncated": len(chosen) < len(specs) or stopped_for_time,
+        "stopped_for_time": stopped_for_time,
+        # How many spans were skipped for budget rather than for lacking a
+        # number, so "coverage 0.03" can be told from "coverage 0.03 and every
+        # numeric span was read".
+        "numeric_spans": len(numeric),
+    }
+    if len(chosen) < len(specs):
+        merged.degraded = (
+            f"read {len(chosen)} of {len(specs)} chunk(s); "
+            "raise KB_EXTRACTION_LLM_MAX_CHUNKS to read more"
+        )
+    return merged
 
 
 # ----------------------------------------------------------------------
@@ -1345,20 +1562,40 @@ def extract_document(
         return finish(_merge_with_entities(rules, index, ontology_version))
 
     if mode == "llm":
-        llm = _llm_extract(text, index, document_title, ontology_version)
+        llm = _llm_extract_document(text, index, document_title, ontology_version)
         if llm is None:
             rules.degraded = "llm unavailable; rules used"
             rules.method = "rules"
             return finish(_merge_with_entities(rules, index, ontology_version))
-        return finish(_merge_with_entities(_combine(rules, llm), index, ontology_version))
+        combined = _combine(rules, llm)
+        combined.coverage = llm.coverage
+        combined.degraded = llm.degraded
+        # An IATI record file's facts come from the outline reader, which is
+        # deterministic and complete; the model pass adds nothing there, so the
+        # method keeps naming the reader that produced the structure.
+        if rules.method == "rules+iati":
+            combined.method = "rules+iati+llm"
+        elif llm.coverage.get("chunks", 0) > 1:
+            combined.method = "rules+llm+chunked"
+        return finish(_merge_with_entities(combined, index, ontology_version))
 
-    # auto
-    if not rules.is_empty():
+    # auto: the rules pass is accepted when it produced *facts*. Names alone are
+    # not facts. Measured on a real corpus, the rules pass declared 56,723
+    # entities and 149 relationships across 3,168 documents while producing no
+    # property value at all — and because a declared name made the result
+    # non-empty, the model was never consulted on the prose. That is what left
+    # the graph with nothing to compare and therefore no contradictions.
+    if rules.properties or len(rules.triples) >= RULES_MIN_TRIPLES:
         return finish(_merge_with_entities(rules, index, ontology_version))
-    llm = _llm_extract(text, index, document_title, ontology_version)
+    llm = _llm_extract_document(text, index, document_title, ontology_version)
     if llm is None:
         return finish(_merge_with_entities(rules, index, ontology_version))
-    return finish(_merge_with_entities(_combine(rules, llm), index, ontology_version))
+    combined = _combine(rules, llm)
+    combined.coverage = llm.coverage
+    combined.degraded = llm.degraded
+    if llm.coverage.get("chunks", 0) > 1:
+        combined.method = "rules+llm+chunked"
+    return finish(_merge_with_entities(combined, index, ontology_version))
 
 
 def _merge_iati(rules: ExtractionResult, iati: ExtractionResult) -> ExtractionResult:

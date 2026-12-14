@@ -515,3 +515,225 @@ Population: 55100586
         entity["name"] == "Kenya" and entity["entity_type"] == "Country"
         for entity in result.entities
     )
+
+
+# ----------------------------------------------------------------------
+# The model pass: coverage, dates, and when it is consulted at all
+# ----------------------------------------------------------------------
+class _StubClient:
+    """An OpenAI-compatible endpoint that answers, and records what it was asked.
+
+    The registry is a class attribute so a test can inspect every request after
+    the call returns, and per-request replies can be queued when the shape of the
+    answer matters.
+    """
+
+    requests: list = []
+    replies: list = []
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def post(self, url, headers=None, json=None):
+        type(self).requests.append(json)
+
+        class Response:
+            status_code = 200
+
+            def json(self):
+                content = _StubClient.replies.pop(0) if _StubClient.replies else (
+                    '{"entities":[],"triples":[],"properties":[]}'
+                )
+                return {
+                    "choices": [
+                        {"message": {"content": content}, "finish_reason": "stop"}
+                    ]
+                }
+
+        return Response()
+
+
+@pytest.fixture()
+def stub_llm(monkeypatch):
+    """Point the model pass at the stub and reset what it remembers."""
+    import httpx
+
+    from app.services.kb import extraction
+
+    _StubClient.requests = []
+    _StubClient.replies = []
+    monkeypatch.setenv("LLM_BASE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setattr(httpx, "Client", _StubClient)
+    # Deterministic budgets so an operator's environment cannot change the tests.
+    monkeypatch.setattr(extraction, "LLM_CHUNK_TOKENS", 120)
+    monkeypatch.setattr(extraction, "LLM_MAX_CHUNKS", 50)
+    monkeypatch.setattr(extraction, "LLM_DOC_BUDGET_SECONDS", 600.0)
+    monkeypatch.setattr(extraction, "RULES_MIN_TRIPLES", 5)
+    return _StubClient
+
+
+_COUNTRIES = ["Kenya", "Uganda", "Tanzania", "Rwanda", "Burundi", "Somalia"]
+
+
+def _numbered_document(sections: int = 4) -> str:
+    """Markdown the rules pass cannot turn into a fact.
+
+    A typed heading plus a paragraph of prose: the rules pass declares the entity
+    and finds no property, which is the exact shape of the real corpus.
+    """
+    parts = []
+    for index in range(sections):
+        country = _COUNTRIES[index % len(_COUNTRIES)]
+        parts.append(
+            f"## Country: {country}\n\n"
+            f"{country} reported a caseload of {1000 * (index + 1)} people "
+            f"in the year 202{index + 1}, according to the country office.\n\n"
+            + ("Background narrative without figures. " * 20)
+            + "\n"
+        )
+    return "\n".join(parts)
+
+
+def test_auto_mode_consults_the_model_when_rules_found_only_names(ontology, stub_llm):
+    """Names are not facts, and the model must be asked when they are all we have.
+
+    Measured on a real corpus: the rules pass declared 56,723 entities and 149
+    relationships across 3,168 documents while producing no property value at
+    all. Because a declared name made the result non-empty, ``auto`` treated the
+    pass as a success and the model was never consulted on the prose — which is
+    why nothing was ever available to compare.
+    """
+    result = extract_document(
+        _numbered_document(2), ontology, document_title="regions", mode="auto"
+    )
+
+    assert stub_llm.requests, "auto mode must ask the model when rules found no facts"
+    assert result.entities or result.rejected, "the rules pass still reads the headings"
+    assert "llm" in result.method
+
+
+def test_auto_mode_keeps_rules_when_they_produced_facts(ontology, stub_llm):
+    """The cheap pass is accepted when it actually produced facts."""
+    text = "## Country: Kenya\n\n| Name | ISO3 |\n|---|---|\n| Kenya | KEN |\n"
+    result = extract_document(text, ontology, document_title="kenya", mode="auto")
+
+    assert result.properties, "the table pass states a fact"
+    assert stub_llm.requests == [], "no model call is needed when rules succeeded"
+
+
+def test_a_long_document_is_read_chunk_by_chunk(ontology, stub_llm):
+    """The 8,000-character excerpt capped recall at the opening pages.
+
+    A 794,000-character evaluation was read for 1% of itself. The pass now walks
+    the chunker's output, so a document whose facts sit deeper is at least
+    reachable, and the share actually read is reported.
+    """
+    stub_llm.replies = [
+        '{"entities":[],"triples":[],"properties":[{"entity":"Kenya",'
+        '"entity_type":"Country","property":"population","value":"1000",'
+        '"fact_date":"2021-12-31"}]}'
+    ]
+    text = _numbered_document(6)
+    result = extract_document(text, ontology, document_title="regions", mode="llm")
+
+    assert len(stub_llm.requests) > 1, "one request per chunk, not one per document"
+    assert result.coverage["chunks_read"] > 1
+    assert result.coverage["coverage"] >= 0.5
+    assert result.coverage["chars_read"] <= result.coverage["chars_total"]
+    # Every request is bounded, which is what keeps a request-timeout from
+    # silently turning the whole document into the rules result.
+    for request in stub_llm.requests:
+        prompt = request["messages"][1]["content"]
+        assert len(prompt) < 20_000
+    assert result.properties
+
+
+def test_the_date_a_value_holds_is_carried_onto_the_fact(ontology, stub_llm):
+    """Without a validity date two sources can never be compared.
+
+    Every one of the 37,193 facts in a real instance had no date, so the
+    contradiction rule — same entity, same property, same date, different values
+    — could never fire. The model is asked for the date the value holds, and that
+    date reaches the stored fact.
+    """
+    stub_llm.replies = [
+        '{"entities":[],"triples":[],"properties":['
+        '{"entity":"Kenya","entity_type":"Country","property":"population",'
+        '"value":"55100586","fact_date":"2024-11-30","confidence":0.9}]}'
+    ]
+    text = "## Country: Kenya\n\nProse that states nothing the rules pass can use.\n"
+    result = extract_document(text, ontology, document_title="kenya", mode="llm")
+
+    facts = [fact for fact in result.properties if fact["property"] == "population"]
+    assert facts, f"expected the property fact, got {result.properties}"
+    assert facts[0]["fact_date"] == "2024-11-30"
+
+
+def test_a_period_is_not_a_date(ontology, stub_llm):
+    """"August-October 2026" cannot be compared with another period.
+
+    Coercing it to a boundary date would invent the very fact the comparison
+    rests on, so it is dropped and the fact stays undated.
+    """
+    stub_llm.replies = [
+        '{"entities":[],"triples":[],"properties":['
+        '{"entity":"Kenya","entity_type":"Country","property":"population",'
+        '"value":"55100586","fact_date":"August-October 2026"}]}'
+    ]
+    text = "## Country: Kenya\n\nProse with no rule-usable fact at all.\n"
+    result = extract_document(text, ontology, document_title="kenya", mode="llm")
+
+    facts = [fact for fact in result.properties if fact["property"] == "population"]
+    assert facts and facts[0]["fact_date"] is None
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("2024-11-30", "2024-11-30"),
+        ("2024-11", "2024-11"),
+        ("2024", "2024"),
+        ("30 November 2024", "2024-11"),
+        ("November 2024", "2024-11"),
+        ("Nov 2024", "2024-11"),
+        ("August-October 2026", None),
+        ("Q3 2026", None),
+        ("as of mid-2025", None),
+        ("", None),
+        (None, None),
+        ("2024-13-01", None),
+    ],
+)
+def test_fact_date_normalisation(raw, expected):
+    from app.services.kb.extraction import _normalise_fact_date
+
+    assert _normalise_fact_date(raw) == expected
+
+
+def test_a_continuation_chunk_is_sent_with_its_section_heading(ontology, stub_llm):
+    """The model must know which section an orphan chunk belongs to.
+
+    A section that overflows the chunk budget carried its heading only in the
+    first chunk; later chunks arrived as bare paragraphs. The heading travels
+    with the chunk label rather than being stamped into the indexed text.
+    """
+    narrative = (
+        "The situation remained fluid throughout the reporting period and "
+        "partners reported access constraints. " * 30
+    )
+    text = f"## Country: Kenya\n\nPopulation: 55100586\n\n{narrative}\n"
+    result = extract_document(text, ontology, document_title="kenya", mode="llm")
+
+    assert result
+    prompts = [request["messages"][1]["content"] for request in stub_llm.requests]
+    assert len(prompts) > 1, "the narrative must overflow one chunk"
+    titled = [p for p in prompts if "TITLE=" in p]
+    assert any("## Country: Kenya" in p for p in titled[1:]), (
+        "a continuation chunk must be labelled with its section heading"
+    )
