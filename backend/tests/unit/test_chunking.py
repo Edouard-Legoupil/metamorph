@@ -220,3 +220,144 @@ def test_typographic_debris_never_becomes_its_own_chunk():
     assert all(len(spec.text.strip()) > 0 for spec in specs)
     assert not any(spec.text.strip() in {"📌", "1", "# ±"} for spec in specs)
     assert any("three countries" in spec.text for spec in specs)
+
+
+# ----------------------------------------------------------------------
+# Markdown structure is the chunker's input, not decoration
+# ----------------------------------------------------------------------
+def _table_document(rows: int = 30) -> str:
+    return (
+        "## GP indicators - list\n\n"
+        "| Code | Results Level | Indicator |\n"
+        "| --- | --- | --- |\n"
+        + "\n".join(
+            f"| G_P_{index:03d} | Outcome | Indicator number {index} on access to services |"
+            for index in range(1, rows + 1)
+        )
+        + "\n"
+    )
+
+
+def test_a_split_table_repeats_its_header_and_never_starts_mid_row():
+    """A chunk that starts mid-row has no columns; it is unusable as a fact.
+
+    Measured on a real spreadsheet: 33 of 66 chunks were table fragments with no
+    header and no separator, split at word boundaries ("Lives | Refugees have
+    access…"). The converter writes a pipe table; the chunker must cut it at row
+    boundaries and carry the header into every piece.
+    """
+    specs = chunking.chunk_text(_table_document(), max_tokens=120, min_tokens=10)
+
+    table_specs = [s for s in specs if "| --- |" in s.text]
+    assert len(table_specs) > 1, "a table this size must split"
+    for spec in table_specs:
+        lines = [line for line in spec.text.splitlines() if line.strip()]
+        assert any(line.startswith("| Code | Results Level | Indicator |") for line in lines), spec.text[:120]
+        assert any(line.startswith("| --- |") for line in lines), spec.text[:120]
+        # Every table-bearing line starts a row, except a wrapped continuation.
+        assert all(
+            line.startswith("|") for line in lines if line.startswith("|") or "G_P_" in line
+        )
+    # No row is cut: every G_P_ id that appears in the document appears whole.
+    joined = "\n".join(spec.text for spec in specs)
+    for index in range(1, 31):
+        assert f"| G_P_{index:03d} |" in joined
+
+
+def test_a_wrapped_cell_stays_with_its_row():
+    """A surviving cell newline must not turn into a new row or a split point."""
+    text = (
+        "## Indicators\n\n"
+        "| Code | Description |\n"
+        "| --- | --- |\n"
+        "| G_P_316 | Gender discrimination is removed\n"
+        "GLOBAL: Number of states that removed it |\n"
+        + "\n".join(f"| G_P_{i:03d} | Indicator {i} about access to services |" for i in range(10))
+        + "\n"
+    )
+    specs = chunking.chunk_text(text, max_tokens=80, min_tokens=10)
+    joined = "\n".join(spec.text for spec in specs)
+    assert "Gender discrimination is removed\nGLOBAL: Number of states that removed it |" in joined
+    assert all(
+        "| --- |" in spec.text for spec in specs if "G_P_" in spec.text
+    )
+
+
+def test_continuation_chunks_carry_the_section_heading_beside_the_text():
+    """A section that overflows loses its heading on chunk two onward.
+
+    The heading is not stamped into the text — an embedding does not need it
+    repeated — but it travels on the ChunkSpec so a reader (or the model) knows
+    which section an orphan paragraph belongs to.
+    """
+    narrative = "The situation remained fluid throughout the reporting period. " * 40
+    text = f"## Settlement: Kakuma\n\n{narrative}\n\n{_table_document(12)}"
+    specs = chunking.chunk_text(text, max_tokens=110, min_tokens=10)
+
+    assert len(specs) > 2
+    narrative_specs = [s for s in specs if "remained fluid" in s.text]
+    table_specs = [s for s in specs if "| --- |" in s.text]
+    assert len(narrative_specs) > 1 and table_specs
+    assert all(spec.heading == "## Settlement: Kakuma" for spec in narrative_specs), [
+        (spec.heading, spec.text[:40]) for spec in narrative_specs
+    ]
+    assert all(spec.heading == "## GP indicators - list" for spec in table_specs)
+    # The text itself does not repeat the heading on continuation chunks.
+    assert sum(spec.text.count("## Settlement: Kakuma") for spec in specs) == 1
+
+
+# ----------------------------------------------------------------------
+# Bold pseudo-headings
+# ----------------------------------------------------------------------
+def test_a_bold_paragraph_is_a_section_boundary():
+    """The converter writes an unsemantic heading as a bold paragraph.
+
+    "**Executive Summary**" on its own line is how a Word style or an HTML
+    <strong> paragraph arrives after Markdown conversion. Treated as prose it
+    stayed glued to the previous section, so the summary chunk inherited the
+    "Attachments" label and was never its own section.
+    """
+    text = (
+        "## Attachments\n\n"
+        "See the annex.\n\n"
+        "**Executive Summary**\n\n"
+        "The programme reached 1,200 households in 2025.\n\n"
+        "**Key messages**\n\n"
+        "Coverage rose by 40%.\n"
+    )
+    specs = chunking.chunk_text(text, max_tokens=200)
+
+    headings = [spec.heading for spec in specs]
+    assert headings == ["## Attachments", "Executive Summary", "Key messages"], headings
+    summary = next(spec for spec in specs if spec.heading == "Executive Summary")
+    assert "1,200 households" in summary.text
+    assert "Attachments" not in summary.text
+    key = next(spec for spec in specs if spec.heading == "Key messages")
+    assert "Coverage rose" in key.text
+
+
+def test_a_bold_run_inside_prose_is_not_a_heading():
+    text = (
+        "This sentence has **bold words** inside it and continues normally.\n\n"
+        "Another paragraph with **a closing emphasis** here.\n"
+    )
+    specs = chunking.chunk_text(text, max_tokens=200)
+    assert len(specs) == 1
+    assert specs[0].heading == ""
+
+
+def test_a_bold_sentence_is_not_a_heading():
+    text = (
+        "**This is a whole sentence written in bold and it ends with a period.**\n\n"
+        "Following paragraph.\n"
+    )
+    specs = chunking.chunk_text(text, max_tokens=200)
+    assert all(spec.heading == "" for spec in specs)
+
+
+def test_a_bold_heading_is_never_its_own_chunk():
+    text = "**Executive Summary**\n\nThe programme reached 1,200 households.\n"
+    specs = chunking.chunk_text(text, max_tokens=200)
+    assert len(specs) == 1
+    assert specs[0].heading == "Executive Summary"
+    assert "1,200 households" in specs[0].text

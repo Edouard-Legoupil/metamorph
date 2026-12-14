@@ -109,3 +109,18 @@ def test_llm_that_returns_a_label_outside_the_vocabulary_is_ignored(monkeypatch)
 
     monkeypatch.setattr(llm, "chat", lambda *a, **k: C())
     assert st.classify_by_llm("Odd heading", instance_id="kbi_x") is None
+
+
+def test_a_bold_paragraph_is_recognised_as_a_heading():
+    """The converter's bold pseudo-headings classify like ATX headings."""
+    import app.services.kb.section_typing as st
+
+    assert st.find_heading("**Executive Summary**\n\nThe programme reached 1,200 families.") == "Executive Summary"
+    result = st.assign_section_types(
+        [
+            "## Attachments\n\nSee the annex.",
+            "**Executive Summary**\n\nThe programme reached 1,200 families.",
+        ]
+    )
+    assert result[0][0] == "annex"
+    assert result[1][0] == "executive_summary"

@@ -62,6 +62,10 @@ _HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.*\S)\s*$")
 _NUMBERED_HEADING_RE = re.compile(
     r"^\s{0,3}(?:\d+(?:\.\d+)*)[.)]?\s+([A-Z][^.\n]{2,80})$"
 )
+# A paragraph that is entirely bold is a heading the converter could not turn
+# into an ATX heading ("**Executive Summary**"). Same guards as the chunker:
+# short, one bold run, not a sentence.
+_BOLD_HEADING_RE = re.compile(r"^\s{0,3}(?P<mark>\*\*|__)(?P<text>[^\n]{1,80}?)(?P=mark)\s*$")
 
 LLM_SYSTEM = (
     "Classify a document section heading into exactly one label from this list: "
@@ -117,6 +121,15 @@ def find_heading(text: str) -> Optional[str]:
         match = _HEADING_RE.match(line)
         if match:
             return match.group(2).strip()
+        bold = _BOLD_HEADING_RE.match(line)
+        if bold:
+            inner = bold.group("text").strip()
+            if (
+                inner
+                and bold.group("mark") not in inner
+                and not inner.endswith((".", "!", "?"))
+            ):
+                return inner
         numbered = _NUMBERED_HEADING_RE.match(line)
         if numbered and len(line.strip()) < 90:
             return numbered.group(1).strip()

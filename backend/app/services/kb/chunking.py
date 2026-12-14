@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
@@ -73,7 +73,7 @@ _ENCODER = None
 
 def starts_with_heading(text: str) -> bool:
     first = (text or "").strip().splitlines()
-    return bool(first and _HEADING_LINE.match(first[0]))
+    return bool(first and _is_heading_line(first[0]))
 
 
 @dataclass
@@ -82,6 +82,12 @@ class ChunkSpec:
     token_count: int
     footnotes_inlined: List[str] = field(default_factory=list)
     merged: bool = False
+    # The section heading this chunk belongs to. A section that overflows into
+    # several chunks carried its heading only in the first: the rest arrived as
+    # orphan prose the reader — or the model — could not place. The text is left
+    # alone (an embedding should not repeat a heading six times) and the heading
+    # travels beside it instead.
+    heading: str = ""
 
     def as_dict(self) -> Dict[str, object]:
         return {
@@ -89,6 +95,7 @@ class ChunkSpec:
             "token_count": self.token_count,
             "footnotes_inlined": self.footnotes_inlined,
             "merged": self.merged,
+            "heading": self.heading,
         }
 
 
@@ -149,6 +156,44 @@ def _inline_footnotes(chunk: str, definitions: Dict[str, str]) -> Tuple[str, Lis
 # ----------------------------------------------------------------------
 _HEADING_LINE = re.compile(r"^\s{0,3}(#{1,6})\s+\S")
 
+# The Markdown converter renders a section label that was not a semantic
+# heading — a Word style, an HTML <strong> paragraph — as a paragraph that is
+# entirely bold: "**Executive Summary**". It is a heading in the document's own
+# structure, so the chunker has to treat it as a section boundary like an ATX
+# heading; otherwise it and the prose it introduces stay glued to the previous
+# section. The guards keep inline emphasis out: the bold must be the whole line,
+# the text short and not a sentence, and there must be no second bold run.
+_BOLD_HEADING_LINE = re.compile(
+    r"^\s{0,3}(?P<mark>\*\*|__)(?P<text>[^\n]{1,80}?)(?P=mark)\s*$"
+)
+
+
+def _bold_heading_text(line: str) -> Optional[str]:
+    """The text of a bold pseudo-heading line, or ``None``."""
+    match = _BOLD_HEADING_LINE.match(line or "")
+    if not match:
+        return None
+    text = match.group("text").strip()
+    if not text or len(text) > 80:
+        return None
+    if match.group("mark") in text:
+        # Two bold runs on one line are prose ("**a** and **b**"), not a title.
+        return None
+    if text.endswith((".", "!", "?")):
+        return None
+    return text
+
+
+def _heading_text(line: str) -> Optional[str]:
+    """The heading text for a line, ATX or bold pseudo-heading, else None."""
+    if _HEADING_LINE.match(line or ""):
+        return line.strip()
+    return _bold_heading_text(line)
+
+
+def _is_heading_line(line: str) -> bool:
+    return _heading_text(line) is not None
+
 
 def _blocks(text: str) -> List[str]:
     """Split into paragraph blocks, starting a new block at every heading.
@@ -157,7 +202,9 @@ def _blocks(text: str) -> List[str]:
     a **heading always starts a new block**, because a heading is a section
     boundary: letting one sit mid-chunk collapsed a short document's four
     sections into a single chunk labelled by whichever heading happened to be
-    last.
+    last. A bold pseudo-heading ("**Executive Summary**") counts when it opens
+    a paragraph — the converter writes it on its own line, so requiring the
+    block to be empty keeps a bold run inside prose from splitting a sentence.
     """
     blocks: List[str] = []
     current: List[str] = []
@@ -170,7 +217,9 @@ def _blocks(text: str) -> List[str]:
         current.clear()
 
     for line in (text or "").splitlines():
-        if _HEADING_LINE.match(line):
+        if _HEADING_LINE.match(line) or (
+            not current and _bold_heading_text(line) is not None
+        ):
             flush()
             current.append(line)
             continue
@@ -186,11 +235,85 @@ def _blocks(text: str) -> List[str]:
 # rather than content.
 _SPLIT_SLIVER_CHARS = 80
 
+# A pipe-table row, and the `| --- |` row that separates a header from its body.
+_TABLE_SEPARATOR_ROW = re.compile(r"^\s*\|?\s*:?-{3,}")
+
+
+def _is_table_block(block: str) -> bool:
+    """Whether a block is a Markdown pipe table.
+
+    The converter writes tables as `| a | b |` with a `| --- |` separator. A
+    table is one record set: each row means what its header row says, so a
+    chunk that starts halfway through a table — or carries body rows without
+    the header — is not a smaller fact, it is an unusable one. The previous
+    splitter treated a table as prose: it cut at sentence punctuation and then
+    at word boundaries, which on a spreadsheet split rows mid-cell and left 33
+    of 66 chunks starting in the middle of a row with no header anywhere.
+    """
+    lines = [line for line in (block or "").splitlines() if line.strip()]
+    if len(lines) < 2:
+        return False
+    if not lines[0].lstrip().startswith("|"):
+        return False
+    if not _TABLE_SEPARATOR_ROW.match(lines[1].strip().strip("|").strip()):
+        return False
+    # A converted cell can contain a newline, which produces a line inside the
+    # table that does not begin with `|`. That is still one table: count the
+    # block as a table when its header is a table header and most of its lines
+    # are rows, rather than demanding every line be pipe-prefixed.
+    pipe_lines = sum(1 for line in lines if line.lstrip().startswith("|"))
+    return pipe_lines >= max(2, int(len(lines) * 0.7))
+
+
+def _split_table_block(block: str, max_tokens: int) -> List[str]:
+    """Split an oversized table at row boundaries, repeating its header.
+
+    Every piece starts with the header row (and its separator) so the columns
+    keep their meaning in each chunk. A single row that exceeds the budget is
+    kept whole: cutting a record in half is exactly the failure this replaces,
+    and the budget is a retrieval granularity rather than a model limit.
+    """
+    lines = block.splitlines()
+    header_count = 2 if len(lines) > 1 and "---" in lines[1] else 1
+    header = lines[:header_count]
+    # A line that does not start with `|` is a wrapped continuation of the row
+    # above it (a cell newline survived conversion), not a new record. Keeping
+    # it on its row is what makes row-boundary splitting the only cut.
+    rows: List[str] = []
+    for line in lines[header_count:]:
+        if rows and not line.lstrip().startswith("|"):
+            rows[-1] = f"{rows[-1].rstrip()}\n{line}"
+        else:
+            rows.append(line)
+    if not rows:
+        return [block]
+
+    pieces: List[str] = []
+    current = list(header)
+    for row in rows:
+        candidate = current + [row]
+        if len(current) > header_count and count_tokens("\n".join(candidate)) > max_tokens:
+            pieces.append("\n".join(current))
+            current = list(header) + [row]
+        else:
+            current = candidate
+        if len(current) == header_count + 1 and count_tokens("\n".join(current)) > max_tokens:
+            # This single row cannot fit with the header; keep the row whole
+            # rather than cutting a record, and start the next piece clean.
+            pieces.append("\n".join(current))
+            current = list(header)
+    if len(current) > header_count:
+        pieces.append("\n".join(current))
+    return pieces or [block]
+
+
 
 def _split_oversize(block: str, max_tokens: int) -> List[str]:
     """Split one block into pieces under the budget, preferring sentence ends."""
     if count_tokens(block) <= max_tokens:
         return [block]
+    if _is_table_block(block):
+        return _split_table_block(block, max_tokens)
     pieces: List[str] = []
     current = ""
     for sentence in _SENTENCE_RE.split(block):
@@ -281,6 +404,22 @@ def _sections(text: str) -> List[List[str]]:
     return merged
 
 
+def _section_heading(section: List[str]) -> str:
+    """The heading line a section opens with, if any.
+
+    Sections are produced by ``_sections`` with heading-only blocks first, so
+    checking the first lines of the opening blocks is enough; text before any
+    heading has none.
+    """
+    for block in section[:2]:
+        lines = [line for line in block.splitlines() if line.strip()]
+        if lines:
+            heading = _heading_text(lines[0])
+            if heading:
+                return heading
+    return ""
+
+
 def _heading_only(text: str) -> bool:
     """Whether a block carries nothing but its heading line(s).
 
@@ -290,7 +429,7 @@ def _heading_only(text: str) -> bool:
     with a heading, so a record file produced a thousand heading-only chunks.
     """
     lines = [line for line in (text or "").splitlines() if line.strip()]
-    return bool(lines) and all(_HEADING_LINE.match(line) for line in lines)
+    return bool(lines) and all(_is_heading_line(line) for line in lines)
 
 
 _FRAGMENT_NOISE = re.compile(r"[#*_>`~|\-–—+=]+")
@@ -351,7 +490,11 @@ def chunk_text(
     # Tracks whether a piece absorbed a block below the substance floor, so the
     # spec's ``merged`` flag means exactly that.
     absorbed_sliver: Dict[int, bool] = {}
+    # The heading each piece belongs to, so a section that overflows into several
+    # chunks carries its heading beside every chunk rather than only the first.
+    piece_headings: List[str] = []
     for section in _sections(body):
+        section_heading = _section_heading(section)
         # The opening block may itself be larger than the budget (a heading
         # followed by a wall of text with no blank line), so it is split first.
         opening = _split_oversize(section[0], max_tokens)
@@ -359,6 +502,7 @@ def chunk_text(
         merged_here = False
         for extra in opening[1:]:
             pieces.append(current)
+            piece_headings.append(section_heading)
             absorbed_sliver[len(pieces) - 1] = merged_here
             current = extra
             merged_here = False
@@ -375,6 +519,7 @@ def chunk_text(
                         merged_here = merged_here or short
                         continue
                     pieces.append(current)
+                    piece_headings.append(section_heading)
                     absorbed_sliver[len(pieces) - 1] = merged_here
                     current = part
                     merged_here = short
@@ -382,6 +527,7 @@ def chunk_text(
                     current = candidate
                     merged_here = merged_here or short
         pieces.append(current)
+        piece_headings.append(section_heading)
         absorbed_sliver[len(pieces) - 1] = merged_here
 
     specs = [
@@ -389,6 +535,7 @@ def chunk_text(
             text=piece.strip(),
             token_count=count_tokens(piece),
             merged=absorbed_sliver.get(index, False),
+            heading=piece_headings[index] if index < len(piece_headings) else "",
         )
         for index, piece in enumerate(pieces)
         if piece.strip()
