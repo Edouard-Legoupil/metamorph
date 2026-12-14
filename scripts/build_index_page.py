@@ -11,6 +11,13 @@ Run after changing the template or recapturing screenshots:
 
     python scripts/build_index_page.py
 
+Note: the hand-authored architecture section (the runtime-topology and
+document-lifecycle inline SVG figures) is not in this template. `main()`
+refuses to overwrite `docs/index.html` when the built page would drop those
+figures, so running this script is safe: either port the section into BODY/CSS
+first, or edit `docs/index.html` directly. The publish path for GitHub Pages
+serves `docs/index.html` as committed; it does not run this script.
+
 The source screenshots live in ``docs/images/`` and are inlined as data URIs at
 build time, so the published page is one file with no image requests. To refresh
 them, capture the application with a headless browser at 1440x900 and downscale
@@ -1200,6 +1207,29 @@ def main() -> None:
     favicon = "data:image/svg+xml," + quote(favicon_svg, safe="")
     html = build().replace("__FAVICON__", favicon)
     target = ROOT / "docs" / "index.html"
+
+    # The architecture diagrams are hand-authored inline SVG, and the template
+    # below does not contain them. Running this script used to overwrite the page
+    # and silently delete both figures — the second diagram's absence from the
+    # published page was noticed by a reader before it was noticed here. A
+    # generator that cannot reproduce a section must refuse to overwrite it
+    # rather than quietly drop it, so the check is on the artefact, not on this
+    # comment.
+    if target.exists():
+        existing = target.read_text(encoding="utf-8")
+        lost = [
+            marker
+            for marker in (".figure__frame", "Runtime topology", "Document lifecycle")
+            if marker in existing and marker not in html
+        ]
+        if lost:
+            raise SystemExit(
+                "refusing to overwrite docs/index.html: the built page would drop "
+                f"{', '.join(lost)}. The template in this script predates the "
+                "diagrams; port them into BODY/CSS before running it, or edit "
+                "docs/index.html directly."
+            )
+
     target.write_text(html, encoding="utf-8")
     print(f"wrote {target} ({len(html) / 1024:.0f} KB)")
 

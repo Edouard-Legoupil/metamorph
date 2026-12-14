@@ -34,11 +34,18 @@ flowchart TB
   B["Browser<br/>the SPA, served by the API"] -->|HTTP| API["API<br/>FastAPI · gunicorn · :8000"]
   A["Agent<br/>MCP client"] -->|MCP| MCP["MCP server<br/>one per knowledge base"]
   API -->|enqueue| R[("Redis<br/>broker · noeviction")]
-  R -->|kb-model| WM["worker-model<br/>concurrency 1"]
+  R -->|kb-model| WM
   R -->|kb-io| WI["worker-io<br/>concurrency 2"]
-  WM --> PG[("PostgreSQL 17 + pgvector<br/>control DB · one DB per knowledge base")]
+  subgraph WM["worker-model · concurrency 1"]
+    direction TB
+    EX["Extract<br/>one chunk at a time · a date per fact"]
+    CS["Contradiction scan<br/>two sources · one property · different values"]
+    SU["Suggest<br/>cards · merges · ontology"]
+    EX --> CS --> SU
+  end
+  WM -->|SQL · facts| PG[("PostgreSQL 17 + pgvector<br/>control DB · one DB per knowledge base")]
   WI --> PG
-  WM --> LLM["vLLM services<br/>llm :8001 · embed :8002 · rerank :8006"]
+  WM -->|model calls| LLM["vLLM services<br/>llm :8001 · embed :8002 · rerank :8006"]
   WI --> LLM
   MCP -.->|read-only| PG
 ```

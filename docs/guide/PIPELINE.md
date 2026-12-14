@@ -18,7 +18,9 @@ flowchart TB
   T --> S[Section]
   S --> FA[Facts]
   FA --> C2{"type check<br/>can this name be a thing of its type?"}
-  C2 --> E[Evidence]
+  C2 --> CS["Contradiction scan<br/>two sources · one property · different values"]
+  CS -.->|review queue| RQ["Arbitration<br/>same date 0.95 · undated 0.70"]
+  CS --> E[Evidence]
   E --> C3{"eligibility check<br/>has it evidence enough for a card?"}
   C3 --> CA[Cards]
   CA --> SV[Serve]
