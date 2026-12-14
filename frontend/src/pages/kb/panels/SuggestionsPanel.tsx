@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { kbGet, kbPost, statusTone, formatDate } from "../kbApi";
 import type { KBInstance } from "../WorkspacePage";
 
@@ -44,6 +45,23 @@ interface Suggestion {
 const TYPES = ["new_card", "card_update", "entity_merge", "ontology_refinement", "contradiction"];
 const STATUSES = ["pending", "applied", "auto_accepted", "dismissed", "reverted"];
 
+// The queue's filters are addressable. A curator who has narrowed the queue to
+// contradictions must be able to paste that view to a colleague, and a browser
+// back button has to land on the filter that produced the page. Short names
+// keep the permalink readable; WorkspacePage drops them when another tab is
+// selected so they cannot leak into an unrelated view.
+const STATUS_PARAM = "status";
+const TYPE_PARAM = "type";
+const DEFAULT_STATUS = "pending";
+
+function readStatus(value: string | null) {
+  return value && STATUSES.includes(value) ? value : DEFAULT_STATUS;
+}
+
+function readType(value: string | null) {
+  return value && TYPES.includes(value) ? value : "all";
+}
+
 function confidenceTone(value: number) {
   if (value >= 0.9) return "ds-badge--success";
   if (value >= 0.75) return "ds-badge--warning";
@@ -57,8 +75,11 @@ export default function SuggestionsPanel({ instance, onChanged }: { instance: KB
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [statusFilter, setStatusFilter] = useState("pending");
-  const [typeFilter, setTypeFilter] = useState("all");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const statusParam = searchParams.get(STATUS_PARAM);
+  const typeParam = searchParams.get(TYPE_PARAM);
+  const [statusFilter, setStatusFilter] = useState(() => readStatus(statusParam));
+  const [typeFilter, setTypeFilter] = useState(() => readType(typeParam));
   const [chosen, setChosen] = useState<Record<string, string>>({});
 
   const load = async () => {
@@ -80,6 +101,29 @@ export default function SuggestionsPanel({ instance, onChanged }: { instance: KB
   useEffect(() => {
     load();
   }, [instance.id]);
+
+  // Back/forward and pasted links change the query string without remounting
+  // the panel, so the controls follow the URL rather than only initialising
+  // from it once.
+  useEffect(() => {
+    setStatusFilter(readStatus(statusParam));
+    setTypeFilter(readType(typeParam));
+  }, [statusParam, typeParam]);
+
+  const updateFilters = (next: { status?: string; type?: string }) => {
+    const nextStatus = next.status ?? statusFilter;
+    const nextType = next.type ?? typeFilter;
+    setStatusFilter(nextStatus);
+    setTypeFilter(nextType);
+    const params = new URLSearchParams(searchParams);
+    // Defaults stay out of the URL: the address should describe what the
+    // curator chose, not every parameter's fallback value.
+    if (nextStatus === DEFAULT_STATUS) params.delete(STATUS_PARAM);
+    else params.set(STATUS_PARAM, nextStatus);
+    if (nextType === "all") params.delete(TYPE_PARAM);
+    else params.set(TYPE_PARAM, nextType);
+    setSearchParams(params, { replace: true });
+  };
 
   const filtered = useMemo(
     () =>
@@ -228,11 +272,11 @@ export default function SuggestionsPanel({ instance, onChanged }: { instance: KB
         </div>
 
         <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap", marginTop: "var(--space-3)" }}>
-          <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Filter by status">
+          <select value={statusFilter} onChange={(e) => updateFilters({ status: e.target.value })} aria-label="Filter by status">
             <option value="all">All statuses</option>
             {STATUSES.map((s) => <option key={s} value={s}>{s.replace("_", " ")}</option>)}
           </select>
-          <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)} aria-label="Filter by type">
+          <select value={typeFilter} onChange={(e) => updateFilters({ type: e.target.value })} aria-label="Filter by type">
             <option value="all">All types</option>
             {TYPES.map((t) => <option key={t} value={t}>{t.replace("_", " ")}</option>)}
           </select>

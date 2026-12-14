@@ -185,6 +185,12 @@ export default function KBWorkspacePage() {
       next.delete("section");
       next.delete("view");
     }
+    // Suggestion filters belong to the suggestion queue; carrying them into
+    // another tab produces a URL that claims a filter the view does not apply.
+    if (key !== "suggestions") {
+      next.delete("status");
+      next.delete("type");
+    }
     setSearchParams(next, { replace: true });
   };
 
