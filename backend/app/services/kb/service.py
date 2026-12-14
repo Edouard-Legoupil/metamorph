@@ -79,6 +79,27 @@ log = logging.getLogger(__name__)
 ACTOR_DEFAULT = "metamorph"
 UNMAPPED_THRESHOLD = 3  # recurring before it becomes an ontology proposal
 
+# Contradiction rules. A property can be a scalar (population, status, a date)
+# or a set (IATI sector codes, participating organisations, the values of the
+# transactions collapsed under one node). Only the scalar case can contradict
+# itself, and the ontology does not declare which is which, so the corpus is
+# asked: a property is read as a set when most nodes carry more than one value
+# at once, or when a single node carries so many that a scalar reading is
+# impossible. Without this, sectorCode's 36 codes per activity read as 36
+# sources disagreeing.
+MULTIVALUED_SHARE = 0.5
+MULTIVALUED_MIN_VALUES = 5
+# The share is only meaningful once enough nodes carry the property. On a graph
+# with one settlement, one "carrier, one multi-valued" is 100% and the only
+# property that ever disagrees would be read as a set. Below this many carriers
+# the evidence is not there, and the rule falls back to the value count.
+MULTIVALUED_MIN_CARRIERS = 5
+# A scan that proposes ten thousand contradictions has found a broken extractor,
+# not ten thousand decisions worth a curator's day. The cap keeps one pass from
+# flooding the queue; the suppressed counts are recorded so the operator can see
+# the difference between "nothing to review" and "review was capped".
+CONTRADICTION_SCAN_CAP = int(os.getenv("KB_CONTRADICTION_SCAN_CAP", "50"))
+
 
 # ----------------------------------------------------------------------
 # Small helpers
@@ -4401,6 +4422,135 @@ def _apply_property_fact(
     db.flush()
 
 
+def _fact_value_text(value: Any) -> str:
+    """A value's identity for comparison: whitespace collapsed, stringified."""
+    return re.sub(r"\s+", " ", ("" if value is None else str(value)).strip())
+
+
+def _contradiction_signature(facts: Sequence[Dict[str, Any]]) -> frozenset:
+    """The set of values a contradiction is about.
+
+    Two suggestions about the same entity and property are the same question
+    only when they are about the same values. A third source stating a third
+    value is new information, and must be reviewable even if the first pair was
+    already dismissed.
+    """
+    return frozenset(
+        text for text in (_fact_value_text(fact.get("value")) for fact in facts) if text
+    )
+
+
+def _contradiction_suggestion(
+    instance: KBInstance,
+    entity: KBEntity,
+    prop_name: str,
+    facts: Sequence[Dict[str, Any]],
+    *,
+    basis: str,
+    confidence: float,
+) -> KBSuggestion:
+    """One reviewable row for a property whose sources do not agree.
+
+    The payload shape is the one the resolve path already understands: the facts
+    that disagree, and the values a curator may keep. ``basis`` says whether the
+    disagreement is decisive (the sources state the same date) or merely
+    observed (no source says when its value holds).
+    """
+    options: List[Any] = []
+    seen: set = set()
+    for fact in facts:
+        text = _fact_value_text(fact.get("value"))
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        options.append(fact.get("value"))
+
+    statements = [
+        f"{_fact_value_text(fact.get('value'))} "
+        f"({fact.get('source_title') or fact.get('source_document_id') or 'unknown source'})"
+        for fact in facts
+    ]
+    if basis == "same_date":
+        lead = f"Two sources disagree for the same date ({facts[0].get('date') if facts else 'unknown'})"
+    else:
+        lead = "Sources state different values for the same property"
+    summary = f"{lead}: " + " vs ".join(statements[:4])
+    if len(statements) > 4:
+        summary += f" and {len(statements) - 4} more"
+    summary += "."
+
+    return KBSuggestion(
+        instance_id=instance.id,
+        suggestion_type="contradiction",
+        entity_type=entity.entity_type,
+        title=f"Contradiction on {entity.name} · {prop_name}",
+        summary=summary,
+        justification=(
+            "Same entity, same property, same fact date, different values."
+            if basis == "same_date"
+            else (
+                "Same entity, same property, different values. No source states a "
+                "validity date, so this may be a change over time rather than a "
+                "disagreement."
+            )
+        ),
+        confidence=confidence,
+        payload={
+            "entity_id": entity.id,
+            "property": prop_name,
+            "facts": list(facts),
+            "options": options,
+            "basis": basis,
+        },
+        evidence=[
+            {"title": fact.get("source_title"), "url": fact.get("source_url")} for fact in facts
+        ],
+        entity_id=entity.id,
+    )
+
+
+def _contradiction_known(
+    db: Session,
+    instance: KBInstance,
+    entity: KBEntity,
+    prop_name: str,
+    facts: Sequence[Dict[str, Any]],
+) -> bool:
+    """Whether this exact disagreement has already been put to a curator.
+
+    Matched on the value set, not on the property: a suggestion the curator
+    already dismissed is not re-litigated, but a third source bringing a third
+    value is a new question and is queued.
+    """
+    rows = (
+        db.query(KBSuggestion)
+        .filter(
+            KBSuggestion.instance_id == instance.id,
+            KBSuggestion.suggestion_type == "contradiction",
+            KBSuggestion.entity_id == entity.id,
+        )
+        .all()
+    )
+    signature = _contradiction_signature(facts)
+    for row in rows:
+        payload = row.payload or {}
+        if payload.get("property") != prop_name:
+            continue
+        known = [fact for fact in (payload.get("facts") or []) if isinstance(fact, dict)]
+        known_signature = _contradiction_signature(known)
+        if known_signature == signature:
+            return True
+        # An open question about an overlapping set of values already asks the
+        # curator about this property. Queueing the other set beside it would
+        # present one decision as two. A *dismissed* row is narrower on purpose:
+        # it is only re-litigated when the values themselves are new.
+        if row.status == "pending" and known_signature and (
+            known_signature < signature or signature < known_signature
+        ):
+            return True
+    return False
+
+
 def _record_contradiction(
     db: Session,
     instance: KBInstance,
@@ -4409,42 +4559,17 @@ def _record_contradiction(
     existing: Dict[str, Any],
     incoming: Dict[str, Any],
 ) -> None:
-    pending = (
-        db.query(KBSuggestion)
-        .filter(
-            KBSuggestion.instance_id == instance.id,
-            KBSuggestion.suggestion_type == "contradiction",
-            KBSuggestion.status == "pending",
-            KBSuggestion.entity_id == entity.id,
-        )
-        .all()
-    )
-    if any((s.payload or {}).get("property") == prop_name for s in pending):
+    """Queue a same-date disagreement seen while indexing a new fact."""
+    if _contradiction_known(db, instance, entity, prop_name, [existing, incoming]):
         return
     db.add(
-        KBSuggestion(
-            instance_id=instance.id,
-            suggestion_type="contradiction",
-            entity_type=entity.entity_type,
-            title=f"Contradiction on {entity.name} · {prop_name}",
-            summary=(
-                f"Two sources disagree for the same date: {existing.get('value')} "
-                f"({existing.get('source_title')}) vs {incoming.get('value')} "
-                f"({incoming.get('source_title')})."
-            ),
-            justification="Same entity, same property, same fact date, different values.",
+        _contradiction_suggestion(
+            instance,
+            entity,
+            prop_name,
+            [existing, incoming],
+            basis="same_date",
             confidence=0.95,
-            payload={
-                "entity_id": entity.id,
-                "property": prop_name,
-                "facts": [existing, incoming],
-                "options": [existing.get("value"), incoming.get("value")],
-            },
-            evidence=[
-                {"title": existing.get("source_title"), "url": existing.get("source_url")},
-                {"title": incoming.get("source_title"), "url": incoming.get("source_url")},
-            ],
-            entity_id=entity.id,
         )
     )
     _audit(
@@ -4454,8 +4579,132 @@ def _record_contradiction(
         actor="system",
         target_type="entity",
         target_id=entity.id,
-        detail={"property": prop_name},
+        detail={"property": prop_name, "basis": "same_date"},
     )
+
+
+def _entity_property_facts(entity: KBEntity) -> Dict[str, List[Dict[str, Any]]]:
+    """The property history, keeping only entries that are fact records."""
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    for prop, raw in (entity.properties or {}).items():
+        values = raw if isinstance(raw, list) else [raw]
+        facts = [value for value in values if isinstance(value, dict)]
+        if facts:
+            out[str(prop)] = facts
+    return out
+
+
+def _property_value_shape(
+    entities: Sequence[KBEntity],
+) -> Dict[Tuple[str, str], Tuple[int, int, int]]:
+    """(entity_type, property) → (carriers, carriers with >1 value, max values).
+
+    Read from the graph rather than the ontology because the ontology does not
+    say whether a property is single-valued. The graph shows it.
+    """
+    stats: Dict[Tuple[str, str], Tuple[int, int, int]] = {}
+    for entity in entities:
+        for prop, facts in _entity_property_facts(entity).items():
+            values = {
+                text
+                for text in (_fact_value_text(fact.get("value")) for fact in facts)
+                if text
+            }
+            if not values:
+                continue
+            key = (entity.entity_type, prop)
+            carriers, multi, largest = stats.get(key, (0, 0, 0))
+            stats[key] = (
+                carriers + 1,
+                multi + (1 if len(values) > 1 else 0),
+                max(largest, len(values)),
+            )
+    return stats
+
+
+def find_fact_contradictions(
+    db: Session, instance: KBInstance
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Disagreements already stored in the graph, and why others were dropped.
+
+    Detection at ingest only fires when a *new* fact arrives, so a queue scanned
+    before the extractor produced cross-document facts never re-examines what is
+    already there. This pass does, and it is read-only: it returns candidates and
+    writes nothing, so a test can assert the rule without a queue.
+
+    Three cases are deliberately not contradictions:
+
+    * a property the corpus uses as a set (see ``MULTIVALUED_SHARE``);
+    * values that come from a single document, which is the extractor
+      disagreeing with itself, not two sources disagreeing;
+    * values every one of which carries a different date, which is change over
+      time and is already recorded by marking the older fact stale.
+    """
+    entities = (
+        db.query(KBEntity)
+        .filter(
+            KBEntity.instance_id == instance.id,
+            KBEntity.status.notin_(("rejected",)),
+        )
+        .all()
+    )
+    shape = _property_value_shape(entities)
+    suppressed = {"multi_valued": 0, "single_source": 0, "superseded": 0}
+    candidates: List[Dict[str, Any]] = []
+
+    for entity in entities:
+        for prop, facts in _entity_property_facts(entity).items():
+            grouped: Dict[str, List[Dict[str, Any]]] = {}
+            for fact in facts:
+                text = _fact_value_text(fact.get("value"))
+                if text:
+                    grouped.setdefault(text, []).append(fact)
+            if len(grouped) < 2:
+                continue
+
+            carriers, multi, largest = shape.get((entity.entity_type, prop), (0, 0, 0))
+            if (
+                carriers >= MULTIVALUED_MIN_CARRIERS
+                and multi / carriers >= MULTIVALUED_SHARE
+            ) or largest >= MULTIVALUED_MIN_VALUES:
+                suppressed["multi_valued"] += 1
+                continue
+
+            documents = {
+                fact.get("source_document_id")
+                for fact in facts
+                if fact.get("source_document_id")
+            }
+            if len(documents) < 2:
+                suppressed["single_source"] += 1
+                continue
+
+            dated = [fact.get("date") for fact in facts if fact.get("date")]
+            if len(dated) == len(facts):
+                if len({str(value) for value in dated}) != 1:
+                    suppressed["superseded"] += 1
+                    continue
+                basis, confidence = "same_date", 0.95
+            else:
+                # At least one source does not say when its value holds. The
+                # disagreement is real; its interpretation is not certain, and
+                # the row says so.
+                basis, confidence = "undated", 0.7
+
+            # One representative per value: the queue shows each statement, and
+            # duplicates from repeated ingestion add nothing to the decision.
+            representatives = [entries[0] for entries in grouped.values()]
+            candidates.append(
+                {
+                    "entity": entity,
+                    "property": prop,
+                    "facts": representatives,
+                    "basis": basis,
+                    "confidence": confidence,
+                }
+            )
+
+    return candidates, suppressed
 
 
 def _record_unmapped(
@@ -4948,14 +5197,40 @@ def describe_suggestion(
             for fact in facts
         ]
         entity = db.get(KBEntity, payload.get("entity_id")) if payload.get("entity_id") else None
-        trigger = (
-            f"Two sources state different values for '{payload.get('property')}' on "
-            f"'{entity.name if entity else 'the same entity'}' for the same date."
+        basis = payload.get("basis") or (
+            "same_date"
+            if facts and all(fact.get("date") for fact in facts)
+            and len({str(fact.get("date")) for fact in facts}) == 1
+            else "undated"
         )
-        confidence_basis = (
-            "Fixed 0.95: the conflict is observed directly. Confidence is in the "
-            "detection, not in either value."
-        )
+        subject = entity.name if entity else "the same entity"
+        if basis == "same_date":
+            trigger = (
+                f"Two sources state different values for '{payload.get('property')}' on "
+                f"'{subject}' for the same date."
+            )
+            confidence_basis = (
+                "Fixed 0.95: the conflict is observed directly. Confidence is in the "
+                "detection, not in either value."
+            )
+            same_date_check = "yes"
+        else:
+            trigger = (
+                f"Sources state different values for '{payload.get('property')}' on "
+                f"'{subject}', and no source states when its value holds."
+            )
+            confidence_basis = (
+                "0.70: the disagreement is observed, but without a validity date it "
+                "may be a change over time rather than a conflict. Lower than the "
+                "0.95 a same-date disagreement earns."
+            )
+            same_date_check = "unknown — no source states a date"
+        if basis != "same_date":
+            caveats.append(
+                "A property can legitimately hold several values. If both statements are "
+                "true at once (a list of partners, several sector codes), dismiss this "
+                "and the pair is not raised again."
+            )
         impact = (
             f"Records which value you keep for '{payload.get('property')}'. Both facts "
             "stay in the property history, the rejected one marked as not arbitrated — "
@@ -4965,7 +5240,8 @@ def describe_suggestion(
         checks = [
             {"label": "Conflicting values", "value": str(len(facts)), "detail": "Each with its own source and date."},
             {"label": "Property", "value": str(payload.get("property") or "—"), "detail": "The field the disagreement is about."},
-            {"label": "Same fact date", "value": "yes" if len({str(f.get('date')) for f in facts}) <= 1 else "no", "detail": "Different dates are a change over time, not a contradiction."},
+            {"label": "Same fact date", "value": same_date_check, "detail": "Different dates are a change over time, not a contradiction."},
+            {"label": "Independent sources", "value": str(len({fact.get("source_document_id") for fact in facts if fact.get("source_document_id")})), "detail": "Distinct documents; one document disagreeing with itself is an extraction defect, not a contradiction."},
         ]
 
     return {
@@ -5257,6 +5533,57 @@ def generate_suggestions(
             target_type="instance",
             target_id=instance.id,
             detail={"reasons": skipped},
+        )
+
+    # Contradictions already in the graph. Indexing raises one when a new fact
+    # disagrees with a stored one; this pass re-reads what is stored, so a queue
+    # scanned after the extractor improved does not stay blind to disagreements
+    # that were never raised at ingest time.
+    db.flush()
+    contradiction_candidates, contradiction_suppressed = find_fact_contradictions(db, instance)
+    contradictions_created = 0
+    for candidate in contradiction_candidates:
+        if contradictions_created >= CONTRADICTION_SCAN_CAP:
+            break
+        entity = candidate["entity"]
+        if _contradiction_known(
+            db, instance, entity, candidate["property"], candidate["facts"]
+        ):
+            continue
+        suggestion = _contradiction_suggestion(
+            instance,
+            entity,
+            candidate["property"],
+            candidate["facts"],
+            basis=candidate["basis"],
+            confidence=candidate["confidence"],
+        )
+        db.add(suggestion)
+        contradictions_created += 1
+        created.append(
+            {
+                "type": "contradiction",
+                "title": suggestion.title,
+                "confidence": suggestion.confidence,
+            }
+        )
+    if contradiction_candidates or any(contradiction_suppressed.values()):
+        # The suppressed counts are the difference between a queue that is empty
+        # because the corpus agrees and one that is empty because every
+        # candidate was filtered. They are recorded once, not per entity.
+        _audit(
+            db,
+            instance.id,
+            "contradiction_scan",
+            actor=actor,
+            target_type="instance",
+            target_id=instance.id,
+            detail={
+                "candidates": len(contradiction_candidates),
+                "created": contradictions_created,
+                "suppressed": contradiction_suppressed,
+                "cap": CONTRADICTION_SCAN_CAP,
+            },
         )
 
     # Ontology refinements from recurring unmapped signals.
