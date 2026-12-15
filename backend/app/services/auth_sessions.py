@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 
+from app.core import runtime_settings
 from app.core.config import settings
 from app.core.security import (
     hash_password,
@@ -37,6 +38,17 @@ MIN_PASSWORD_LENGTH = int(os.getenv("AUTH_MIN_PASSWORD_LENGTH", "12"))
 PASSWORD_HISTORY = int(os.getenv("AUTH_PASSWORD_HISTORY", "5"))
 LOCKOUT_THRESHOLD = int(os.getenv("AUTH_LOCKOUT_THRESHOLD", "5"))
 LOCKOUT_MINUTES = int(os.getenv("AUTH_LOCKOUT_MINUTES", "15"))
+
+
+def _refresh_settings() -> None:
+    global MIN_PASSWORD_LENGTH, PASSWORD_HISTORY, LOCKOUT_THRESHOLD, LOCKOUT_MINUTES
+    MIN_PASSWORD_LENGTH = runtime_settings.get_int("AUTH_MIN_PASSWORD_LENGTH", 12)
+    PASSWORD_HISTORY = runtime_settings.get_int("AUTH_PASSWORD_HISTORY", 5)
+    LOCKOUT_THRESHOLD = runtime_settings.get_int("AUTH_LOCKOUT_THRESHOLD", 5)
+    LOCKOUT_MINUTES = runtime_settings.get_int("AUTH_LOCKOUT_MINUTES", 15)
+
+
+runtime_settings.register(_refresh_settings)
 
 # A bcrypt hash of a fixed string, verified against on an unknown email so a
 # missing account costs the same time as a wrong password. Without it the login

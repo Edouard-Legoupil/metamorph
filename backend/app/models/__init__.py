@@ -1,33 +1,10 @@
 """
 Database models for Metamorph application.
 
-This module contains:
-- SQL models for relational data (PostgreSQL)
-- Graph models for knowledge data (Neo4j)
+This module contains SQL models for relational data (PostgreSQL). The
+knowledge-base models live under ``app.models.sql.kb``.
 """
 
-from .sql import (
-    Website,
-    DiscoveredFile,
-    ScrapeSession,
-    IngestionJob,
-    User,
-    Team,
-    Topic,
-    AppSettings,
-    WebsiteTopic,
-    TeamMember,
-)
+from .sql import AppSettings
 
-__all__ = [
-    "Website",
-    "DiscoveredFile",
-    "ScrapeSession",
-    "IngestionJob",
-    "User",
-    "Team",
-    "Topic",
-    "AppSettings",
-    "WebsiteTopic",
-    "TeamMember",
-]
+__all__ = ["AppSettings"]

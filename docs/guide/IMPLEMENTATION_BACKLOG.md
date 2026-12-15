@@ -178,13 +178,14 @@ measured but not run over the corpus: ~60 seconds per document, ~30 hours serial
 and it must be serial because concurrent requests OOM the model server. The pilot
 is `scripts/llm_extraction_pilot.py`; the decision to spend the 30 hours is open.
 
-### Legacy surfaces
+### Legacy surfaces (retired)
 
-The single-tenant `websites`, `scraping` and `ingestion` endpoints and their
-screens still exist. The UI routes to `/kb` and they are no longer the intended
-path, but they have not been removed. The
-[UI architecture review](../ui-information-architecture-review.md) describes the
-split and what remains.
+The single-tenant surfaces — `websites`, `scraping`, `ingestion`, legacy cards,
+legacy graph, vector store, analytics, alerts, agentic content, sources, trust,
+curation, legacy templates/blocks, and the legacy users/teams/topics admin
+screens — have been removed from the backend, frontend, settings catalogue and
+`mcp/wiki`. Migration `0027_drop_legacy_tables` drops the empty legacy tables
+from the control database.
 
 ### Ontology translation
 

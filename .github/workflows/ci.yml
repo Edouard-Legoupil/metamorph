@@ -76,19 +76,13 @@ jobs:
       - name: Install MCP dependencies and pytest
         run: pip install -r mcp/kb/requirements.txt pytest pytest-asyncio
 
-      # Both servers are packaged as a top-level module directory (`kb/`,
-      # `wiki/`) and run with `python -m <pkg>.server`. The tests import that
-      # package by name, so the working directory must be its PARENT: running
-      # them from inside the package cannot resolve `import kb`.
+      # The server is packaged as a top-level module directory (`kb/`) and run
+      # with `python -m kb.server`. The tests import that package by name, so the
+      # working directory must be its PARENT: running them from inside the
+      # package cannot resolve `import kb`.
       - name: KB MCP contract tests
         working-directory: mcp
         run: python -m pytest kb/tests -q
-
-      - name: Wiki MCP contract tests
-        working-directory: mcp
-        run: |
-          pip install -r wiki/requirements.txt pyyaml
-          python -m pytest wiki/tests -q
 
   frontend:
     name: Frontend (typecheck, unit, build)

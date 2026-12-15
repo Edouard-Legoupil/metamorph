@@ -15,7 +15,7 @@ This module runs due sites on a timer. Two constraints shape it:
   every other site from being refreshed.
 
 The scheduler is deliberately in-process rather than a separate service: this
-deployment already runs APScheduler for the legacy pipeline, and a second
+deployment already runs APScheduler for knowledge-base discovery, and a second
 scheduler process would need its own supervision for one periodic query.
 """
 
@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy import text
 
+from app.core import runtime_settings
 from app.models.sql.kb import KBInstance, KBReferenceSite
 from app.services.kb.session import control_session, instance_engine, instance_session
 
@@ -38,6 +39,14 @@ log = logging.getLogger(__name__)
 # How often the timer wakes. Due-ness is computed per site from its schedule, so
 # this only bounds how late a run can start, not how often sites are crawled.
 TICK_SECONDS = int(os.getenv("KB_DISCOVERY_TICK_SECONDS", "60"))
+
+
+def _refresh_settings() -> None:
+    global TICK_SECONDS
+    TICK_SECONDS = runtime_settings.get_int("KB_DISCOVERY_TICK_SECONDS", 60)
+
+
+runtime_settings.register(_refresh_settings)
 
 # A run that has held its lock longer than this is treated as stuck; the lock is
 # advisory, so it disappears with the session that took it.
@@ -201,6 +210,9 @@ def run_due_sites() -> List[Dict[str, Any]]:
     inside one crawl, and running several sites at once competes for the same
     embedding server if ingestion follows.
     """
+    from app.core import runtime_settings
+
+    runtime_settings.refresh_if_stale()
     results: List[Dict[str, Any]] = []
     for entry in due_sites():
         result = run_site(entry)

@@ -176,6 +176,24 @@ app = FastAPI(
 # -- error contract -------------------------------------------------------
 errors.install(app)
 
+
+@app.middleware("http")
+async def _refresh_runtime_settings(request, call_next):
+    """Let other workers converge on admin settings changes.
+
+    ``refresh`` is a no-op while its cache is fresh (2 s) or when the control
+    database is unreachable; when a change is seen it updates ``os.environ`` and
+    the registered module constants before the handler runs.
+    """
+    try:
+        from app.core import runtime_settings
+
+        runtime_settings.refresh_if_stale()
+    except Exception:  # noqa: BLE001 - never fail a request on config refresh
+        pass
+    return await call_next(request)
+
+
 @app.middleware("http")
 async def _refuse_oversized_bodies(request, call_next):
     """Answer 413 before the body is read, when it is declared too large.
@@ -326,62 +344,13 @@ def _oauth_resource_metadata(request):
 
 
 # -- routers --------------------------------------------------------------
-from app.api.v1.endpoints import triplets  # noqa: E402
-from app.api.v1.endpoints.agentic_content import router as agentic_content_router  # noqa: E402
-from app.api.v1.endpoints.advanced_search import router as advanced_search_router  # noqa: E402
-from app.api.v1.endpoints.analytics import router as analytics_router  # noqa: E402
 from app.api.v1.endpoints.auth import router as auth_router  # noqa: E402
-from app.api.v1.endpoints.block_preview import router as block_preview_router  # noqa: E402
-from app.api.v1.endpoints.blocks_card import router as blocks_card_router  # noqa: E402
-from app.api.v1.endpoints.crawler_settings import router as crawler_settings_router  # noqa: E402
-from app.api.v1.endpoints.curation import router as curation_router  # noqa: E402
-from app.api.v1.endpoints.delta_alerts import router as delta_alerts_router  # noqa: E402
-from app.api.v1.endpoints.ingestion import router as ingestion_router  # noqa: E402
 from app.api.v1.endpoints.kb import router as kb_router  # noqa: E402
-from app.api.v1.endpoints.knowledge_cards import router as knowledge_cards_router  # noqa: E402
-from app.api.v1.endpoints.knowledge_graph import router as knowledge_graph_router  # noqa: E402
-from app.api.v1.endpoints.scraping import router as scraping_router  # noqa: E402
-from app.api.v1.endpoints.sources import router as sources_router  # noqa: E402
 from app.api.v1.endpoints.system import router as system_router  # noqa: E402
-from app.api.v1.endpoints.team_members import router as team_members_router  # noqa: E402
-from app.api.v1.endpoints.teams import router as teams_router  # noqa: E402
-from app.api.v1.endpoints.templates import router as templates_router  # noqa: E402
-from app.api.v1.endpoints.topics import router as topics_router  # noqa: E402
-from app.api.v1.endpoints.triplet_extraction import router as triplet_extraction_router  # noqa: E402
-from app.api.v1.endpoints.trust_routing import router as trust_routing_router  # noqa: E402
-from app.api.v1.endpoints.users import router as users_router  # noqa: E402
-from app.api.v1.endpoints.vector_store import router as vector_store_router  # noqa: E402
-from app.api.v1.endpoints.website_topics import router as website_topics_router  # noqa: E402
-from app.api.v1.endpoints.websites import router as websites_router  # noqa: E402
 
-app.include_router(triplets.router, prefix="/api/v1/triplets")
-app.include_router(ingestion_router, prefix="/api/v1/ingestion")
-app.include_router(triplet_extraction_router, prefix="/api/v1/extraction")
-app.include_router(curation_router, prefix="/api/v1/curation")
-app.include_router(templates_router, prefix="/api/v1/templates")
-app.include_router(vector_store_router, prefix="/api/v1/vector")
-app.include_router(block_preview_router, prefix="/api/v1/blocks")
-app.include_router(trust_routing_router, prefix="/api/v1/trust")
-app.include_router(delta_alerts_router, prefix="/api/v1/alerts")
 app.include_router(auth_router, prefix="/api/v1/auth")
-app.include_router(blocks_card_router, prefix="/api/v1/blocks")
-
-app.include_router(websites_router, prefix="/api/v1")
-app.include_router(users_router, prefix="/api/v1")
-app.include_router(topics_router, prefix="/api/v1")
-app.include_router(team_members_router, prefix="/api/v1")
-app.include_router(website_topics_router, prefix="/api/v1")
-app.include_router(crawler_settings_router, prefix="/api/v1")
-app.include_router(sources_router, prefix="/api/v1")
-app.include_router(teams_router, prefix="/api/v1")
-app.include_router(scraping_router, prefix="/api/v1")
 app.include_router(kb_router, prefix="/api/v1")
 app.include_router(system_router, prefix="/api/v1")
-app.include_router(knowledge_graph_router, prefix="/api/v1")
-app.include_router(knowledge_cards_router, prefix="/api/v1")
-app.include_router(agentic_content_router, prefix="/api/v1")
-app.include_router(advanced_search_router, prefix="/api/v1")
-app.include_router(analytics_router, prefix="/api/v1")
 
 
 # -- operations endpoints -------------------------------------------------
@@ -394,12 +363,9 @@ def health_check():
     be dead code that answers index.html with a 200 no matter what the
     application is doing.
     """
-    from app.services.vector_store import vector_store_service
-
     return {
         "status": "ok",
         "environment": settings.environment,
-        "vector_store": "ready" if not vector_store_service.ensure_ready() else "degraded",
     }
 
 

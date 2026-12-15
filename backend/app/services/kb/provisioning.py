@@ -219,6 +219,23 @@ def ensure_instance_schema(engine: Engine) -> None:
             except Exception as exc:  # a table that does not exist yet is not an error
                 log.debug("Schema step skipped (%s): %s", statement.split()[2], exc)
 
+    # Backfill the normalised fact table once the migration transaction has
+    # committed (it is created by migration 0029). Skipped when already filled.
+    try:
+        from app.services.kb import facts as facts_lib
+
+        facts_lib.backfill_from_entities(engine)
+    except Exception as exc:  # noqa: BLE001 - a failed backfill must not block boot
+        log.warning("Fact-table backfill skipped: %s", exc)
+
+    # Project existing ontology versions into the queryable term table.
+    try:
+        from app.services.kb import ontology_terms
+
+        ontology_terms.backfill_ontology_terms(engine)
+    except Exception as exc:  # noqa: BLE001 - terms are a projection, not a gate
+        log.warning("Ontology-term backfill skipped: %s", exc)
+
 
 def provision_database(row: KBInstance) -> str:
     name = row.database_name or database_name_for(row.slug)
@@ -433,9 +450,26 @@ def create_instance(
     *,
     seed_demo: bool = False,
     ontology_preset: Optional[str] = None,
+    ontology_ttl: Optional[str] = None,
+    generate_templates: Optional[bool] = None,
     actor: str = "metamorph",
 ) -> KBInstance:
     from . import service  # local import: service depends on provisioning
+
+    if seed_demo and ontology_ttl is not None:
+        raise ValueError(
+            "A demonstration instance cannot be combined with an uploaded ontology."
+        )
+    # Validate before creating any row: a bad ontology must fail the request
+    # cleanly, not leave a provisioning_failed instance behind to delete.
+    if ontology_ttl is not None:
+        from . import ontology as ontology_lib
+
+        report = ontology_lib.validate_ttl(ontology_ttl)
+        if not report["valid"]:
+            raise ValueError(
+                "The uploaded ontology is not valid: " + "; ".join(report["errors"][:5])
+            )
 
     control = control_session()
     try:
@@ -463,7 +497,12 @@ def create_instance(
                 service.seed_demo_instance(db, instance, actor=actor)
             else:
                 service.bootstrap_ontology(
-                    db, instance, preset=ontology_preset, actor=actor
+                    db,
+                    instance,
+                    preset=ontology_preset,
+                    ontology_ttl=ontology_ttl,
+                    generate_templates=generate_templates,
+                    actor=actor,
                 )
             version = instance.ontology_version
 

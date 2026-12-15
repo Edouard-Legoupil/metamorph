@@ -52,6 +52,7 @@ TASK_RUN_PIPELINE = "run_pipeline"
 TASK_REGENERATE_PAGE = "regenerate_page"
 TASK_REFRESH_STALE_CARDS = "refresh_stale_cards"
 TASK_REGENERATE_ALL_CARDS = "regenerate_all_cards"
+TASK_DOCUMENT_PROCESS = "document_process"
 
 ProgressFn = Callable[[str, int, int], None]
 
@@ -156,6 +157,31 @@ def _refresh_stale_cards(
     }
 
 
+def _document_process(
+    db: Session, instance_id: str, job_id: str, params: Dict[str, Any], on_progress: ProgressFn
+) -> Dict[str, Any]:
+    """Re-ingest or re-extract one document, reporting progress and advice.
+
+    The single-document counterpart of ``run_pipeline``: the progress callback
+    reaches every expensive stage (chunking, each embedding, each model-read
+    chunk, graph indexing) and the result carries the curation advice shown in
+    the progress modal when the job completes.
+    """
+    instance = db.get(service.KBInstance, instance_id)
+    result = service.process_document(
+        db,
+        instance,
+        params["document_id"],
+        action=params.get("action") or "ingest",
+        params=params.get("params"),
+        save_params=bool(params.get("save_params")),
+        reindex=bool(params.get("reindex", True)),
+        actor=params.get("actor") or "system",
+        on_progress=on_progress,
+    )
+    return result
+
+
 def _regenerate_all_cards(
     db: Session, instance_id: str, job_id: str, params: Dict[str, Any], on_progress: ProgressFn
 ) -> Dict[str, Any]:
@@ -184,6 +210,7 @@ _HANDLERS: Dict[str, tuple] = {
     TASK_REGENERATE_PAGE: (_regenerate_page, QUEUE_MODEL),
     TASK_REFRESH_STALE_CARDS: (_refresh_stale_cards, QUEUE_MODEL),
     TASK_REGENERATE_ALL_CARDS: (_regenerate_all_cards, QUEUE_MODEL),
+    TASK_DOCUMENT_PROCESS: (_document_process, QUEUE_MODEL),
 }
 
 

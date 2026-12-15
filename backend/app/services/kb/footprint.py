@@ -28,6 +28,8 @@ import logging
 import os
 from typing import Any, Dict, Optional
 
+from app.core import runtime_settings
+
 log = logging.getLogger(__name__)
 
 # Populated once from the environment; a malformed file is a warning, not a crash.
@@ -230,3 +232,8 @@ def _ecologits_available() -> bool:
         return True
     except Exception:
         return False
+
+# The coefficient/price tables are read from files named by environment
+# variables; a change in the administration screen should be picked up without
+# a restart, so drop the memoised tables on a settings refresh.
+runtime_settings.register(reset_cache)

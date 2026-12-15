@@ -24,6 +24,11 @@ from typing import Any, Dict, List, Optional
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Imported before Settings() is constructed: its module-level bootstrap injects
+# persisted admin overrides into os.environ so Pydantic and every service module
+# imported afterwards see the effective values.
+from app.core import runtime_settings
+
 # Values that must never reach production.
 _INSECURE_SECRETS = {
     "devsecret",
@@ -100,35 +105,19 @@ class Settings(BaseSettings):
         in {"1", "true", "yes", "on"}
     )
     rate_limit_per_minute: int = Field(
-        default_factory=lambda: int(
-            os.getenv("RATE_LIMIT_REQUESTS_PER_MINUTE")
-            or os.getenv("RATE_LIMIT_PER_MINUTE")
-            or "600"
-        )
+        default_factory=lambda: int(os.getenv("RATE_LIMIT_REQUESTS_PER_MINUTE") or "600")
     )
     rate_limit_auth_per_minute: int = Field(
         default_factory=lambda: int(os.getenv("RATE_LIMIT_AUTH_PER_MINUTE", "60"))
     )
 
-    @property
-    def rate_limit_requests_per_minute(self) -> int:
-        """Backwards-compatible alias used by the crawler settings screen."""
-        return self.rate_limit_per_minute
-
-    # -- storage -----------------------------------------------------------
-    minio_access_key: str = Field(default_factory=lambda: os.getenv("MINIO_ACCESS_KEY", ""))
-    minio_secret_key: str = Field(default_factory=lambda: os.getenv("MINIO_SECRET_KEY", ""))
-    minio_endpoint: str = Field(default_factory=lambda: os.getenv("MINIO_ENDPOINT", ""))
-    minio_bucket: str = Field(default_factory=lambda: os.getenv("MINIO_BUCKET", "metamorph"))
-
-    # -- source discovery --------------------------------------------------
+    # -- Cloudflare Access deployment fallback -----------------------------
+    # A reference site can carry its own service token; these are the
+    # deployment-wide fallback for a site that names none.
     cf_access_client_id: str = Field(default_factory=lambda: os.getenv("cfAccessClientId", ""))
     cf_access_client_secret: str = Field(
         default_factory=lambda: os.getenv("cfAccessClientSecret", "")
     )
-    # Empty by default: a Cloudflare Access token endpoint belongs to the
-    # deployment's own Access domain, so a global default cannot be correct.
-    # A hardcoded one used to make a working service token look broken.
     cf_token_url: str = Field(default_factory=lambda: os.getenv("CF_TOKEN_URL", ""))
 
     # -- frontend ----------------------------------------------------------
@@ -157,29 +146,8 @@ class Settings(BaseSettings):
     log_level: str = Field(default_factory=lambda: os.getenv("LOG_LEVEL", "INFO"))
     log_format: str = Field(default_factory=lambda: os.getenv("LOG_FORMAT", "json"))
 
-    # -- preview service ---------------------------------------------------
-    preview_cache_dir: str = Field(default_factory=lambda: os.getenv("PREVIEW_CACHE_DIR", "/tmp/preview_cache"))
-    max_preview_length: int = Field(default_factory=lambda: int(os.getenv("MAX_PREVIEW_LENGTH", "1000")))
-    max_preview_file_size: int = Field(
-        default_factory=lambda: int(os.getenv("MAX_PREVIEW_FILE_SIZE", "10485760"))
-    )
-
-    # -- crawler defaults (used by the legacy crawler settings screen) -----
-    custom_user_agent: str = Field(
-        default_factory=lambda: os.getenv("CRAWLER_USER_AGENT", "MetamorphBot/1.0 (+knowledge base)")
-    )
-    default_crawl_delay: float = Field(default_factory=lambda: float(os.getenv("CRAWL_DELAY", "1.0")))
-    default_max_depth: int = Field(default_factory=lambda: int(os.getenv("CRAWL_MAX_DEPTH", "3")))
-    default_max_pages: int = Field(default_factory=lambda: int(os.getenv("CRAWL_MAX_PAGES", "50")))
-    default_respect_robots: bool = Field(default=True)
-    default_same_domain_only: bool = Field(default=True)
-    default_discover_files: bool = Field(default=True)
-    default_file_types: List[str] = Field(
-        default_factory=lambda: ["pdf", "docx", "xlsx", "pptx", "html"]
-    )
-
     # -- knowledge base ----------------------------------------------------
-    kb_extraction_mode: str = Field(default_factory=lambda: os.getenv("KB_EXTRACTION_MODE", "rules"))
+    kb_extraction_mode: str = Field(default_factory=lambda: os.getenv("KB_EXTRACTION_MODE", "auto"))
     kb_extraction_on_ingest: bool = Field(
         default_factory=lambda: os.getenv("KB_EXTRACTION_ON_INGEST", "on").lower()
         not in {"off", "0", "false", "no"}
@@ -198,7 +166,6 @@ class Settings(BaseSettings):
         "cors_origins",
         "trusted_proxies",
         "outbound_allowed_cidrs",
-        "default_file_types",
         mode="before",
     )
     @classmethod
@@ -264,3 +231,30 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+def _refresh_settings() -> None:
+    """Re-read the fields code reads from the Settings object (live settings).
+
+    Boot-wired fields (CORS, trusted hosts, rate limits, logging, build dir,
+    database URL) are marked restart-required and are deliberately not changed
+    here; they are injected by ``runtime_settings.bootstrap`` on the next start.
+    """
+    settings.secret_key = runtime_settings.get_str("SECRET_KEY", "devsecret")
+    settings.mcp_api_keys = (
+        _split_list(runtime_settings.get_str("MCP_API_KEY", "changeme")) or ["changeme"]
+    )
+    settings.session_ttl_hours = runtime_settings.get_int("SESSION_TTL_HOURS", 72)
+    settings.outbound_allowed_cidrs = _split_list(
+        runtime_settings.get_str("OUTBOUND_ALLOWED_CIDRS", "")
+    )
+    settings.cf_access_client_id = runtime_settings.get_str("cfAccessClientId", "")
+    settings.cf_access_client_secret = runtime_settings.get_str("cfAccessClientSecret", "")
+    settings.cf_token_url = runtime_settings.get_str("CF_TOKEN_URL", "")
+    settings.api_public_base_url = runtime_settings.get_str("API_PUBLIC_BASE_URL", "")
+    settings.kb_extraction_mode = runtime_settings.get_str("KB_EXTRACTION_MODE", "auto")
+    settings.kb_extraction_on_ingest = runtime_settings.get_bool("KB_EXTRACTION_ON_INGEST", True)
+    settings.kb_docs_dir = runtime_settings.get_str("KB_DOCS_DIR", None) or None
+
+
+runtime_settings.register(_refresh_settings)

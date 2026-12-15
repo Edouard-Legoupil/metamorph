@@ -37,10 +37,10 @@ This guide provides comprehensive instructions for deploying the Metamorph syste
   embeddings server and a cross-encoder if you want semantic search and
   reranking. Without them the pipeline runs in rules mode
 
-Nothing else is required. There is **no object store** (`STORAGE_PROVIDER=local`
-writes originals to a mounted volume), **no graph database** (the graph is
-PostgreSQL tables), **no search engine** (pgvector plus a term match in the same
-database) and **no wiki product** (cards are rows rendered by the application).
+Nothing else is required. There is **no object store** (originals live on a
+mounted volume), **no graph database** (the graph is PostgreSQL tables), **no
+search engine** (pgvector plus a term match in the same database) and **no wiki
+product** (cards are rows rendered by the application).
 
 **Redis is optional.** It is the broker for the Celery workers and carries
 nothing else — not a cache, not a session store. With `KB_JOB_BACKEND=thread`
@@ -232,7 +232,7 @@ One workflow, `.github/workflows/ci.yml`, runs on every push to `main`:
 1. **Backend** — `ruff` over `app` and `tests`, then the full pytest suite
    against a PostgreSQL service container (the suite provisions its own schema).
 2. **Frontend** — `tsc --noEmit`, `vitest`, and a production `vite build`.
-3. **MCP servers** — the KB and wiki contract suites.
+3. **MCP servers** — the KB contract suite.
 
 It does **not** deploy. Publishing an image is an operator action.
 
@@ -257,8 +257,8 @@ docker compose pull
 docker compose up -d
 ```
 
-The MCP servers are separate images when you run them (`mcp/kb/Containerfile`,
-`mcp/wiki/Containerfile`); see [deploy/README.md](deploy/README.md).
+The knowledge-base MCP server is a separate image (`mcp/kb/Containerfile`); see
+[deploy/README.md](deploy/README.md).
 
 ## Monitoring and Logging
 

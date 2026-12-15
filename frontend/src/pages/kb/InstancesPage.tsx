@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { kbDelete, kbGet, kbPatch, kbPost, statusTone } from "./kbApi";
+import { kbDelete, kbGet, kbPatch, kbPost, readFileText, statusTone } from "./kbApi";
 import InstanceDetailsForm from "./InstanceDetailsForm";
 
 interface InstanceRow {
@@ -29,7 +29,31 @@ interface InstanceRow {
   };
 }
 
-type CreateMode = "core" | "demo";
+type CreateMode = "core" | "blank" | "ttl" | "demo";
+
+/** The shape returned by POST /ontology/validate. */
+interface OntologyValidation {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  stats: {
+    entity_types?: number;
+    relationships?: number;
+    datatype_properties?: number;
+    concept_schemes?: number;
+  };
+  // Concrete types a default card template would be generated for.
+  template_types?: string[];
+  summary?: {
+    name?: string | null;
+    version?: string | null;
+    source?: string | null;
+    namespace?: string | null;
+    description?: string | null;
+    entity_types?: Array<{ name: string; label?: string; parent?: string | null; properties?: number }>;
+    relationships?: Array<{ name: string; from?: string | null; to?: string | null }>;
+  };
+}
 
 /** Bytes as a short human size. Null means "not provisioned yet", not zero. */
 function formatBytes(value: number | null | undefined): string {
@@ -61,6 +85,16 @@ export default function KBInstancesPage() {
   const [description, setDescription] = useState("");
   const [mode, setMode] = useState<CreateMode>("core");
   const [busy, setBusy] = useState(false);
+  // The uploaded ontology: its text is sent back on create, and the validation
+  // report is what lets the submit button allow it.
+  const [ttlText, setTtlText] = useState("");
+  const [ttlFileName, setTtlFileName] = useState<string | null>(null);
+  const [ttlReport, setTtlReport] = useState<OntologyValidation | null>(null);
+  const [ttlBusy, setTtlBusy] = useState(false);
+  // Generating default card templates for an uploaded ontology is an explicit
+  // choice, off by default: the ontology's types are the curator's own and up
+  // to 24 generic templates is not obviously what they want.
+  const [generateTemplates, setGenerateTemplates] = useState(false);
   // A one-line confirmation: duplicating and copy-link both need to say what
   // happened, and neither is worth a modal.
   const [notice, setNotice] = useState<string | null>(null);
@@ -83,17 +117,47 @@ export default function KBInstancesPage() {
     load();
   }, []);
 
+  const validateTtl = async (file: File | undefined) => {
+    if (!file) return;
+    setTtlBusy(true);
+    setTtlReport(null);
+    setError(null);
+    try {
+      const text = await readFileText(file);
+      setTtlText(text);
+      setTtlFileName(file.name);
+      const report = await kbPost<OntologyValidation>("/ontology/validate", {
+        ttl: text,
+        filename: file.name,
+      });
+      setTtlReport(report);
+    } catch (err: any) {
+      setError(err.message);
+      setTtlText("");
+      setTtlFileName(null);
+    } finally {
+      setTtlBusy(false);
+    }
+  };
+
   const create = async (): Promise<InstanceRow | null> => {
-    // The preset is chosen at creation and applied by the bootstrap, so there is
-    // no second call to fix it up afterwards. A new instance always starts with
-    // a working vocabulary: an empty ontology extracts nothing, so "empty" was
-    // never a neutral option — it was a broken one.
-    const created = await kbPost<{ instance: InstanceRow }>("/instances", {
+    // The preset (or the uploaded Turtle ontology) is chosen at creation and
+    // applied by the bootstrap, so there is no second call to fix it up
+    // afterwards. "blank" is a real choice: no types, no templates, no preset.
+    const payload: Record<string, unknown> = {
       name: name || "Untitled knowledge base",
       description: description || null,
       seed_demo: mode === "demo",
-      ontology_preset: mode === "demo" ? null : mode,
-    });
+      ontology_preset: mode === "core" ? "core" : mode === "blank" ? "empty" : null,
+    };
+    if (mode === "ttl") {
+      if (!ttlText || !ttlReport?.valid) {
+        throw new Error("Choose a valid .ttl ontology file before creating the instance.");
+      }
+      payload.ontology_ttl = ttlText;
+      payload.generate_templates = generateTemplates;
+    }
+    const created = await kbPost<{ instance: InstanceRow }>("/instances", payload);
     return created.instance;
   };
 
@@ -107,6 +171,11 @@ export default function KBInstancesPage() {
       setShowCreate(false);
       setName("");
       setDescription("");
+      setMode("core");
+      setTtlText("");
+      setTtlFileName(null);
+      setTtlReport(null);
+      setGenerateTemplates(false);
       await load();
       navigate(`/kb/${created.id}`);
     } catch (err: any) {
@@ -217,8 +286,8 @@ export default function KBInstancesPage() {
           <div className="ds-card__header">
             <h2 className="ds-card__title">Create a knowledge base</h2>
             <p className="ds-card__description">
-              Every instance starts with a working vocabulary, because an ontology with no types
-              extracts nothing. You can replace or edit it later; nothing here is irreversible.
+              Start from a starter vocabulary, an uploaded Turtle ontology, or a blank knowledge base.
+              You can replace or edit the ontology later; nothing here is irreversible.
             </p>
           </div>
           <div className="ds-field">
@@ -241,6 +310,20 @@ export default function KBInstancesPage() {
                   "broad enough to extract.",
               },
               {
+                key: "blank",
+                title: "Blank knowledge base",
+                body:
+                  "No ontology and no card templates. Start from nothing and upload a .ttl or add " +
+                  "types in the Ontology panel — a blank instance extracts nothing until an ontology exists.",
+              },
+              {
+                key: "ttl",
+                title: "Upload my own ontology (.ttl)",
+                body:
+                  "A Turtle ontology file you provide. It is validated before the instance is created: " +
+                  "class declarations, relationship targets, duplicate names and syntax are checked.",
+              },
+              {
                 key: "demo",
                 title: "Full demonstration",
                 body:
@@ -249,7 +332,15 @@ export default function KBInstancesPage() {
               },
             ].map((option) => (
               <label key={option.key} style={{ display: "flex", gap: "var(--space-2)", alignItems: "flex-start", marginBottom: "var(--space-2)" }}>
-                <input type="radio" name="mode" checked={mode === option.key} onChange={() => setMode(option.key as CreateMode)} />
+                <input
+                  type="radio"
+                  name="mode"
+                  checked={mode === option.key}
+                  onChange={() => {
+                    setMode(option.key as CreateMode);
+                    setError(null);
+                  }}
+                />
                 <span>
                   <strong>{option.title}</strong>
                   <span className="ds-field__hint">{option.body}</span>
@@ -257,8 +348,118 @@ export default function KBInstancesPage() {
               </label>
             ))}
           </fieldset>
+          {mode === "ttl" && (
+            <div className="ds-field">
+              <label htmlFor="kb-ontology-ttl">Turtle ontology file (.ttl)</label>
+              <input
+                id="kb-ontology-ttl"
+                type="file"
+                accept=".ttl,.turtle,text/turtle"
+                onChange={(event) => validateTtl(event.target.files?.[0])}
+                disabled={busy || ttlBusy}
+              />
+              <p className="ds-field__hint">
+                The file is read and validated before the instance is created — an invalid file is
+                not imported partially.
+              </p>
+              {ttlBusy && (
+                <p className="ds-field__hint" role="status">
+                  Validating {ttlFileName || "file"}…
+                </p>
+              )}
+              {ttlReport?.valid && (
+                <div className="ds-alert ds-alert--success" role="status" style={{ marginTop: "var(--space-2)", marginBottom: 0 }}>
+                  <i className="fa-solid fa-circle-check" aria-hidden="true" />
+                  <div>
+                    <p className="ds-alert__body" style={{ margin: 0 }}>
+                      <strong>Valid Turtle ontology.</strong>{" "}
+                      {ttlReport.summary?.name || ttlFileName} — {ttlReport.stats.entity_types ?? 0}{" "}
+                      entity types, {ttlReport.stats.relationships ?? 0} relationships,{" "}
+                      {ttlReport.stats.datatype_properties ?? 0} properties.
+                    </p>
+                    {(ttlReport.summary?.entity_types?.length ?? 0) > 0 && (
+                      <p className="ds-field__hint" style={{ margin: "var(--space-1) 0 0" }}>
+                        Types:{" "}
+                        {ttlReport.summary!.entity_types!.slice(0, 12).map((t) => t.label || t.name).join(", ")}
+                        {ttlReport.summary!.entity_types!.length > 12
+                          ? ` … +${ttlReport.summary!.entity_types!.length - 12} more`
+                          : ""}
+                      </p>
+                    )}
+                    {ttlReport.warnings.length > 0 && (
+                      <ul className="ds-field__hint" style={{ margin: "var(--space-1) 0 0", paddingLeft: "1.2rem" }}>
+                        {ttlReport.warnings.slice(0, 6).map((warning) => (
+                          <li key={warning}>{warning}</li>
+                        ))}
+                        {ttlReport.warnings.length > 6 && (
+                          <li>+{ttlReport.warnings.length - 6} more warning(s).</li>
+                        )}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+              )}
+              {ttlReport?.valid && (
+                <label
+                  htmlFor="kb-generate-templates"
+                  style={{ display: "flex", gap: "var(--space-2)", alignItems: "flex-start", marginTop: "var(--space-3)" }}
+                >
+                  <input
+                    id="kb-generate-templates"
+                    type="checkbox"
+                    checked={generateTemplates}
+                    onChange={(event) => setGenerateTemplates(event.target.checked)}
+                    disabled={(ttlReport.template_types || []).length === 0}
+                  />
+                  <span>
+                    <strong>
+                      Generate default card templates
+                      {(ttlReport.template_types || []).length > 0
+                        ? ` for ${ttlReport.template_types!.length} concrete type${
+                            ttlReport.template_types!.length === 1 ? "" : "s"
+                          }`
+                        : ""}
+                    </strong>
+                    {(ttlReport.template_types || []).length > 0 && (
+                      <span className="ds-field__hint">
+                        {" "}
+                        {ttlReport.template_types!.slice(0, 8).join(", ")}
+                        {ttlReport.template_types!.length > 8
+                          ? ` … +${ttlReport.template_types!.length - 8} more`
+                          : ""}
+                      </span>
+                    )}
+                    <span className="ds-field__hint" style={{ display: "block" }}>
+                      Optional and off by default. A card suggestion needs a template; without one,
+                      card suggestions are not proposed for these types. You can also create templates
+                      later in Card templates — with the guided AI assistant or as defaults.
+                    </span>
+                  </span>
+                </label>
+              )}
+              {ttlReport && !ttlReport.valid && (
+                <div className="ds-alert ds-alert--danger" role="alert" style={{ marginTop: "var(--space-2)", marginBottom: 0 }}>
+                  <i className="fa-solid fa-triangle-exclamation" aria-hidden="true" />
+                  <div>
+                    <p className="ds-alert__body" style={{ margin: 0 }}>
+                      <strong>This ontology cannot be used.</strong> Fix the following and upload it again:
+                    </p>
+                    <ul style={{ margin: "var(--space-1) 0 0", paddingLeft: "1.2rem" }}>
+                      {ttlReport.errors.map((problem) => (
+                        <li key={problem}>{problem}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
           <div style={{ display: "flex", gap: "var(--space-2)" }}>
-            <button type="submit" className="ds-btn ds-btn--primary" disabled={busy}>
+            <button
+              type="submit"
+              className="ds-btn ds-btn--primary"
+              disabled={busy || (mode === "ttl" && (ttlBusy || !ttlReport?.valid))}
+            >
               {busy ? "Creating…" : "Create instance"}
             </button>
             <button type="button" className="ds-btn ds-btn--ghost" onClick={() => setShowCreate(false)}>

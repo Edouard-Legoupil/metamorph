@@ -74,6 +74,56 @@ many documents mention it.
 - **Auto-accept never creates a card.** `POST /suggestions/auto-accept` applies
   `card_update` only. A new card asserts that a concept exists and that the corpus
   has something to say about it; that is a person's call.
+- **Re-ingestion and re-extraction are watched jobs with an ingestion report.**
+  Clicking *Re-ingest & re-index* or *Save & re-extract* in a document's modal
+  queues a background job and opens a progress modal (stage text and percentage:
+  chunking, embedding each chunk, model-read chunks, graph indexing). Closing the
+  page does not stop the job. On completion the modal shows the extraction
+  summary plus an ingestion report: checks (`ok`/`warning`/`attention`),
+  prioritised recommendations (for example raise `llm_max_chunks` or
+  `llm_budget_seconds` when coverage was truncated, switch `mode` to `auto`/`llm`
+  when rules produced no fact, widen `KB_EXTRACTION_LANGUAGES` when the language
+  is unsupported), and an ordered *What to look at* list (coverage line, rejected
+  candidates and their reasons, unmapped signals, per-chunk reads, the extracted
+  Markdown). Parameter recommendations can be loaded into the per-document form
+  with one click and re-run. The same report is always available in the document
+  modal and from `GET …/documents/{id}/ingestion-advice`.
+- **Contradictions carry a stable conflict kind.** Beyond the detection basis
+  (`same_date`, `overlapping_intervals`, `single_valued_relation`, `undated`),
+  every contradiction suggestion payload has a `conflict_kind`:
+  `numerical_discrepancy` (both values numeric and different),
+  `temporal_inconsistency` (overlapping validity periods disagree),
+  `single_valued_conflict`, or `source_contradiction`. The suggestion detail and
+  summary use it, and API consumers can filter/group on it without parsing
+  prose. Disjoint validity periods are change over time, not contradictions.
+- **Evidence quotes are verified before a model fact enters the graph.** Every
+  model-extracted fact carries its quote and verification status; a quote not
+  found in the source chunk is held as `evidence_not_found`, and the modal shows
+  the status and quote beside each triple/property fact. Switch the per-document
+  `evidence_policy` to `require` to hold facts the model returned without a
+  quote, or to `off` to disable the check.
+- **A rejected candidate can be restored.** Extraction validation rejects names
+  that cannot be things of their type; the document modal lists them under
+  *Rejected candidates* with a **Restore** button. Restoring moves the candidate
+  into the accepted facts, writes it into the graph (entity, relationship or
+  property fact), records an audit event, and stores an override on the
+  document (`crawl_metadata.restored_rejections`) so later re-extraction or
+  re-ingestion does not reject it again. The original rejection reason is kept
+  in the override record. Older records without a stored candidate can still
+  restore entity rejections; triples and properties require one re-extraction
+  first so the candidate payload is recorded.
+- **A contradiction decision is written to the graph, not only to the queue.**
+  Accepting a `contradiction` marks the chosen fact `arbitration="chosen"` and the
+  others `arbitration="rejected"` — in the entity's property history and in the
+  indexed `kb_facts` rows (`arbitration_suggestion_id`, `arbitrated_at`,
+  `arbitrated_by`, indexed by `ix_kb_facts_arbitration`). For a single-valued
+  relation contradiction, the winning edge is `confirmed` and the losing edge(s)
+  `rejected`, with the decision recorded in their `provenance.arbitration`.
+  Rejected facts and rejected edges are excluded from cards, narratives,
+  eligibility checks, graph views, MCP queries and subsequent contradiction
+  scans; reverting the suggestion restores the previous arbitration and edge
+  states. The decision and its reason are stored in the suggestion payload and
+  the audit log.
 
 ---
 
@@ -90,6 +140,82 @@ and a `mode`:
 
 `mode` travels with the content on purpose. An empty string would read as *"there
 is nothing on this subject"* when the truth may be that the model was unreachable.
+
+### Graph nodes and section links
+
+A card is built on one or more graph nodes: its **primary node** (the entity the
+card is about) plus any additional linked nodes (a country card supported by its
+settlements and operations). In the card editor you add or remove linked nodes
+from the node bar.
+
+Each section can be linked to specific graph nodes and properties. A link is
+either a whole node (all its recorded properties and direct relationships) or a
+single property on a node. When links are set, the section draws its evidence —
+for both the narrative summary and the facts-only fallback — from exactly those
+links; an unlinked section keeps the automatic topic-matching selection. Links
+are saved immediately when edited; regenerate the section to rewrite its text
+from the new links.
+
+### Editing a template: graph sources and ontology fields
+
+A template section's **graph sources** and **ontology fields** are multi-select
+pickers built from the knowledge base's current ontology — no free-text typing
+required:
+
+- *Graph sources*: tick one or more ontology entity types (each adds a
+  “`<Type> nodes`” source, and an existing phrase that mentions a type shows as
+  ticked), or add custom sources such as `entity properties`.
+- *Ontology fields*: tick several properties of the selected entity type and
+  relationships declared by the ontology in the same section; selected fields
+  appear as removable chips, and a field not declared for the type is flagged
+  in red so it can be removed or the entity type changed.
+
+Both pickers support filtering. The same pickers are used in the guided AI
+template creation flow.
+
+### Exporting and importing a card definition
+
+A card template can be downloaded as a YAML file (`.yaml`) and imported into
+another knowledge base. YAML is the format because a definition is mostly prose
+(section instructions and curation notes), the authored knowledge-card
+definition is already YAML, and the file stays readable in a diff or a review;
+JSON is accepted too since YAML parses it.
+
+One definition:
+
+```yaml
+kind: metamorph.card-template
+apiVersion: metamorph/v1
+template:
+  entity_type: Country
+  card_code: KC-COUNTRY
+  name: Country Profile Card
+  description: A concise profile of a country.
+  sections:
+    - key: overview
+      name: Overview
+      word_limit: 300
+      instructions: |
+        Summarise the country's identity in two paragraphs...
+      graph_sources: [entity properties]
+      fields: [iso3, population]
+      curation_note: Check the figures against the latest source.
+      live: false
+  eligibility:
+    min_documents: 1
+    required_any_properties: [iso3]
+```
+
+A bundle of every template uses `kind: metamorph.card-template-list` with a
+`templates:` list. `is_default`, row ids and timestamps are deliberately not
+part of the file: an imported template is created as a new custom template.
+
+In **Card templates**, **Export all (.yaml)** downloads the bundle, each
+template card has **Export .yaml**, and **Import (.yaml)** validates a file
+against the target instance's ontology and compliance rules before showing a
+preview; a real import is all-or-nothing and creates nothing while any
+definition has an error. Eligibility names (required properties/relationships)
+are checked against the ontology as well.
 
 ### Editing
 
@@ -210,3 +336,26 @@ without paginating the whole log.
 
 For the schema behind all of this, see [DATABASE.md](./DATABASE.md). For the
 stages that produce the queue, see [PIPELINE.md](./PIPELINE.md).
+
+---
+
+## Reading an extraction and tuning it per document
+
+Every document's details view (Registry → **Details**) opens the ingestion
+record in a modal:
+
+- **Extraction record** — method, version, coverage (chunks/characters read,
+  truncation, time-budget stop), per-chunk yields, the actual **triples**
+  recorded (subject, predicate, object, types, confidence), property facts,
+  declared entities, rejected candidates with their reasons, unmapped signals,
+  graph-registration counts and the extraction history.
+- **Per-document extraction parameters** — the deployment defaults are shown;
+  overriding a value applies to this document only. **Save & re-extract** saves
+  the overrides, runs extraction with them, re-indexes the document and records
+  a new extraction version. **Re-extract with saved parameters** does the same
+  without changing the overrides.
+
+The curated loop is: run with defaults, open the extracted Markdown and the
+recorded triples, then tune only the document that needs a deeper or cheaper
+read. The detailed parameter list and defaults are served by
+`GET /api/v1/kb/extraction/params`.

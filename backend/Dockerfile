@@ -32,10 +32,6 @@ COPY ./backend/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 COPY ./backend /app
 COPY --from=frontend /frontend/dist /app/frontend_dist
-# Master input-source registry. Baked in so the image is self-contained; the
-# quadlet mounts the host copy over /app/registry so edits are picked up without
-# a rebuild.
-COPY ./registry /app/registry
 # Authored artefacts used by the Knowledge Base Builder: the UNHCR ontology and
 # the six knowledge-card templates. They are inputs to the demo/seed path, so the
 # image must carry them alongside the code.

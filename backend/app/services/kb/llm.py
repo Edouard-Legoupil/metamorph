@@ -32,9 +32,19 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
+from app.core import runtime_settings
+
 log = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "180"))
+
+
+def _refresh_settings() -> None:
+    global DEFAULT_TIMEOUT
+    DEFAULT_TIMEOUT = runtime_settings.get_float("LLM_TIMEOUT", 180.0)
+
+
+runtime_settings.register(_refresh_settings)
 # Rough characters-per-token for mixed English/French prose. Only used when the
 # provider does not report usage; the row says ``estimated: true``.
 _CHARS_PER_TOKEN = 3.7

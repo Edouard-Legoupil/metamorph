@@ -7,25 +7,13 @@ by not using a purpose-built engine.
 
 ---
 
-## 1. Two graphs, and which one is live
+## 1. One graph
 
-There are two entity schemas in this repository, and confusing them is the most
-common way to read the wrong table.
-
-| | Legacy graph | Knowledge-base graph |
-|---|---|---|
-| Tables | `kg_entities`, `kg_relationships` | `kb_entities`, `kb_relationships`, `kb_entity_mentions` |
-| Database | control (`metamorph`) | one per knowledge base (`kb_<slug>`) |
-| Written by | `services/ingestion/`, `knowledge_graph.py`, `graph_store.py` | `services/kb/service.py` via `index_document` |
-| Read by | `/api/v1/knowledge-graph/*`, `mcp/wiki` | `/api/v1/kb/instances/{id}/graph`, `mcp/kb` |
-| State | empty on a `/kb` deployment | the live graph |
-
-`kg_*` is the single-tenant schema the earlier ingestion pipeline wrote. It is kept
-because those endpoints and the legacy wiki server still read it, and it is
-expected to be empty here. **Any new work should use `kb_entities`.**
-
-The two share one idea: entities and typed edges in relational tables, traversed
-with `WITH RECURSIVE` rather than Cypher.
+The graph is the knowledge base's own tables — `kb_entities`, `kb_relationships`
+and `kb_entity_mentions` — in that knowledge base's database (`kb_<slug>`),
+written by `services/kb/service.py` via `index_document` and read by
+`/api/v1/kb/instances/{id}/graph` and `mcp/kb`. Entities and typed edges live in
+relational tables, traversed with `WITH RECURSIVE` rather than Cypher.
 
 ---
 
@@ -51,11 +39,12 @@ kb_entity_mentions(id, instance_id, entity_id, document_id, chunk_id,
 - `(instance_id, subject_id, predicate, object_id)` means re-ingesting a document
   is idempotent: an edge that already exists gains provenance, not a duplicate.
 
-**Traversal is a recursive CTE.** `find_related_entities` walks
-`kb_relationships` tracking visited ids to terminate on cycles. The depth bound is
-enforced *inside the recursive term*, not after it, so a densely connected graph
-cannot expand past `max_depth` before the limit applies. Neighbourhood queries for
-card generation (`build_pool`) use the same pattern, bounded in depth and breadth:
+**Traversal is a recursive CTE.** `related_entities` (MCP) walks the
+neighbourhood in one SQL recursive query bounded by depth and row limits, and
+reports `truncated` when the limits were hit rather than silently cutting the
+result. `graph_view` filters edges to the visible entity ids in SQL (the old
+order truncated the whole edge table before filtering). Neighbourhood queries for
+card generation (`build_pool`) stay bounded in depth and breadth:
 
 ```
 entity → its edges → neighbours → their edges (depth 2, ≤25 nodes)
@@ -67,14 +56,41 @@ orphaned}`. That is what lets a card say *285,000 as of January 2025, superseded
 a newer source*, and what lets a fact whose source was removed be flagged rather
 than silently deleted.
 
+**The indexed form is `kb_facts`.** The JSON history on the entity is the
+materialised view. Every property write also synchronises one row per fact into
+`kb_facts` (entity, property, value text, parsed numeric value, datatype, fact
+date, source document, confidence, stale/orphaned). Contradiction scans, coverage
+queries and audits query rows and their indexes — not every entity's JSON blob.
+`idx_kb_facts_entity_property`, `idx_kb_fact_property_value`, a source-document
+index and a trigram index on text values make the scan SQL.
+
+**Ontology semantics are applied.** `kb_ontology_terms` is a queryable projection
+of each ontology version: entity types with `parent` and ordered `ancestors`,
+properties per type, relationships with `from`/`to`/`cardinality`/`inverse_of`/
+`symmetric`, and concept schemes. Extraction validates the domain/range type pair
+of every triple (`relation_type_error`). When a document is indexed, symmetric
+relations and declared inverse relations are materialised on the reverse pair,
+and a relation the ontology marks single-valued (`many-to-one`, `one-to-one`)
+raises a contradiction when independent documents attach different objects to the
+same subject.
+
+**The JSON columns are `jsonb`** (entities, provenance, ontology documents,
+crawl metadata, suggestion payloads) so PostgreSQL's binary JSON operators and
+GIN indexing are available without schema changes.
+
+**The graph includes inherited properties.** A property declared on a superclass
+(`populationFigure` on `GeographicEntity`) is valid on every subclass; the index
+boundary walks `parent` rather than reading only the type's own property list.
+
 ### What the relational model cannot do
 
 Worth knowing before writing a query:
 
 - **No path queries as a first-class operation.** Reachability yes; shortest path
   with edge weights, no.
-- **No property-graph index beyond btree on the columns.** Filtering on a value
-  inside `properties` is a JSONB expression index you have to add deliberately.
+- **Property facts are normalised** in `kb_facts` with B-tree/trigram indexes;
+  open-ended qualifiers still live in JSON and need an expression index when
+  queried.
 - **No variable-length pattern syntax.** `[:FUNDS*1..3]` becomes explicit recursion
   with an explicit visited set — more code, and easier to reason about.
 - **No graph algorithms.** No PageRank, no community detection, no centrality.
@@ -128,6 +144,15 @@ statement from a fragment. Measured on 1,851 documents: 139 edges, about four tr
 0.55 or 0.9 came from. A graph where every node is 0.55 is a graph where the number
 means nothing — which was true of this one until the tiers above were added.
 
+**A document is indexed in batches.** `index_document` loads each entity type's
+candidates once, resolves declarations, triples and property facts in memory,
+inserts all new entities in one flush (with a per-entity fallback only on a
+concurrent name collision), fetches existing edges with a tuple-IN lookup,
+inserts new edges/facts/mentions/audits with Core executemany chunks, and rewrites
+`kb_facts` for every touched entity in bulk. A record-shaped document with
+hundreds of nodes and facts costs a small constant number of SQL statements, not
+one or more per row (pinned by `tests/unit/test_kb_bulk_indexing.py`).
+
 ---
 
 ## 4. The vector index
@@ -136,19 +161,21 @@ means nothing — which was true of this one until the tiers above were added.
 document_embeddings(document_id varchar, chunk_index, embedding vector(1024), …)
 ```
 
-- **One table, shared by every instance**, keyed `"{instance}:{document}:{chunk}"`.
-  Embeddings are the only cross-instance table on purpose: the model is the same
-  for all of them, and a single HNSW index is a single structure to maintain.
-  Filtering by `document_id` prefix keeps a query inside its instance.
+- **One table per instance database**, in that knowledge base's own database.
 - **The width is configuration.** `VECTOR_DIMENSIONS` (default 1024, matching
   `bge-m3`). Changing the embedding model means dropping and rebuilding the table
   — a pgvector column's width is fixed.
-- **Two HNSW indexes on the same column**, deliberately: L2 for the legacy vector
-  endpoints, cosine for fused hybrid search. It costs some write throughput and
-  saves the two search paths from having to agree on a similarity definition.
-- **The index is created by `vectors.ensure_schema`, not a migration**, because
-  the width is deployment-specific and the table may not exist when the migration
-  runner first executes. One owner for the vector schema.
+- **Cosine HNSW index on a half-precision projection**:
+  `USING hnsw ((embedding::halfvec(1024)) halfvec_cosine_ops)`. halfvec halves
+  storage and index size at negligible 1024-dim recall cost. The old full
+  precision cosine index and the unused L2 index are dropped.
+- **Queries order by the distance operator itself** (`ORDER BY embedding::halfvec <=> q`),
+  never by `1 - distance` alias, which would prevent the planner from using HNSW.
+  `hnsw.ef_search` (`KB_VECTOR_EF_SEARCH`, default 100) and iterative scan
+  (`KB_VECTOR_ITERATIVE_SCAN=relaxed_order`) are applied per session; iterative
+  scanning avoids returning fewer rows than `LIMIT` after an approximate scan.
+- **The index is created by `vectors.ensure_schema`**, and migration `0031`
+  upgrades existing database indexes.
 
 Coverage is reported (`GET …/embeddings/coverage`) as embedded / total per
 instance, because "search returns nothing" and "half the corpus has no vectors"
@@ -168,14 +195,11 @@ result) instead of returning an empty list.
 
 Hybrid retrieval fuses two arms by **reciprocal rank**:
 
-1. **Lexical** — a term match over card text, document titles and document text,
-   exact on a rare term and useless on a paraphrase. It is `ILIKE` with an OR over
-   the query terms rather than `tsvector`: a multi-word question must not be
-   required to match contiguously, which is the bug the legacy `ILIKE '%whole
-   query%'` had. The cost is that it cannot use a trigram index, which is
-   acceptable per instance and would be the first thing to change at a much larger
-   corpus.
-2. **Semantic** — cosine over `document_embeddings`, the reverse.
+1. **Lexical** — full-text over `kb_chunks.content_tsv` (generated `tsvector`
+   with a GIN index, OR of terms) plus trigram-backed title matching. Chunks are
+   the ranking unit, matching the semantic arm; the old `ILIKE` over 100 MB of
+   document text was a sequential scan (586 ms for one term on the large KB).
+2. **Semantic** — cosine over the halfvec HNSW index on `document_embeddings`.
 
 Fusion by rank rather than by score, because the two scores are not comparable and
 normalising them invents a calibration nobody verified. Each result carries the
@@ -187,6 +211,17 @@ Then, if a cross-encoder is configured, the top of the list is **re-scored** —
 (use it when one exists, skip silently when none does). Each result says whether
 the reranker ran, so "the ranking is worse than I expected" has a first thing to
 check.
+
+---
+
+## 5.1 Contradictions over the graph
+
+`find_fact_contradictions` aggregates `kb_facts` in SQL (distinct value, document
+and date counts per entity/property), suppresses set-valued properties and
+single-source self-disagreement, and labels undated vs same-date disagreement.
+`find_relationship_contradictions` checks relationships the ontology declares
+single-valued. Both feed the same suggestion queue. The JSON history path remains
+as a fallback for databases before the backfill.
 
 ---
 

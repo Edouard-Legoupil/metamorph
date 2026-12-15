@@ -365,6 +365,184 @@ def pdf_to_markdown_pypdf2(content: bytes) -> Tuple[str, Optional[str]]:
     return _text_to_markdown(text), None
 
 
+# A column gap in a PDF line. Inter-word spaces are 2-4pt; a table column gap
+# is wider. The gap threshold is deliberately low enough to catch a cell that
+# starts after a short label and high enough that justified prose is not split.
+_TABLE_GAP_PT = 6.0
+_TABLE_ROW_TOLERANCE = 6.5
+_TABLE_CONTINUATION_PT = 20.0
+_TABLE_MAX_COLUMNS = 7
+
+
+def _pdf_line_cells(line: Any) -> List[Tuple[float, str]]:
+    """Split a PDF line into cell candidates at wide horizontal gaps.
+
+    Returns ``(x0, text)`` pairs. A line whose cells are separated only by
+    normal word spacing stays one cell, so a prose line is never shredded.
+    """
+    from pdfminer.layout import LTAnno, LTChar
+
+    cells: List[Tuple[float, str]] = []
+    buffer: List[str] = []
+    cell_x0: Optional[float] = None
+    previous_x1: Optional[float] = None
+    for char in line:
+        text = char.get_text()
+        if isinstance(char, LTChar):
+            if (
+                previous_x1 is not None
+                and char.x0 - previous_x1 > _TABLE_GAP_PT
+                and buffer
+            ):
+                joined = "".join(buffer).strip()
+                if joined:
+                    cells.append((cell_x0 if cell_x0 is not None else char.x0, joined))
+                buffer = []
+                cell_x0 = None
+            if cell_x0 is None:
+                cell_x0 = char.x0
+            buffer.append(text)
+            previous_x1 = char.x1
+        elif isinstance(char, LTAnno):
+            if buffer:
+                buffer.append(text)
+    if buffer:
+        joined = "".join(buffer).strip()
+        if joined:
+            cells.append((cell_x0 if cell_x0 is not None else 0.0, joined))
+    return cells
+
+
+def _cluster_columns(rows: List[List[Tuple[float, str]]]) -> List[float]:
+    """Common column x anchors across a block's rows, sorted left to right."""
+    anchors: List[float] = []
+    for row in rows:
+        for x0, _text in row:
+            if not any(abs(x0 - anchor) <= 12.0 for anchor in anchors):
+                anchors.append(x0)
+    return sorted(anchors)
+
+
+def _nearest_column(x0: float, anchors: List[float]) -> Optional[int]:
+    if not anchors:
+        return None
+    best = min(range(len(anchors)), key=lambda index: abs(anchors[index] - x0))
+    return best if abs(anchors[best] - x0) <= 16.0 else None
+
+
+def _row_has_short_cell(row: List[Tuple[float, str]]) -> bool:
+    return any(len(text) <= 48 for _x, text in row)
+
+
+_BULLET_CELL = re.compile(r"^[\u2022\u25aa\u25e6\u25cf\u25cb\u25a0\u25a1\u25ab\u25ab\u2023\u2043\u2219\u00b7\u2013\u2014\-*+]$")
+
+
+def _is_list_group(cells: List[Tuple[float, str]]) -> bool:
+    """A bullet point split into glyph + text is a list item, not a table row."""
+    if not cells:
+        return False
+    first = cells[0][1].strip()
+    if _BULLET_CELL.match(first):
+        return True
+    if len(cells) == 2 and first in {"\u2022", "-", "\u2013", "\u2014"}:
+        return True
+    return False
+
+
+def _table_blocks(groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Identify table blocks from y-grouped PDF lines on one page.
+
+    A blank-line-free run of groups with two or more horizontally separated
+    cells is a table when consecutive rows share column positions and at least
+    one column is a short key/label column (which is what distinguishes a table
+    from a two-column page layout with long prose columns). Wrapped continuation
+    lines (one cell aligned under an existing column) attach to the row above.
+    """
+    blocks: List[Dict[str, Any]] = []
+    current: Optional[Dict[str, Any]] = None
+
+    def close() -> None:
+        nonlocal current
+        if current is not None and len(current["rows"]) >= 2:
+            blocks.append(current)
+        current = None
+
+    for group in groups:
+        cells = group["cells"]
+        if len(cells) >= 2 and _row_has_short_cell(cells) and not _is_list_group(cells):
+            if (
+                current is not None
+                and _row_aligns(cells, current["anchors"])
+                and len(current["anchors"]) <= _TABLE_MAX_COLUMNS
+                and current["last_y"] - group["y"] <= 70.0
+            ):
+                current["rows"].append(cells)
+                current["groups"].append(group)
+                current["anchors"] = _cluster_columns(current["rows"])
+                current["last_y"] = group["y"]
+            else:
+                close()
+                current = {
+                    "rows": [cells],
+                    "groups": [group],
+                    "anchors": _cluster_columns([cells]),
+                    "last_y": group["y"],
+                }
+            continue
+        continuation_column = (
+            _nearest_column(cells[0][0], current["anchors"])
+            if current is not None and len(cells) == 1
+            else None
+        )
+        if (
+            current is not None
+            and len(cells) == 1
+            and continuation_column is not None
+            and continuation_column > 0  # key/first column labels do not wrap
+            and current["last_y"] - group["y"] <= _TABLE_CONTINUATION_PT
+        ):
+            # A wrapped line belonging to the cell above it.
+            column = continuation_column
+            last = current["rows"][-1]
+            target = None
+            for index, (x0, _text) in enumerate(last):
+                if _nearest_column(x0, current["anchors"]) == column:
+                    target = index
+                    break
+            if target is not None:
+                x0, text = last[target]
+                last[target] = (x0, f"{text} {cells[0][1]}".strip())
+                current["groups"].append(group)
+                current["last_y"] = group["y"]
+                continue
+        close()
+    close()
+    return blocks
+
+
+def _row_aligns(cells: List[Tuple[float, str]], anchors: List[float]) -> bool:
+    if not anchors:
+        return False
+    matched = sum(1 for x0, _text in cells if _nearest_column(x0, anchors) is not None)
+    return matched >= max(2, len(cells) - 1)
+
+
+def _table_markdown(rows: List[List[Tuple[float, str]]], anchors: List[float]) -> str:
+    rendered: List[List[str]] = []
+    for cells in rows:
+        row = [""] * (len(anchors) or 1)
+        for x0, text in cells:
+            column = _nearest_column(x0, anchors)
+            if column is not None:
+                row[column] = f"{row[column]} {text}".strip() if row[column] else text
+        rendered.append(row)
+    width = max((len(row) for row in rendered), default=0)
+    if width < 2:
+        return ""
+    rendered = [row + [""] * (width - len(row)) for row in rendered]
+    return _markdown_table(rendered)
+
+
 def pdf_to_markdown(content: bytes) -> Tuple[str, Optional[str]]:
     """PDF → Markdown, inferring headings from font size and lists from glyphs.
 
@@ -414,6 +592,8 @@ def pdf_to_markdown(content: bytes) -> Tuple[str, Optional[str]]:
                             # page, so a large gap between lines is a paragraph
                             # break regardless of what the text says.
                             "y": round(float(line.y0), 1),
+                            "x0": round(float(line.x0), 1),
+                            "cells": _pdf_line_cells(line),
                         }
                     )
     except Exception as exc:
@@ -437,6 +617,42 @@ def pdf_to_markdown(content: bytes) -> Tuple[str, Optional[str]]:
     level_for_size = {
         size: min(6, index + 1) for index, size in enumerate(heading_sizes[:6])
     }
+
+    # Build reading-order items per page: table blocks become one item, every
+    # other line is an ordinary line item. Lines on a page are grouped by their
+    # baseline first, because pdfminer's text-box order does not keep the cells
+    # of one row adjacent when a table spans several text boxes.
+    items: List[Dict[str, Any]] = []
+    pages: Dict[int, List[Dict[str, Any]]] = {}
+    for line in lines:
+        pages.setdefault(line["page"], []).append(line)
+    for page_number in sorted(pages):
+        page_lines = sorted(pages[page_number], key=lambda entry: (-entry["y"], entry["x0"]))
+        groups: List[Dict[str, Any]] = []
+        for line in page_lines:
+            cells = line.get("cells") or [(line.get("x0", 0.0), line["text"])]
+            if groups and abs(groups[-1]["y"] - line["y"]) <= _TABLE_ROW_TOLERANCE:
+                groups[-1]["lines"].append(line)
+                groups[-1]["cells"].extend(cells)
+            else:
+                groups.append({"y": line["y"], "lines": [line], "cells": list(cells)})
+        for group in groups:
+            group["cells"].sort(key=lambda cell: cell[0])
+        blocks = _table_blocks(groups)
+        block_of_group: Dict[int, Dict[str, Any]] = {}
+        for block in blocks:
+            for member in block["groups"]:
+                block_of_group[id(member)] = block
+        for group in groups:
+            block = block_of_group.get(id(group))
+            if block is not None:
+                if block["groups"][0] is group:
+                    table_md = _table_markdown(block["rows"], block["anchors"])
+                    if table_md:
+                        items.append({"kind": "table", "markdown": table_md})
+                continue
+            for line in group["lines"]:
+                items.append({"kind": "line", "line": line})
 
     out: List[str] = []
     paragraph: List[str] = []
@@ -465,7 +681,14 @@ def pdf_to_markdown(content: bytes) -> Tuple[str, Optional[str]]:
         out.append(f"{'#' * level} {text}")
         last_heading = level
 
-    for line in lines:
+    for item in items:
+        if item["kind"] == "table":
+            flush()
+            out.append(item["markdown"])
+            previous = None
+            last_heading = None
+            continue
+        line = item["line"]
         text = line["text"]
         level = level_for_size.get(line["size"])
         # A short line at heading size is a heading; a long one is a styled
@@ -764,6 +987,28 @@ def _xml_render_fields(
             )
             continue
 
+        if indent:
+            # A repeated group nested inside a record (indicators inside a
+            # result, periods inside an indicator): keep it as nested bullets so
+            # the parent-child structure survives for a reader of the outline.
+            # A heading here would detach the items from the record they belong
+            # to, and an `###` heading cannot say which of several sibling
+            # records it sits under.
+            for index, item in enumerate(group):
+                label = _xml_record_label(item, index)
+                bullet = f"{indent}- **{tag}**{_xml_attrs(item)}"
+                if label and label != f"{tag} {index + 1}":
+                    bullet += f": {label}"
+                lines.append(bullet)
+                _xml_render_fields(
+                    item,
+                    lines,
+                    indent=indent + "  ",
+                    record_label=record_label,
+                    depth=depth + 1,
+                )
+            continue
+
         suffix = f" — {record_label}" if record_label else ""
         lines.append("")
         lines.append(f"### {tag} ({len(group)}){suffix}")
@@ -775,7 +1020,7 @@ def _xml_render_fields(
                 bullet += f": {label}"
             add_bullet(bullet)
             _xml_render_fields(
-                item, lines, indent="  ", record_label=record_label, depth=depth + 1
+                item, lines, indent=indent + "  ", record_label=record_label, depth=depth + 1
             )
 
 

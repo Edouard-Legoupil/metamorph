@@ -9,7 +9,7 @@ description, the records live in [`docs/adr/`](../adr/).
 
 ---
 
-## 1. Six application processes, and their dependencies
+## 1. Five application processes, and their dependencies
 
 The reference deployment is a set of systemd quadlet units on one host. There is
 no Kubernetes, no message bus beyond Redis, and no graph database.
@@ -21,12 +21,11 @@ no Kubernetes, no message bus beyond Redis, and no graph database.
 | `metamorph-worker-model` | backend | — | Celery, queue `kb-model`, **concurrency 1** |
 | `metamorph-worker-io` | backend | — | Celery, queue `kb-io`, concurrency 2 |
 | `metamorph-kb-mcp@<slug>` | `mcp/kb` | one per instance | That knowledge base's MCP server, read-only |
-| `metamorph-wiki-mcp` | `mcp/wiki` | 8480 | The legacy single-tenant card surface (see §7) |
 | PostgreSQL 17 + pgvector | external | 5432 (loopback) | Control database + one database per knowledge base |
 | vLLM: `llm`, `embed`, `rerank` | external | 8001 / 8002 / 8006 | OpenAI-compatible chat, embeddings, cross-encoder |
 
 PostgreSQL and the three model servers are dependencies, not parts of this
-repository: four services the six processes above talk to. The compose file and
+repository: four services the five processes above talk to. The compose file and
 the quadlet units assume they are already running on the same host.
 
 ```mermaid
@@ -59,9 +58,8 @@ This is the split that explains most of the code layout.
 **The control database** (`metamorph`) holds what is true across knowledge bases:
 the instance registry (`kb_instances`), users and sessions
 (`app_users`, `app_user_sessions`, `app_auth_events`), per-instance membership
-(`kb_instance_members`), and the legacy single-tenant tables
-(`knowledge_cards`, `kg_entities`, `websites`, …) that the older surfaces still
-read.
+(`kb_instance_members`), and the documented settings catalogue with its
+administrator overrides (`app_settings`).
 
 **Each knowledge base is its own database** (`kb_<slug>`). It owns its registry,
 chunks, embeddings, graph, cards, suggestions, ontology versions and audit log.
@@ -201,10 +199,11 @@ Three vLLM services, all OpenAI-compatible, configured per instance through
 Every call goes through one seam (`services/kb/llm.py`), so usage and cost are
 recorded per instance in `kb_llm_usage` and no call can bypass accounting.
 
-A model is an enhancement, not a dependency. Deterministic extraction
-(`KB_EXTRACTION_MODE=rules`, the default) needs no model at all; without one, a
-card section is labelled `facts only` and a mapping run fails with
-`model unavailable` rather than recording a zero.
+A model is an enhancement, not a dependency: `KB_EXTRACTION_MODE=rules` still
+runs the whole pipeline without one. The default is `auto` (rules first, model
+when rules produced no fact), because rules alone yield no triple or property
+from prose. Without a model, a card section is labelled `facts only` and a
+mapping run fails with `model unavailable` rather than recording a zero.
 
 ---
 
@@ -214,11 +213,6 @@ Every knowledge base is an MCP server (`mcp/kb`, 19 tools) started with one
 database name and no parameter that selects another. Every query is a `SELECT`
 and connections open `readonly=True`; a contract test asserts the query module
 contains no write verb. See [API.md](./API.md).
-
-`mcp/wiki` (7 tools) is a **legacy** surface: it reads `knowledge_cards` in the
-control database, which the knowledge-base builder does not write. It is kept
-because the single-tenant UI still reads that schema, and it is expected to
-return nothing on a deployment that only uses `/kb`. Do not build against it.
 
 ---
 
@@ -231,28 +225,18 @@ backend/
     core/                 config, security, authz, logging
     db/                   engine, migrations.py (the ordered ledger), migrate.py (CLI)
     models/sql/           SQLAlchemy: kb.py is the instance schema
-    models/graph/         typed entity models for the legacy graph
-    services/kb/          43 modules: the knowledge-base pipeline
-    services/             legacy + shared: ingestion, extraction, trust, routing,
-                          reconciliation, graph_store, vector_store, net_guard
+    services/kb/          the knowledge-base pipeline
+    services/             shared: embeddings, document_access (Cloudflare + viewers),
+                          net_guard (SSRF), auth_sessions, mcp_oauth
     worker/               celery_app.py, tasks.py (one generic task)
   tests/                  unit / integration / contract
 frontend/src/
-  pages/kb/               the workspace: WorkspacePage + 11 panels
+  pages/kb/               the workspace: WorkspacePage + panels
 mcp/kb/                   19-tool read-only server, one process per instance
-mcp/wiki/                 7-tool legacy server
 deploy/                   quadlet units for the API and the per-instance MCP servers
 scripts/                  backup, graph maintenance, rebuild, reindex, pilot runs
-registry/                 sources.yaml, the master source catalogue
 docs/                     this guide, ADRs, ontology, plans
 ```
-
-The legacy services under `backend/app/services/` (ingestion, extraction,
-knowledge_graph, knowledge_cards, trust, routing, reconciliation) serve the
-single-tenant endpoints and the `mcp/wiki` schema. The knowledge-base path under
-`services/kb/` does not depend on them, with two named exceptions:
-`graph_store.py` (which replaced a Neo4j module and keeps its function names) and
-`document_access.py` / `net_guard.py` (fetching and SSRF, shared by both).
 
 ---
 

@@ -34,6 +34,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
+from app.core import runtime_settings
 from app.models.sql.kb import (
     KBChunk,
     KBEntity,
@@ -48,6 +49,9 @@ from app.services.kb.prompts import MULTILINGUAL_RULE
 MAX_PASSAGES = 6
 MAX_FACTS = 14
 MIN_SECTION_FACTS = 3
+# A section bound to explicit graph links gets its facts from those links; the
+# cap keeps a huge node from filling the prompt.
+MAX_LINKED_EVIDENCE = 40
 # The pool build's ceiling. A card has at most a dozen sections; more passages
 # than this cannot be used, and loading them was minutes per card.
 POOL_MAX_PASSAGES = 60
@@ -68,6 +72,16 @@ HARD_LIMIT_FACTOR = 1.15
 # has produced little beyond citations and the facts rendering is more honest.
 MIN_GROUNDED_WORDS = int(os.getenv("KB_NARRATIVE_MIN_WORDS", "30"))
 ATTEMPTS = int(os.getenv("KB_NARRATIVE_ATTEMPTS", "2"))
+
+
+def _refresh_settings() -> None:
+    global DEFAULT_TIMEOUT, MIN_GROUNDED_WORDS, ATTEMPTS
+    DEFAULT_TIMEOUT = runtime_settings.get_float("KB_NARRATIVE_TIMEOUT", 120.0)
+    MIN_GROUNDED_WORDS = runtime_settings.get_int("KB_NARRATIVE_MIN_WORDS", 30)
+    ATTEMPTS = runtime_settings.get_int("KB_NARRATIVE_ATTEMPTS", 2)
+
+
+runtime_settings.register(_refresh_settings)
 
 
 def _base_url() -> str:
@@ -177,17 +191,32 @@ def _graph_facts(
     limit: int,
     *,
     complete: bool = False,
+    properties: Optional[set] = None,
+    include_relationships: bool = True,
 ) -> List[Evidence]:
     """Facts the graph holds about this entity, phrased as sentences.
 
     Rendered as short statements rather than edge notation: the model reads
     ``Kenya is the location of Kakuma (Settlement), according to <doc>`` and can
     write a sentence from it, where ``← locatedIn`` tells it nothing.
+
+    ``properties`` restricts the property facts to those names (used when a
+    section links to one specific property); ``include_relationships=False``
+    omits the node's edges (same case — a property link reads that property
+    only).
     """
     out: List[Evidence] = []
 
     for prop_name, history in (entity.properties or {}).items():
+        if properties is not None and prop_name not in properties:
+            continue
         for fact in history if isinstance(history, list) else []:
+            if not isinstance(fact, dict):
+                continue
+            if fact.get("arbitration") == "rejected" or fact.get("arbitrated") is False:
+                # A contradiction the curator arbitrated against this value:
+                # keep it in the history, never present it as current evidence.
+                continue
             date = fact.get("date")
             title = fact.get("source_title")
             sentence = f"{entity.name} — {prop_name}: {fact.get('value')}"
@@ -215,9 +244,12 @@ def _graph_facts(
                 KBRelationship.subject_id == entity.id,
                 KBRelationship.object_id == entity.id,
             ),
+            KBRelationship.status != "rejected",
         )
         .limit(80)
         .all()
+        if include_relationships
+        else []
     )
     for rel in relationships:
         outgoing = rel.subject_id == entity.id
@@ -376,6 +408,7 @@ def build_pool(
                     KBRelationship.subject_id == node.id,
                     KBRelationship.object_id == node.id,
                 ),
+                KBRelationship.status != "rejected",
             )
             .limit(40)
             .all()
@@ -543,6 +576,41 @@ def assign(
     return buckets
 
 
+def gather_from_links(
+    db: Session, instance: KBInstance, links: Iterable[Dict[str, Any]]
+) -> EvidenceSet:
+    """Evidence for a section whose links are explicitly set by a curator.
+
+    A property link reads that property on that node; a node link reads the
+    node's properties and its direct graph edges. Nothing is added from outside
+    the links: the bindings are the selection, so the section's prose is
+    answerable to what the curator pointed at.
+    """
+    evidence = EvidenceSet()
+    for link in links or []:
+        if not isinstance(link, dict):
+            continue
+        entity = db.get(KBEntity, link.get("entity_id"))
+        if entity is None or entity.instance_id != instance.id:
+            continue
+        prop = link.get("property") or None
+        props = {prop} if prop else None
+        for fact in _graph_facts(
+            db,
+            instance.id,
+            entity,
+            set(),
+            0,
+            complete=True,
+            properties=props,
+            include_relationships=not prop,
+        ):
+            evidence.add(fact)
+            if len(evidence.items) >= MAX_LINKED_EVIDENCE:
+                return evidence
+    return evidence
+
+
 def gather(
     db: Session,
     instance: KBInstance,
@@ -550,6 +618,14 @@ def gather(
     section: Dict[str, Any],
 ) -> EvidenceSet:
     """Build the numbered evidence list for one section."""
+    links = [
+        link
+        for link in (section.get("links") or [])
+        if isinstance(link, dict) and link.get("entity_id")
+    ]
+    if links:
+        return gather_from_links(db, instance, links)
+
     name = section.get("name") or "Section"
     section_tokens = _tokens(f"{name} {' '.join(str(s) for s in section.get('graph_sources') or [])}")
 
@@ -804,7 +880,16 @@ def summarise_section(
     which one it is prevents a fallback being mistaken for a summary.
     """
     if evidence is None:
-        if siblings:
+        links = [
+            link
+            for link in (section.get("links") or [])
+            if isinstance(link, dict) and link.get("entity_id")
+        ]
+        if links:
+            # Explicit section links replace the card-wide partition: the
+            # curator named the nodes and properties, so the evidence is theirs.
+            evidence = gather_from_links(db, instance, links)
+        elif siblings:
             # Assignment needs the whole pool, so a single-section regeneration
             # computes the card's partition and takes this section's share.
             key = section.get("key") or section.get("name")

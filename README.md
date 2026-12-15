@@ -181,10 +181,8 @@ psql -U parcimonie -d template1 -c 'CREATE EXTENSION IF NOT EXISTS vector;'
 ```
 
 Note the stack is deliberately small: **there is no Neo4j, Redis, Celery, MinIO,
-Wiki.js or nginx** in the default compose file. The knowledge graph is
-PostgreSQL, the vector index is pgvector, and the SPA is served by the API. Those
-components appear only in `docker-compose.open-source.yml`, which offers external
-backends as an alternative profile.
+Wiki.js or nginx**. The knowledge graph is PostgreSQL, the vector index is
+pgvector, and the SPA is served by the API.
 
 ---
 
@@ -480,7 +478,7 @@ cd backend && python -m ruff check app tests \
   && python -m pytest tests/unit tests/integration
 cd frontend && npm run typecheck && npm run test:unit && npm run build
 cd mcp && pip install -r kb/requirements.txt pytest pytest-asyncio \
-  && python -m pytest kb/tests wiki/tests
+  && python -m pytest kb/tests
 ```
 
 The backend suite provisions its own schema when `DATABASE_URL` points at
@@ -489,15 +487,9 @@ PostgreSQL, so a fresh database works without a manual migration step first.
 the image — the ontology and card templates are authored artefacts, and several
 tests read them.
 
-Current state: **1,068 backend tests pass** (unit and integration, against a
-PostgreSQL test database), **16 KB MCP contract tests** and **32 wiki MCP contract
-tests**. The MCP suites must run from the repository root layout — they resolve
-`registry/sources.yaml` by walking up from their own module — and they need the
-MCP SDK, which is why CI installs `mcp/kb/requirements.txt` before running them.
-
-Without a `DATABASE_URL` the backend suite still runs, but the tests that touch the
-legacy ingestion pipeline fail to connect rather than skip; set one when you want
-the number above.
+Current state: the backend unit and integration suites pass against a PostgreSQL
+test database, and the KB MCP contract tests pass. The MCP suite needs the MCP
+SDK, which is why CI installs `mcp/kb/requirements.txt` before running it.
 
 ### Documentation
 

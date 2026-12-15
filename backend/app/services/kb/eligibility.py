@@ -114,6 +114,7 @@ def typed_relationships(
                 KBRelationship.subject_id == entity.id,
                 KBRelationship.object_id == entity.id,
             ),
+            KBRelationship.status != "rejected",
         )
         .all()
     )

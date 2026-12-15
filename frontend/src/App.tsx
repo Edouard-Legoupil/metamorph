@@ -9,9 +9,7 @@ import CurateRedirect from "./pages/CurateRedirect";
 import ObservePage from "./pages/kb/ObservePage";
 import AdminHome from "./pages/admin/AdminHome";
 import SystemPage from "./pages/admin/SystemPage";
-import UserManagement from "./pages/UserManagement";
-import TeamManagement from "./pages/TeamManagement";
-import TopicManagement from "./pages/TopicManagement";
+import SettingsPage from "./pages/admin/SettingsPage";
 import KnowledgeCards from "./pages/KnowledgeCards";
 import KnowledgeCardDetail from "./pages/KnowledgeCardDetail";
 import KBInstancesPage from "./pages/kb/InstancesPage";
@@ -127,28 +125,12 @@ function Shell() {
 
           {/* Administer. */}
           <Route path="/admin" element={<RequireAuth><AdminHome /></RequireAuth>} />
-          <Route path="/admin/users" element={<RequireAuth><UserManagement /></RequireAuth>} />
-          <Route path="/admin/teams" element={<RequireAuth><TeamManagement /></RequireAuth>} />
-          <Route path="/admin/taxonomy" element={<RequireAuth><TopicManagement /></RequireAuth>} />
+          <Route path="/admin/settings" element={<RequireAuth><SettingsPage /></RequireAuth>} />
           <Route path="/admin/system" element={<RequireAuth><SystemPage /></RequireAuth>} />
           <Route path="/about" element={<RequireAuth><About /></RequireAuth>} />
-
-          {/* Legacy paths: old links and bookmarks must not dead-end. The
-              document-acquisition screens were removed; declaring a source,
-              discovering candidates and ingesting now happen inside a knowledge
-              base, so those paths land there instead of on a missing page. */}
+          <Route path="/settings" element={<Navigate to="/admin/settings" replace />} />
           <Route path="/wiki" element={<Navigate to="/cards" replace />} />
           <Route path="/wiki/:topicId" element={<Navigate to="/cards" replace />} />
-          <Route path="/users" element={<Navigate to="/admin/users" replace />} />
-          <Route path="/teams" element={<Navigate to="/admin/teams" replace />} />
-          <Route path="/topics" element={<Navigate to="/admin/taxonomy" replace />} />
-          <Route path="/settings" element={<Navigate to="/admin/system" replace />} />
-          <Route path="/websites" element={<Navigate to="/kb" replace />} />
-          <Route path="/websites/:websiteId/files" element={<Navigate to="/kb" replace />} />
-          <Route path="/scraping" element={<Navigate to="/kb" replace />} />
-          <Route path="/ingestion" element={<Navigate to="/kb" replace />} />
-          <Route path="/ingestion/progress/:jobId" element={<Navigate to="/kb" replace />} />
-          <Route path="/admin/legacy/*" element={<Navigate to="/kb" replace />} />
 
           <Route path="*" element={<Navigate to="/kb" replace />} />
         </Routes>

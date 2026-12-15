@@ -11,6 +11,3 @@
 @import "./styles/tokens.css";
 @import "./styles/base.css";
 @import "./styles/components.css";
-/* Utility bridge for the legacy pipeline screens. See the file header: it maps
-   their inert Tailwind class names onto design tokens. */
-@import "./styles/legacy-bridge.css";

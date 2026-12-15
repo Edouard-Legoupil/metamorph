@@ -30,6 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
+from app.core import runtime_settings
 from app.models.sql.kb import KBDiscoveryRun
 from app.services.kb import provisioning
 from app.services.kb.scheduler import site_lock
@@ -45,6 +46,16 @@ CHUNK_SECONDS = float(os.getenv("KB_DISCOVERY_CHUNK_SECONDS", "45"))
 MAX_CHUNKS = int(os.getenv("KB_DISCOVERY_MAX_CHUNKS", "40"))
 # Two sites at once: enough to feel responsive, few enough to stay polite.
 WORKERS = int(os.getenv("KB_DISCOVERY_JOB_WORKERS", "2"))
+
+
+def _refresh_settings() -> None:
+    global CHUNK_SECONDS, MAX_CHUNKS, WORKERS
+    CHUNK_SECONDS = runtime_settings.get_float("KB_DISCOVERY_CHUNK_SECONDS", 45.0)
+    MAX_CHUNKS = runtime_settings.get_int("KB_DISCOVERY_MAX_CHUNKS", 40)
+    WORKERS = runtime_settings.get_int("KB_DISCOVERY_JOB_WORKERS", 2)
+
+
+runtime_settings.register(_refresh_settings)
 
 _EXECUTOR: Optional[ThreadPoolExecutor] = None
 _EXECUTOR_LOCK = threading.Lock()
@@ -134,8 +145,10 @@ def submit(instance_id: str, site_id: str, *, trigger: str = "manual", actor: st
 
 def _run_job(instance_id: str, site_id: str, run_id: str) -> None:
     """Drain a site in chunks, recording progress on the run row."""
+    from app.core import runtime_settings
     from app.services.kb import service
 
+    runtime_settings.refresh(force=True)
     control = control_session()
     try:
         row = control.get(provisioning.KBInstance, instance_id)

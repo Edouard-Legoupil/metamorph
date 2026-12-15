@@ -37,11 +37,23 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from app.core import runtime_settings
+
 log = logging.getLogger(__name__)
 
 TOKEN_TTL_SECONDS = int(os.getenv("MCP_OAUTH_TOKEN_TTL", "3600"))
 CODE_TTL_SECONDS = int(os.getenv("MCP_OAUTH_CODE_TTL", "300"))
 MAX_CLIENTS = int(os.getenv("MCP_OAUTH_MAX_CLIENTS", "200"))
+
+
+def _refresh_settings() -> None:
+    global TOKEN_TTL_SECONDS, CODE_TTL_SECONDS, MAX_CLIENTS
+    TOKEN_TTL_SECONDS = runtime_settings.get_int("MCP_OAUTH_TOKEN_TTL", 3600)
+    CODE_TTL_SECONDS = runtime_settings.get_int("MCP_OAUTH_CODE_TTL", 300)
+    MAX_CLIENTS = runtime_settings.get_int("MCP_OAUTH_MAX_CLIENTS", 200)
+
+
+runtime_settings.register(_refresh_settings)
 SCOPE = "mcp:read"
 
 

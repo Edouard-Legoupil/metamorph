@@ -34,6 +34,7 @@ def test_every_task_names_a_queue():
         job_tasks.TASK_REGENERATE_PAGE,
         job_tasks.TASK_REFRESH_STALE_CARDS,
         job_tasks.TASK_REGENERATE_ALL_CARDS,
+        job_tasks.TASK_DOCUMENT_PROCESS,
     ):
         assert job_tasks.queue_for(task) in {
             job_tasks.QUEUE_MODEL,
@@ -55,6 +56,7 @@ def test_model_work_is_on_the_model_queue_and_upload_is_not():
         job_tasks.TASK_REGENERATE_PAGE,
         job_tasks.TASK_REFRESH_STALE_CARDS,
         job_tasks.TASK_REGENERATE_ALL_CARDS,
+        job_tasks.TASK_DOCUMENT_PROCESS,
     ):
         assert job_tasks.queue_for(task) == job_tasks.QUEUE_MODEL, task
     assert job_tasks.queue_for(job_tasks.TASK_UPLOAD_IMPORT) == job_tasks.QUEUE_IO

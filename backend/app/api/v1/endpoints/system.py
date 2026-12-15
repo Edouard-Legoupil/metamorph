@@ -16,10 +16,18 @@ import time
 from typing import Any, Dict, List
 
 import httpx
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from sqlalchemy import text
 
-from app.core.security import get_api_key
+from app.core import authz, runtime_settings
+from app.core.security import get_api_key, get_principal
+from app.core.settings_catalog import (
+    BY_KEY,
+    CATALOG,
+    SettingValueError,
+    normalise_value,
+)
 from app.database import engine
 
 router = APIRouter(prefix="/system", tags=["system"])
@@ -72,7 +80,6 @@ def system_info(api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
 
     database: Dict[str, Any] = {}
     instances: List[Dict[str, Any]] = []
-    legacy: Dict[str, int] = {}
     try:
         with engine.connect() as conn:
             database = {
@@ -98,11 +105,6 @@ def system_info(api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
                 }
                 for row in rows
             ]
-            for table in ("websites", "discovered_files", "ingestion_jobs", "knowledge_cards"):
-                try:
-                    legacy[table] = conn.execute(text(f"SELECT count(*) FROM {table}")).scalar() or 0
-                except Exception:
-                    legacy[table] = 0
     except Exception as exc:
         database = {"error": str(exc)[:200]}
 
@@ -111,7 +113,6 @@ def system_info(api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
             "name": "Metamorph",
             "api_prefix": "/api/v1",
             "vector_dimensions": int(os.getenv("VECTOR_DIMENSIONS", "1024")),
-            "storage_provider": os.getenv("STORAGE_PROVIDER", "local"),
         },
         "database": database,
         "models": {
@@ -119,5 +120,264 @@ def system_info(api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
             "embeddings": {**_probe(f"{embed.rstrip('/')}/models" if embed else ""), "configured": bool(embed)},
         },
         "instances": instances,
-        "legacy_counts": legacy,
     }
+
+
+def _metadata(raw: Any) -> Dict[str, Any]:
+    """Decode the json_value column whether the driver returned a dict or text."""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        import json
+
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    return {}
+
+
+def _require_admin(principal) -> None:
+    if not getattr(principal, "is_service", False) and authz.rank(
+        getattr(principal, "role", None)
+    ) < authz.rank("admin"):
+        raise HTTPException(
+            status_code=403, detail="Only an administrator may change platform settings."
+        )
+
+
+def _catalog_rows() -> tuple[List[Dict[str, Any]], str, Any]:
+    """Read the catalogue from the control database, falling back to code."""
+    rows: List[Dict[str, Any]] = []
+    source = "database"
+    error: Any = None
+    try:
+        with engine.connect() as conn:
+            result = conn.execute(
+                text(
+                    """
+                    SELECT key, value, json_value, description, category,
+                           is_editable, override_value, updated_by
+                    FROM app_settings
+                    ORDER BY category, key
+                    """
+                )
+            ).fetchall()
+        rows = [
+            {
+                "key": row[0],
+                "value": row[1],
+                "json_value": row[2],
+                "description": row[3],
+                "category": row[4],
+                "is_editable": bool(row[5]),
+                "override_value": row[6],
+                "updated_by": row[7],
+            }
+            for row in result
+        ]
+    except Exception as exc:
+        error = str(exc)[:200]
+
+    if not rows:
+        # The table exists from the control baseline; the catalogue migration
+        # seeds it and init_db re-syncs it. Falling back to the in-code catalogue
+        # keeps the endpoint truthful on a database that has not been seeded yet,
+        # and `source` says which one answered.
+        source = "catalog"
+        rows = [
+            {
+                "key": spec.key,
+                "value": None if spec.secret else spec.default,
+                "json_value": spec.metadata(),
+                "description": spec.description,
+                "category": spec.category,
+                "is_editable": spec.editable,
+                "override_value": None,
+                "updated_by": None,
+            }
+            for spec in CATALOG
+        ]
+    return rows, source, error
+
+
+def _settings_payload() -> Dict[str, Any]:
+    # Ensure the reading worker's view of overrides is current before reporting
+    # effective values; the admin endpoint is infrequent, so a forced read is cheap.
+    try:
+        runtime_settings.refresh(force=True)
+    except Exception:  # noqa: BLE001 - reporting must still work without the DB
+        pass
+    rows, source, error = _catalog_rows()
+    settings_out: List[Dict[str, Any]] = []
+    for row in rows:
+        key = row["key"]
+        spec = BY_KEY.get(key)
+        meta = _metadata(row["json_value"])
+        if spec is not None:
+            spec_meta = spec.metadata()
+            meta = {
+                **meta,
+                "type": spec.type,
+                "secret": spec.secret,
+                "scope": spec.scope,
+                "source": spec_meta["source"],
+                "restart_required": spec_meta["restart_required"],
+                "choices": spec_meta["choices"],
+                "min": spec_meta["min"],
+                "max": spec_meta["max"],
+                "default": spec_meta["default"],
+            }
+            description = row["description"] or spec.description
+            category = row["category"] or spec.category
+        else:
+            description = row["description"] or ""
+            category = row["category"] or "general"
+        secret = bool(meta.get("secret"))
+        scope = meta.get("scope", "deployment")
+        default = meta.get("default", row["value"])
+        restart_required = bool(meta.get("restart_required"))
+        override = row.get("override_value")
+        has_override = override is not None
+
+        env_present = bool(os.getenv(key))
+        current: Any = None
+        configured: Any = None
+        effective_source = "instance"
+        pending_restart = False
+        override_value = None
+        if scope == "deployment":
+            override_value = None if secret else override
+            if secret:
+                configured = bool(has_override or env_present)
+                current = None
+                effective_source = "override" if has_override else ("env" if env_present else "default")
+            else:
+                current = runtime_settings.raw(key, default)
+                configured = bool(has_override or env_present)
+                if has_override and (not restart_required or str(current) == str(override)):
+                    effective_source = "override"
+                elif env_present:
+                    effective_source = "env"
+                else:
+                    effective_source = "default"
+                pending_restart = bool(
+                    restart_required and has_override and str(current) != str(override)
+                )
+
+        item: Dict[str, Any] = {
+            "key": key,
+            "value": row["value"],
+            "current": current,
+            "default": default,
+            "description": description,
+            "category": category,
+            "type": meta.get("type", "string"),
+            "scope": scope,
+            "secret": secret,
+            "is_editable": bool(row.get("is_editable", True)),
+            "restart_required": restart_required,
+            "choices": meta.get("choices"),
+            "min": meta.get("min"),
+            "max": meta.get("max"),
+            "has_override": has_override,
+            "override_value": override_value,
+            "source": effective_source,
+            "pending_restart": pending_restart,
+            "updated_by": row.get("updated_by") if has_override else None,
+        }
+        if scope == "deployment":
+            item["configured"] = configured
+        settings_out.append(item)
+
+    settings_out.sort(key=lambda item: (item["category"], item["key"]))
+    return {
+        "source": source,
+        "error": error,
+        "count": len(settings_out),
+        "categories": sorted({item["category"] for item in settings_out}),
+        "settings": settings_out,
+    }
+
+
+@router.get("/settings")
+def system_settings(api_key=Depends(get_api_key)) -> Dict[str, Any]:
+    """The documented settings catalogue and each setting's effective state.
+
+    Every setting is editable from the administration screen. Deployment
+    settings carry an override stored in control.app_settings.override_value;
+    the effective precedence is override > environment > catalog default.
+    Secrets never return a value — only ``has_override`` / ``configured``.
+    Instance-scoped settings are edited per knowledge base through the
+    instance settings endpoints.
+    """
+    return _settings_payload()
+
+
+class SettingsPatch(BaseModel):
+    values: Dict[str, Any]
+
+
+class SettingPut(BaseModel):
+    value: Any = None
+
+
+def _save(payload: Dict[str, Any], principal) -> Dict[str, Any]:
+    _require_admin(principal)
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="values must be an object of key -> value")
+    normalised: Dict[str, Any] = {}
+    for key, raw in payload.items():
+        spec = BY_KEY.get(key)
+        if spec is None:
+            raise HTTPException(status_code=404, detail=f"Unknown setting: {key}")
+        if spec.scope != "deployment":
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{key} is a per-knowledge-base setting; edit it through the "
+                    "knowledge base's settings, not the platform settings."
+                ),
+            )
+        try:
+            normalised[key] = normalise_value(key, raw)
+        except SettingValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        updated = runtime_settings.save_overrides(
+            normalised, actor=str(principal)[:120]
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:  # database write failed
+        raise HTTPException(
+            status_code=503, detail=f"Could not store settings: {exc}"
+        ) from exc
+    result = _settings_payload()
+    result["updated"] = updated
+    return result
+
+
+@router.patch("/settings")
+def update_system_settings(
+    payload: SettingsPatch,
+    principal=Depends(get_principal),
+) -> Dict[str, Any]:
+    """Set or clear (``null``) one or more deployment settings atomically.
+
+    Live settings take effect in every worker within a couple of seconds; a
+    setting marked ``restart_required`` is persisted and applied on the next
+    process start (``pending_restart`` is true until then).
+    """
+    return _save(payload.values, principal)
+
+
+@router.put("/settings/{key}")
+def update_system_setting(
+    key: str,
+    payload: SettingPut,
+    principal=Depends(get_principal),
+) -> Dict[str, Any]:
+    return _save({key: payload.value}, principal)

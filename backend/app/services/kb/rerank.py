@@ -20,10 +20,21 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
+from app.core import runtime_settings
+
 log = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT = float(os.getenv("RERANK_TIMEOUT", "20"))
 MAX_CANDIDATES = int(os.getenv("RERANK_MAX_CANDIDATES", "30"))
+
+
+def _refresh_settings() -> None:
+    global DEFAULT_TIMEOUT, MAX_CANDIDATES
+    DEFAULT_TIMEOUT = runtime_settings.get_float("RERANK_TIMEOUT", 20.0)
+    MAX_CANDIDATES = runtime_settings.get_int("RERANK_MAX_CANDIDATES", 30)
+
+
+runtime_settings.register(_refresh_settings)
 
 
 def base_url() -> str:

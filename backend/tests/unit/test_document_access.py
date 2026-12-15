@@ -6,8 +6,7 @@ what made a working credential look broken. Second, a PDF.js viewer URL is a
 shell and must resolve to the document it displays; otherwise a crawl collects
 the viewer's toolbar and reports a document with no text.
 
-The same module serves the knowledge-base discovery path and the legacy website
-crawler, so these assertions protect both.
+The module serves the knowledge-base discovery path.
 """
 
 from __future__ import annotations

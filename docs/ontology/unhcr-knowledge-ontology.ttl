@@ -1,13 +1,17 @@
 ################################################################################
-# UNHCR KNOWLEDGE ONTOLOGY 
+# UNHCR KNOWLEDGE ONTOLOGY (v0.4.1)
 ################################################################################
 # Author:    Edouard Legoupil. Data Scientist - AI Engineering
 # License:   CC BY 4.0  
-# comment:   Initial version of UNHCR Knowledge Ontology. 
-#            Created to improve RAG ingestion for further agentic processing and knowledge graph construction.
+# Comment:   Refactored and mathematically validated OWL 2 DL release.
+#            v0.4.1 integrates the UNHCR Draft Protection and Operational 
+#            Taxonomy, formally mapping the 16 Outcome Areas (OAs) of the 
+#            COMPASS Results Framework, standard assessment methodologies, 
+#            vulnerability profiles, and population legal classifications.
 ################################################################################
 
 @prefix :        <https://proposalgen.unhcr.org/ontology/hko#> .
+@prefix hko:     <https://proposalgen.unhcr.org/ontology/hko#> .
 @prefix rdf:     <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 @prefix owl:     <http://www.w3.org/2002/07/owl#> .
 @prefix rdfs:    <http://www.w3.org/2000/01/rdf-schema#> .
@@ -17,17 +21,65 @@
 @prefix skos:    <http://www.w3.org/2004/02/skos/core#> .
 @prefix geo:     <http://www.w3.org/2003/01/geo/wgs84_pos#> .
 @prefix foaf:    <http://xmlns.com/foaf/0.1/> .
+@prefix prov:    <http://www.w3.org/ns/prov#> .
+@prefix vann:    <http://purl.org/vocab/vann/> .
+
+<https://proposalgen.unhcr.org/ontology/hko> a owl:Ontology ;
+  owl:versionIRI   <https://proposalgen.unhcr.org/ontology/hko/0.4.1> ;
+  owl:priorVersion <https://proposalgen.unhcr.org/ontology/hko/0.4.0> ;
+  owl:versionInfo  "0.4.1" ;
+  rdfs:label       "UNHCR Knowledge Ontology (HKO)"@en ;
+  dcterms:title    "UNHCR Knowledge Ontology (HKO)"@en ;
+  dcterms:creator  "Edouard Legoupil" ;
+  dcterms:created  "2026-01-01"^^xsd:date ;
+  dcterms:modified "2026-04-30"^^xsd:date ;
+  dcterms:license  <https://creativecommons.org/licenses/by/4.0/> ;
+  vann:preferredNamespacePrefix "hko" ;
+  vann:preferredNamespaceUri    "https://proposalgen.unhcr.org/ontology/hko#" ;
+  rdfs:comment     "An OWL 2 DL knowledge graph ontology for UNHCR operations, covering geography, situations, populations, programmes, legal frameworks, finance, stakeholders, knowledge curation/provenance, IATI 2.03 alignment, and the COMPASS Results Framework & DIP Taxonomy."@en ;
+  dcterms:description "Ontology supporting UNHCR's knowledge management, RAG ingestion, agentic reasoning, and operational data needs. v0.4.1 integrates the UNHCR Draft Protection and Operational Taxonomy, modeling the 16 core COMPASS Operational Areas, AGD vulnerability profiles, standard assessment methods (Participatory Assessments, FGDs, KIIs), and population legal categories under strict OWL 2 DL compliance."@en .
 
 
+# --- External Vocabulary Typing (OWL 2 DL Compliance) ---
 
-<https://proposalgen.unhcr.org/ontology/hko> a owl:Ontology  ;
-  rdfs:label       "UNHCR Knowledge Ontology" ;
-  rdfs:comment     "A knowledge graph ontology for UNHCR operations, covering geography, situations, populations, programmes, legal frameworks, finance, stakeholders, and knowledge artifacts." ;
-  owl:versionInfo  "0.1" ;
-  dc:creator       "Edouard Legoupil" ;
-  dc:date          "2026" ;
-  dcterms:description "Ontology supporting UNHCR's knowledge management and operational data needs, with IATI alignment for financial transparency. v0.2 adds: Domain I (Knowledge Provenance), SKOS controlled vocabularies (verification states, conflict classes, severity levels, document types, intervention categories, source trust, review outcomes), and a fully refactored stakeholder pattern separating Person / Role / Position / Organisation." .
+foaf:Person          a owl:Class .
+foaf:Agent           a owl:Class .
+foaf:Organization    a owl:Class .
+foaf:firstName       a owl:DatatypeProperty .
+foaf:familyName      a owl:DatatypeProperty .
+skos:Concept         a owl:Class .
+skos:ConceptScheme   a owl:Class .
+skos:inScheme        a owl:AnnotationProperty .
+skos:topConceptOf    a owl:AnnotationProperty .
+skos:broader         a owl:AnnotationProperty .
+skos:narrower        a owl:AnnotationProperty .
+skos:related         a owl:AnnotationProperty .
+skos:broadMatch      a owl:AnnotationProperty .
+skos:prefLabel       a owl:AnnotationProperty .
+skos:notation        a owl:AnnotationProperty .
+skos:definition      a owl:AnnotationProperty .
+dcterms:title        a owl:AnnotationProperty .
+dcterms:creator      a owl:AnnotationProperty .
+dcterms:created      a owl:AnnotationProperty .
+dcterms:modified     a owl:AnnotationProperty .
+dcterms:license      a owl:AnnotationProperty .
+dcterms:description  a owl:AnnotationProperty .
+vann:preferredNamespacePrefix a owl:AnnotationProperty .
+vann:preferredNamespaceUri    a owl:AnnotationProperty .
+prov:Entity          a owl:Class .
+prov:Activity        a owl:Class .
+prov:Agent           a owl:Class .
+prov:wasGeneratedBy  a owl:ObjectProperty .
+prov:wasDerivedFrom  a owl:ObjectProperty .
+prov:wasAttributedTo a owl:ObjectProperty .
+prov:wasAssociatedWith a owl:ObjectProperty .
+prov:used            a owl:ObjectProperty .
 
+
+# --- XML outline binding annotation (optional, read by the generic XML reader) ---
+:xmlBinding a owl:AnnotationProperty ;
+  rdfs:label   "XML outline binding" ;
+  rdfs:comment "Path or element tag(s) this ontology term binds to in a converted XML outline. Relative to the element of the owning class. Alternatives are separated by ' || ' and selector values by ','. Example: activity-date[type=1,2]/@iso-date or baseline || target || actual || period." .
 
 ########## CORE ##########
 
@@ -36,7 +88,7 @@
   rdfs:comment "Top-level class for all typed nodes in the ontology." .
 
 :DocumentaryArtifact a owl:Class ;
-  rdfs:subClassOf :Entity ;
+  rdfs:subClassOf :Entity , prov:Entity ;
   rdfs:label   "Documentary Artifact" ;
   rdfs:comment "Any document, dataset, or recorded knowledge product produced or used by UNHCR." .
 
@@ -44,8 +96,8 @@
   rdfs:domain  :Entity ;
   rdfs:range   xsd:string ;
   rdfs:label   "identifier" ;
-  rdfs:comment "Unique string identifier for an entity." ;
-  rdfs:subPropertyOf dcterms:identifier .
+  rdfs:comment "Unique string identifier for an entity. Mapped via skos:broadMatch rather than rdfs:subPropertyOf to preserve OWL 2 DL strict separation from untyped RDF properties." ;
+  skos:broadMatch dcterms:identifier .
 
 :createdAt a owl:DatatypeProperty ;
   rdfs:domain  :Entity ;
@@ -59,37 +111,33 @@
   rdfs:label   "last updated" ;
   rdfs:comment "Timestamp of the most recent update to the entity record." .
 
-
 :verificationStatus a owl:ObjectProperty ;
   rdfs:domain  :Entity ;
   rdfs:range   skos:Concept ;
   rdfs:label   "verification status" ;
-  rdfs:comment "Controlled verification state of an entity. Values drawn from :VerificationStateScheme (e.g., :vsVerified, :vsUnverified, :vsPending, :vsDisputed, :vsRetracted)." .
+  rdfs:comment "Controlled verification state of an entity. Values drawn from :VerificationStateScheme." .
 
 :hasTag a owl:DatatypeProperty ;
   rdfs:domain  :Entity ;
   rdfs:range   xsd:string ;
   rdfs:label   "has tag" ;
-  rdfs:comment "Free-text tag associated with the entity. For multi-valued tagging, each tag should be a separate triple. Consider a skos:Concept-based tag class for formal taxonomy." .
+  rdfs:comment "Free-text tag associated with the entity." .
 
 
 ###########################################
 ########## DOMAIN A — GEOGRAPHIC ##########
 ###########################################  
 
-
-# --- Geography Class ---
-
 :GeographicEntity a owl:Class ;
   rdfs:subClassOf :Entity ;
   rdfs:label   "Geographic Entity" ;
   rdfs:comment "Abstract superclass grouping all geographic classes for cleaner hierarchy." .
 
-# For proper hierarchy: All geographic classes now subClassOf :GeographicEntity (not flat :Entity) 
 :Country a owl:Class ;
   rdfs:subClassOf :GeographicEntity ;
   rdfs:label   "Country" ;
-  rdfs:comment "A sovereign state or territory." .
+  rdfs:comment "A sovereign state or territory." ;
+  owl:hasKey   ( :iso3 ) .
 
 :Region a owl:Class ;
   rdfs:subClassOf :GeographicEntity ;
@@ -116,8 +164,6 @@
   rdfs:label   "Disaster Zone" ;
   rdfs:comment "A region formally classified as affected by a disaster." .
 
-# --- IATI Geography --- 
-
 :RecipientRegion a owl:Class ;
   rdfs:subClassOf :Region ;
   rdfs:label   "Recipient Region" ;
@@ -128,49 +174,53 @@
   rdfs:label   "IATI Location" ;
   rdfs:comment "A location reference within an IATI activity. Subclass of :GeographicEntity — integrated into Domain A." .
 
-# --- IATI Location Datatype Properties ---
+# --- Geography Datatype Properties ---
 
 :locationRef a owl:DatatypeProperty ;
   rdfs:domain  :IATILocation ;
   rdfs:range   xsd:string ;
   rdfs:label   "location ref" ;
-  rdfs:comment "Reference code for the location (e.g., from a gazetteer)." .
+  rdfs:comment "Reference code for the location (e.g., from a gazetteer)." ;
+  :xmlBinding "@ref" .
 
 :locationName a owl:DatatypeProperty ;
   rdfs:domain  :IATILocation ;
   rdfs:range   xsd:string ;
   rdfs:label   "location name" ;
-  rdfs:comment "Name of the IATI location." .
+  rdfs:comment "Name of the IATI location." ;
+  :xmlBinding "name/narrative" .
 
 :locationDescription a owl:DatatypeProperty ;
   rdfs:domain  :IATILocation ;
   rdfs:range   xsd:string ;
   rdfs:label   "location description" ;
-  rdfs:comment "Narrative description of the location." .
+  :xmlBinding "description/narrative" .
 
 :locationExactnessCode a owl:DatatypeProperty ;
   rdfs:domain  :IATILocation ;
   rdfs:range   xsd:string ;
   rdfs:label   "location exactness code" ;
-  rdfs:comment "IATI exactness code indicating precision of the location." .
+  rdfs:comment "IATI exactness code indicating precision of the location." ;
+  :xmlBinding "exactness/@code" .
 
 :locationClassCode a owl:DatatypeProperty ;
   rdfs:domain  :IATILocation ;
   rdfs:range   xsd:string ;
   rdfs:label   "location class code" ;
-  rdfs:comment "IATI location class code." .
+  :xmlBinding "location-class/@code" .
 
 :locationSRS a owl:DatatypeProperty ;
   rdfs:domain  :IATILocation ;
   rdfs:range   xsd:string ;
   rdfs:label   "location SRS" ;
-  rdfs:comment "Spatial reference system for the location coordinates." .
+  :xmlBinding "point/@srsName" .
 
 :locationPos a owl:DatatypeProperty ;
   rdfs:domain  :IATILocation ;
   rdfs:range   xsd:string ;
   rdfs:label   "location position" ;
-  rdfs:comment "Latitude/longitude string from the GML <pos> element. Consider using geo:lat/geo:long instead for interoperability." .
+  rdfs:comment "Latitude/longitude string from the GML <pos> element. Consider using geo:lat/geo:long instead for interoperability." ;
+  :xmlBinding "point/pos" .
 
 
 # --- Geography Datatype Property ---
@@ -178,8 +228,7 @@
 :iso3 a owl:DatatypeProperty ;
   rdfs:domain  :Country ;
   rdfs:range   xsd:string ;
-  rdfs:label   "ISO 3166-1 alpha-3 code" ;
-  rdfs:comment "Three-letter ISO country code." .
+  rdfs:label   "ISO 3166-1 alpha-3 code" .
 
 :adminLevel a owl:DatatypeProperty ;
   rdfs:domain  :Region ;
@@ -238,43 +287,35 @@
   rdfs:range   xsd:string ;
   rdfs:label   "recipient region label" .  
 
-
-# --- Geography Object Property ---
+# --- Geography Object Properties ---
 
 :locatedIn a owl:ObjectProperty , owl:TransitiveProperty ;
   rdfs:domain    :GeographicEntity ;
   rdfs:range     :GeographicEntity ;
   rdfs:label     "located in" ;
-  rdfs:comment   "Indicates containment within a broader geographic area. Transitive: Settlement → Region → Country. So Settlement locatedIn Region locatedIn Country infers Settlement locatedIn Country." ;
   owl:inverseOf  :contains .
 
-
-:contains a owl:ObjectProperty ;
+:contains a owl:ObjectProperty , owl:TransitiveProperty ;
   rdfs:domain    :GeographicEntity ;
   rdfs:range     :GeographicEntity ;
   rdfs:label     "contains" ;
-  rdfs:comment   "Inverse of :locatedIn. Indicates that this geographic entity spatially contains another. Generalised to :contains (Settlement → Region was too narrow; any geographic containment applies)." ;
   owl:inverseOf  :locatedIn .
-
 
 :borders a owl:ObjectProperty , owl:SymmetricProperty ;
   rdfs:domain  :GeographicEntity ;
   rdfs:range   :GeographicEntity ;
-  rdfs:label   "borders" ;
-  rdfs:comment "Indicates that two geographic entities share a boundary. Symmetric.— domain/range broadened to GeographicEntity (borders can exist between regions too, not only countries)" .
+  rdfs:label   "borders" .
 
 :covers a owl:ObjectProperty ;
   rdfs:domain    :OperationalZone ;
   rdfs:range     :GeographicEntity ;
   rdfs:label     "covers" ;
-  rdfs:comment   "Indicates geographic areas covered by an operational zone." ;
   owl:inverseOf  :coveredBy .
 
 :coveredBy a owl:ObjectProperty ;
   rdfs:domain    :GeographicEntity ;
   rdfs:range     :OperationalZone ;
   rdfs:label     "covered by" ;
-  rdfs:comment   "Inverse of :covers." ;
   owl:inverseOf  :covers .
 
 :hasCrossing a owl:ObjectProperty ;
@@ -294,19 +335,13 @@
   rdfs:domain    :DisasterZone ;
   rdfs:range     :GeographicEntity ;
   rdfs:label     "classifies region" ;
-  rdfs:comment   "Inverse of :classifiedAs." ;
   owl:inverseOf  :classifiedAs .
-
 
 
 ####################################################
 ########## DOMAIN B — SITUATION & CONTEXT ##########
 ####################################################
 
-
-# --- Situation Class ---
-
-#  Event subclasses share a common :Event superclass for cleaner hierarchy.
 :Situation a owl:Class ;
   rdfs:subClassOf :Entity ;
   rdfs:label   "Situation" ;
@@ -319,13 +354,11 @@
 
 :DisplacementEvent a owl:Class ;
   rdfs:subClassOf :Event ;
-  rdfs:label   "Displacement Event" ;
-  rdfs:comment "An event causing the displacement of a population group." .
+  rdfs:label   "Displacement Event" .
 
 :HazardEvent a owl:Class ;
   rdfs:subClassOf :Event ;
-  rdfs:label   "Hazard Event" ;
-  rdfs:comment "A natural or man-made hazard event (e.g., flood, earthquake)." .
+  rdfs:label   "Hazard Event" .
 
 :ConflictEvent a owl:Class ;
   rdfs:subClassOf :Event ;
@@ -334,47 +367,47 @@
 
 :ProtectionIncident a owl:Class ;
   rdfs:subClassOf :Event ;
-  rdfs:label   "Protection Incident" ;
-  rdfs:comment "An incident with protection implications for persons of concern." .
+  rdfs:label   "Protection Incident" .
 
 :AccessConstraint a owl:Class ;
   rdfs:subClassOf :Entity ;
-  rdfs:label   "Access Constraint" ;
-  rdfs:comment "A factor limiting humanitarian access to a population or area." .
+  rdfs:label   "Access Constraint" .
 
-# --- Situation Datatype Property ---
+# --- Situation Datatype Properties ---
 
 :situationId a owl:DatatypeProperty ;
   rdfs:domain  :Situation ;
   rdfs:range   xsd:string ;
-  rdfs:label   "situation ID" ;
-  rdfs:comment "Unique UNHCR situation identifier." .
+  rdfs:label   "situation ID" .
 
 :situationType a owl:DatatypeProperty ;
   rdfs:domain  :Situation ;
   rdfs:range   xsd:string ;
-  rdfs:label   "situation type" ;
-  rdfs:comment "Classification of the situation (e.g., refugee, IDP, statelessness)." .
+  rdfs:label   "situation type" .
 
 :onsetDate a owl:DatatypeProperty ;
   rdfs:domain  :Event ;
   rdfs:range   xsd:date ;
-  rdfs:label   "onset date" ;
-  rdfs:comment "Date on which the event or situation began." .
+  rdfs:label   "onset date" .
 
-# --- Situation Object Property ---
+# --- Situation Object Properties ---
 
 :triggeredBy a owl:ObjectProperty ;
   rdfs:domain  :DisplacementEvent ;
   rdfs:range   :Event ;
-  rdfs:label   "triggered by" ;
-  rdfs:comment "The event or situation that caused a displacement event. Range narrowed from :Entity to :Event." .
+  rdfs:label   "triggered by" .
 
-:affects a owl:ObjectProperty , owl:SymmetricProperty ;
-  rdfs:domain  :Entity ;
-  rdfs:range   :Entity ;
-  rdfs:label   "affects" ;
-  rdfs:comment "Indicates that one entity has a significant impact on another. Symmetric.— if a conflict affects a population, the population is affected by the conflict (bidirectional relevance)." .
+:affects a owl:ObjectProperty ;
+  rdfs:domain    :Entity ;
+  rdfs:range     :Entity ;
+  rdfs:label     "affects" ;
+  owl:inverseOf  :affectedBy .
+
+:affectedBy a owl:ObjectProperty ;
+  rdfs:domain    :Entity ;
+  rdfs:range     :Entity ;
+  rdfs:label     "affected by" ;
+  owl:inverseOf  :affects .
 
 :compounds a owl:ObjectProperty , owl:SymmetricProperty ;
   rdfs:domain  :Situation ;
@@ -399,7 +432,6 @@
   rdfs:domain    :GeographicEntity ;
   rdfs:range     :AccessConstraint ;
   rdfs:label     "access constrained by" ;
-  rdfs:comment   "Inverse of :constrainsAccessTo." ;
   owl:inverseOf  :constrainsAccessTo .
 
 :escalatedTo a owl:ObjectProperty ;
@@ -413,9 +445,6 @@
 ########## DOMAIN C — POPULATION & BENEFICIARIES ##########
 ###########################################################
 
-
-# --- Population Class ---
-
 :PopulationGroup a owl:Class ;
   rdfs:subClassOf :Entity ;
   rdfs:label   "Population Group" ;
@@ -423,22 +452,7 @@
 
 :HouseholdProfile a owl:Class ;
   rdfs:subClassOf :Entity ;
-  rdfs:label   "Household Profile" ;
-  rdfs:comment "Demographic and socioeconomic characteristics of a household unit." .
-
-:hasHouseholdProfile a owl:ObjectProperty ;
-  rdfs:domain    :PopulationGroup ;
-  rdfs:range     :HouseholdProfile ;
-  rdfs:label     "has household profile" ;
-  rdfs:comment   "Associates a population group with its household-level demographic and socioeconomic profile." ;
-  owl:inverseOf  :householdProfileOf .
-
-:householdProfileOf a owl:ObjectProperty ;
-  rdfs:domain    :HouseholdProfile ;
-  rdfs:range     :PopulationGroup ;
-  rdfs:label     "household profile of" ;
-  rdfs:comment   "Inverse of :hasHouseholdProfile." ;
-  owl:inverseOf  :hasHouseholdProfile .
+  rdfs:label   "Household Profile" .
 
 :VulnerabilityProfile a owl:Class ;
   rdfs:subClassOf :Entity ;
@@ -447,16 +461,60 @@
 
 :CommunityStructure a owl:Class ;
   rdfs:subClassOf :Entity ;
-  rdfs:label   "Community Structure" ;
-  rdfs:comment "Social or governance structures within a refugee or displaced community." .
+  rdfs:label   "Community Structure" .
 
 :RegistrationCohort a owl:Class ;
   rdfs:subClassOf :Entity ;
-  rdfs:label   "Registration Cohort" ;
-  rdfs:comment "A cohort of persons registered under a specific registration exercise or legal category." .
+  rdfs:label   "Registration Cohort" .
 
+# --- Population Legal Status & Taxonomy Subclasses (HKO v0.4.1) ---
 
-# --- Population Datatype Property ---
+:AsylumSeeker a owl:Class ;
+  rdfs:subClassOf :PopulationGroup ;
+  rdfs:label   "Asylum Seeker" ;
+  rdfs:comment "A general term for any person who is seeking international protection and awaiting status determination." .
+
+:Refugee a owl:Class ;
+  rdfs:subClassOf :PopulationGroup ;
+  rdfs:label   "Refugee" ;
+  rdfs:comment "Any person outside their country of origin in need of international protection due to feared persecution or threats." .
+
+:IDP a owl:Class ;
+  rdfs:subClassOf :PopulationGroup ;
+  rdfs:label   "Internally Displaced Person (IDP)" ;
+  rdfs:comment "A person forced to flee their home who has not crossed an internationally recognized state border." .
+
+:ReturneeRefugee a owl:Class ;
+  rdfs:subClassOf :PopulationGroup ;
+  rdfs:label   "Returnee Refugee" ;
+  rdfs:comment "A former refugee who has returned to their country of origin with the intention of remaining permanently." .
+
+:ReturneeIDP a owl:Class ;
+  rdfs:subClassOf :PopulationGroup ;
+  rdfs:label   "Returnee IDP" ;
+  rdfs:comment "A former IDP who has returned to their areas of origin with the intention of remaining permanently." .
+
+:StatelessPerson a owl:Class ;
+  rdfs:subClassOf :PopulationGroup ;
+  rdfs:label   "Stateless Person" ;
+  rdfs:comment "A person who is not considered as a national by any State under the operation of its law." .
+
+:DiasporaMember a owl:Class ;
+  rdfs:subClassOf :PopulationGroup ;
+  rdfs:label   "Diaspora Member" ;
+  rdfs:comment "A member of a scattered population maintaining factual links with their homeland." .
+
+:MixedMovementGroup a owl:Class ;
+  rdfs:subClassOf :PopulationGroup ;
+  rdfs:label   "Mixed Movement Group" ;
+  rdfs:comment "A group traveling together in mixed migration movements, encompassing refugees, asylum seekers, and migrants." .
+
+:OtherInNeedOfProtection a owl:Class ;
+  rdfs:subClassOf :PopulationGroup ;
+  rdfs:label   "Other in need of International Protection" ;
+  rdfs:comment "Individuals who do not fall cleanly into traditional refugee or IDP definitions but have international protection needs." .
+
+# --- Population Datatype Properties ---
 
 :groupType a owl:DatatypeProperty ;
   rdfs:domain  :PopulationGroup ;
@@ -467,10 +525,21 @@
 :estimatedSize a owl:DatatypeProperty ;
   rdfs:domain  :PopulationGroup ;
   rdfs:range   xsd:integer ;
-  rdfs:label   "estimated size" ;
-  rdfs:comment "Estimated number of individuals in the population group." .
+  rdfs:label   "estimated size" .
 
-# --- Population Object Property ---
+# --- Population Object Properties ---
+
+:hasHouseholdProfile a owl:ObjectProperty ;
+  rdfs:domain    :PopulationGroup ;
+  rdfs:range     :HouseholdProfile ;
+  rdfs:label     "has household profile" ;
+  owl:inverseOf  :householdProfileOf .
+
+:householdProfileOf a owl:ObjectProperty ;
+  rdfs:domain    :HouseholdProfile ;
+  rdfs:range     :PopulationGroup ;
+  rdfs:label     "household profile of" ;
+  owl:inverseOf  :hasHouseholdProfile .
 
 :displacedFrom a owl:ObjectProperty ;
   rdfs:domain  :PopulationGroup ;
@@ -481,47 +550,35 @@
 :displacedTo a owl:ObjectProperty ;
   rdfs:domain  :PopulationGroup ;
   rdfs:range   :GeographicEntity ;
-  rdfs:label   "displaced to" ;
-  rdfs:comment "The geographic area to which the population group has been displaced. Range narrowed from :Entity to :GeographicEntity." .
+  rdfs:label   "displaced to" .
 
 :transitingThrough a owl:ObjectProperty ;
   rdfs:domain  :PopulationGroup ;
   rdfs:range   :GeographicEntity ;
-  rdfs:label   "transiting through" ;
-  rdfs:comment "A geographic area through which the population group is passing. Range narrowed from :Entity to :GeographicEntity." .
+  rdfs:label   "transiting through" .
 
 :registeredAs a owl:ObjectProperty ;
   rdfs:domain    :PopulationGroup ;
   rdfs:range     :RegistrationCohort ;
   rdfs:label     "registered as" ;
-  rdfs:comment   "Associates a population group with its registration cohort." ;
   owl:inverseOf  :registers .
 
 :registers a owl:ObjectProperty ;
   rdfs:domain    :RegistrationCohort ;
   rdfs:range     :PopulationGroup ;
   rdfs:label     "registers" ;
-  rdfs:comment   "Inverse of :registeredAs." ;
   owl:inverseOf  :registeredAs .
-
-:protectedBy a owl:ObjectProperty ;
-  rdfs:domain  :PopulationGroup ;
-  rdfs:range   :LegalFramework ;
-  rdfs:label   "protected by" ;
-  rdfs:comment "Identifies the legal framework under which the population group is protected." .
 
 :hasProfile a owl:ObjectProperty ;
   rdfs:domain    :PopulationGroup ;
   rdfs:range     :VulnerabilityProfile ;
   rdfs:label     "has profile" ;
-  rdfs:comment   "Associates a population group with its vulnerability profile." ;
   owl:inverseOf  :profileOf .
 
 :profileOf a owl:ObjectProperty ;
   rdfs:domain    :VulnerabilityProfile ;
   rdfs:range     :PopulationGroup ;
   rdfs:label     "profile of" ;
-  rdfs:comment   "Inverse of :hasProfile." ;
   owl:inverseOf  :hasProfile .
 
 :organisedAs a owl:ObjectProperty ;
@@ -534,23 +591,20 @@
   rdfs:domain    :PopulationGroup ;
   rdfs:range     :Settlement ;
   rdfs:label     "hosted by" ;
-  rdfs:comment   "The settlement hosting the population group." ;
   owl:inverseOf  :hosts .
 
 :hosts a owl:ObjectProperty ;
   rdfs:domain    :Settlement ;
   rdfs:range     :PopulationGroup ;
   rdfs:label     "hosts" ;
-  rdfs:comment   "Inverse of :hostedBy." ;
   owl:inverseOf  :hostedBy .
-
 
 
 ###########################################################
 ########## DOMAIN D — OPERATIONAL & PROGRAMMATIC ##########
 ###########################################################
 
-# --- Operational Class ---
+# --- Restored operational core classes (used by extraction, cards and IATI) ---
 
 :Operation a owl:Class ;
   rdfs:subClassOf :Entity ;
@@ -572,10 +626,20 @@
   rdfs:label   "Activity" ;
   rdfs:comment "A specific activity or intervention delivered within a project." .
 
+:IATIActivity a owl:Class ;
+  rdfs:subClassOf :Activity ;
+  rdfs:label   "IATI Activity" ;
+  rdfs:comment "An activity as reported in the International Aid Transparency Initiative standard. Subclass of :Activity — integrated into Domain D." ;
+  owl:hasKey   ( :hasIATIIdentifier ) .
+
+:Participation a owl:Class ;
+  rdfs:subClassOf :Entity ;
+  rdfs:label   "Participation" ;
+  rdfs:comment "N-ary relation capturing the role, type, and reference of a participating organisation in an IATI activity — integrated into Domain D." .
+
 :SubOffice a owl:Class ;
   rdfs:subClassOf :Entity ;
-  rdfs:label   "Sub-Office" ;
-  rdfs:comment "A UNHCR sub-office or field presence." .
+  rdfs:label   "Sub-Office" .
 
 :ImplementingPartner a owl:Class ;
   rdfs:subClassOf :Organisation ;
@@ -588,20 +652,7 @@
   rdfs:comment "A physical or virtual point where services are delivered to beneficiaries." .
 
 
-# --- IATI Operational Class ---
-
-:IATIActivity a owl:Class ;
-  rdfs:subClassOf :Activity ;
-  rdfs:label   "IATI Activity" ;
-  rdfs:comment "An activity as reported in the International Aid Transparency Initiative standard. Subclass of :Activity — integrated into Domain D." .
-
-:Participation a owl:Class ;
-  rdfs:subClassOf :Entity ;
-  rdfs:label   "Participation" ;
-  rdfs:comment "N-ary relation capturing the role, type, and reference of a participating organisation in an IATI activity — integrated into Domain D." .
-
-
-# --- Operational Datatype Property ---
+# --- Operational Datatype Properties ---
 
 :operationCode a owl:DatatypeProperty ;
   rdfs:domain  :Operation ;
@@ -612,56 +663,111 @@
 :programmeType a owl:DatatypeProperty ;
   rdfs:domain  :Programme ;
   rdfs:range   xsd:string ;
-  rdfs:label   "programme type" ;
-  rdfs:comment "Type of programme (e.g., Protection, Durable Solutions, Livelihoods)." .
+  rdfs:label   "programme type" .
 
 :projectCode a owl:DatatypeProperty ;
   rdfs:domain  :Project ;
   rdfs:range   xsd:string ;
-  rdfs:label   "project code" ;
-  rdfs:comment "UNHCR or partner project identifier code." .
+  rdfs:label   "project code" .
 
 :activityType a owl:DatatypeProperty ;
   rdfs:domain  :Activity ;
   rdfs:range   xsd:string ;
-  rdfs:label   "activity type" ;
-  rdfs:comment "Type of activity delivered." .
+  rdfs:label   "activity type" .
 
-# --- IATI Activity Datatype Properties ---
+# --- Operational Object Properties ---
 
-:hasIATIIdentifier a owl:DatatypeProperty ;
-  rdfs:domain  :IATIActivity ;
-  rdfs:range   xsd:string ;
-  rdfs:label   "IATI identifier" ;
-  rdfs:comment "The globally unique IATI activity identifier." .
+:coordinatesWith a owl:ObjectProperty , owl:SymmetricProperty ;
+  rdfs:domain  :Organisation ;
+  rdfs:range   :Organisation ;
+  rdfs:label   "coordinates with" .
 
-# --- Operational Object Property ---
+:operatesAt a owl:ObjectProperty ;
+  rdfs:domain  :SubOffice ;
+  rdfs:range   :ServicePoint ;
+  rdfs:label   "operates at" .
 
-:respondsTo a owl:ObjectProperty ;
-  rdfs:domain  :Operation ;
-  rdfs:range   :Situation ;
-  rdfs:label   "responds to" ;
-  rdfs:comment "Links an operation or programme to the humanitarian situation it addresses. Domain narrowed from :Entity to :Operation." .
+:achieves a owl:ObjectProperty ;
+  rdfs:domain  :Activity ;
+  rdfs:range   :Indicator ;
+  rdfs:label   "achieves" .
 
-:targets a owl:ObjectProperty ;
-  rdfs:domain    :Activity ;
-  rdfs:range     :PopulationGroup ;
-  rdfs:label     "targets" ;
-  rdfs:comment   "Identifies the population group targeted by an activity. Domain narrowed from :Entity to :Activity." ;
-  owl:inverseOf  :isTargetedBy .
+:measuredAgainst a owl:ObjectProperty ;
+  rdfs:domain  :Indicator ;
+  rdfs:range   :StandardIndicator ;
+  rdfs:label   "measured against" ;
+  rdfs:comment "Links an operational indicator to its corresponding standard indicator." .
 
-:isTargetedBy a owl:ObjectProperty ;
-  rdfs:domain    :PopulationGroup ;
-  rdfs:range     :Activity ;
-  rdfs:label     "is targeted by" ;
-  rdfs:comment   "Inverse of :targets." ;
-  owl:inverseOf  :targets .
+:hasInterventionType a owl:ObjectProperty ;
+  rdfs:domain  :Activity ;
+  rdfs:range   :InterventionType ;
+  rdfs:label   "has intervention type" .
+
+
+# --- Restored operational / IATI properties (used by extraction, cards and IATI) ---
+
+:appliesTo a owl:ObjectProperty ;
+  rdfs:domain  :LegalFramework ;
+  rdfs:range   :PopulationGroup ;
+  rdfs:label   "applies to" ;
+  rdfs:comment "Identifies the population group to which a legal framework applies. Domain narrowed from :Entity to :LegalFramework." .
 
 :deliversIn a owl:ObjectProperty ;
   rdfs:domain  :Activity ;
   rdfs:range   :GeographicEntity ;
   rdfs:label   "delivers in" ;
   rdfs:comment "The geographic area in which an activity is delivered. Domain and range narrowed from :Entity to :Activity/:GeographicEntity." .
+
+:evaluates a owl:ObjectProperty ;
+  rdfs:domain  :Evaluation ;
+  rdfs:range   :Programme ;
+  rdfs:label   "evaluates" ;
+  rdfs:comment "Links an evaluation to the programme it evaluates. Range narrowed from :Entity to :Programme." .
+
+:fundedBy a owl:ObjectProperty ;
+  rdfs:domain    :Project ;
+  rdfs:range     :Donor ;
+  rdfs:label     "funded by" ;
+  rdfs:comment   "Inverse of :funds." ;
+  owl:inverseOf  :funds .
+
+:governedBy a owl:ObjectProperty ;
+  rdfs:domain    :PopulationGroup ;
+  rdfs:range     :LegalFramework ;
+  rdfs:label     "governed by" ;
+  rdfs:comment   "Inverse of :governs." ;
+  owl:inverseOf  :governs .
+
+:governs a owl:ObjectProperty ;
+  rdfs:domain    :LegalFramework ;
+  rdfs:range     :PopulationGroup ;
+  rdfs:label     "governs" ;
+  rdfs:comment   "Indicates that a legal framework governs the status or treatment of a population group. Domain narrowed from :Entity to :LegalFramework." ;
+  owl:inverseOf  :governedBy .
+
+:hasLocation a owl:ObjectProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   :IATILocation ;
+  rdfs:label   "has location" ;
+  rdfs:comment "Geographic location of the IATI activity." .
+
+:hasParticipation a owl:ObjectProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   :Participation ;
+  rdfs:label   "has participation" ;
+  rdfs:comment "Links an IATI activity to its participating organisations via the N-ary Participation class." .
+
+:hasRecipientRegion a owl:ObjectProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   :RecipientRegion ;
+  rdfs:label   "has recipient region" ;
+  rdfs:comment "The recipient region of the IATI activity." .
+
+:hasSector a owl:ObjectProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   :Sector ;
+  rdfs:label   "has sector" ;
+  rdfs:comment "Sector classification of the IATI activity." .
 
 :implementedBy a owl:ObjectProperty ;
   rdfs:domain    :Project ;
@@ -677,13 +783,6 @@
   rdfs:comment   "Inverse of :implementedBy. An implementing partner implements a project." ;
   owl:inverseOf  :implementedBy .
 
-:partOf a owl:ObjectProperty , owl:TransitiveProperty ;
-  rdfs:domain    :Project ;
-  rdfs:range     :Programme ;
-  rdfs:label     "part of" ;
-  rdfs:comment   "Indicates a project is part of a programme. Transitive property." ;
-  owl:inverseOf  :includes .
-
 :includes a owl:ObjectProperty ;
   rdfs:domain    :Programme ;
   rdfs:range     :Project ;
@@ -691,61 +790,31 @@
   rdfs:comment   "Inverse of :partOf. A programme includes projects." ;
   owl:inverseOf  :partOf .
 
-:coordinatesWith a owl:ObjectProperty , owl:SymmetricProperty ;
-  rdfs:domain  :Organisation ;
+:isTargetedBy a owl:ObjectProperty ;
+  rdfs:domain    :PopulationGroup ;
+  rdfs:range     :Activity ;
+  rdfs:label     "is targeted by" ;
+  rdfs:comment   "Inverse of :targets." ;
+  owl:inverseOf  :targets .
+
+:partOf a owl:ObjectProperty , owl:TransitiveProperty ;
+  rdfs:domain    :Project ;
+  rdfs:range     :Programme ;
+  rdfs:label     "part of" ;
+  rdfs:comment   "Indicates a project is part of a programme. Transitive property." ;
+  owl:inverseOf  :includes .
+
+:participationOrg a owl:ObjectProperty ;
+  rdfs:domain  :Participation ;
   rdfs:range   :Organisation ;
-  rdfs:label   "coordinates with" ;
-  rdfs:comment "Indicates a coordination relationship between two organisations. Symmetric. Domain narrowed from :Operation to :Organisation." .
+  rdfs:label   "participation org" ;
+  rdfs:comment "The organisation participating in the activity." .
 
-:operatesAt a owl:ObjectProperty ;
-  rdfs:domain  :SubOffice ;
-  rdfs:range   :ServicePoint ;
-  rdfs:label   "operates at" ;
-  rdfs:comment "Links a sub-office to the service point(s) where it operates." .
-
-:achieves a owl:ObjectProperty ;
-  rdfs:domain  :Activity ;
-  rdfs:range   :Indicator ;
-  rdfs:label   "achieves" ;
-  rdfs:comment "Indicates the indicator(s) an activity contributes to achieving." .
-
-:measuredAgainst a owl:ObjectProperty ;
-  rdfs:domain  :Indicator ;
-  rdfs:range   :StandardIndicator ;
-  rdfs:label   "measured against" ;
-  rdfs:comment "Links an operational indicator to its corresponding standard indicator." .
-
-:hasInterventionType a owl:ObjectProperty ;
-  rdfs:domain  :Activity ;
-  rdfs:range   :InterventionType ;
-  rdfs:label   "has intervention type" ;
-  rdfs:comment "Classifies an activity by its intervention type. Renamed from :instanceOf to avoid confusion with rdf:type." .
-
-# --- IATI Activity Object Properties ---
-
-:hasParticipation a owl:ObjectProperty ;
-  rdfs:domain  :IATIActivity ;
-  rdfs:range   :Participation ;
-  rdfs:label   "has participation" ;
-  rdfs:comment "Links an IATI activity to its participating organisations via the N-ary Participation class." .
-
-:hasSector a owl:ObjectProperty ;
-  rdfs:domain  :IATIActivity ;
-  rdfs:range   :Sector ;
-  rdfs:label   "has sector" ;
-  rdfs:comment "Sector classification of the IATI activity." .
-
-:hasLocation a owl:ObjectProperty ;
-  rdfs:domain  :IATIActivity ;
-  rdfs:range   :IATILocation ;
-  rdfs:label   "has location" ;
-  rdfs:comment "Geographic location of the IATI activity." .
-
-:hasRecipientRegion a owl:ObjectProperty ;
-  rdfs:domain  :IATIActivity ;
-  rdfs:range   :RecipientRegion ;
-  rdfs:label   "has recipient region" ;
-  rdfs:comment "The recipient region of the IATI activity." .
+:protectedBy a owl:ObjectProperty ;
+  rdfs:domain  :PopulationGroup ;
+  rdfs:range   :LegalFramework ;
+  rdfs:label   "protected by" ;
+  rdfs:comment "Identifies the legal framework under which the population group is protected." .
 
 :representsOperation a owl:ObjectProperty ;
   rdfs:domain  :IATIActivity ;
@@ -753,15 +822,31 @@
   rdfs:label   "represents operation" ;
   rdfs:comment "Optional link between an IATI activity and the corresponding UNHCR operation." .
 
+:respondsTo a owl:ObjectProperty ;
+  rdfs:domain  :Operation ;
+  rdfs:range   :Situation ;
+  rdfs:label   "responds to" ;
+  rdfs:comment "Links an operation or programme to the humanitarian situation it addresses. Domain narrowed from :Entity to :Operation." .
 
+:targets a owl:ObjectProperty ;
+  rdfs:domain    :Activity ;
+  rdfs:range     :PopulationGroup ;
+  rdfs:label     "targets" ;
+  rdfs:comment   "Identifies the population group targeted by an activity. Domain narrowed from :Entity to :Activity." ;
+  owl:inverseOf  :isTargetedBy .
 
-# --- Participation N-ary relation Properties ---
+:hasIATIIdentifier a owl:DatatypeProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "IATI identifier" ;
+  rdfs:comment "The globally unique IATI activity identifier." ;
+  :xmlBinding "iati-identifier" .
 
-:participationOrg a owl:ObjectProperty ;
+:participationRef a owl:DatatypeProperty ;
   rdfs:domain  :Participation ;
-  rdfs:range   :Organisation ;
-  rdfs:label   "participation org" ;
-  rdfs:comment "The organisation participating in the activity." .
+  rdfs:range   xsd:string ;
+  rdfs:label   "participation ref" ;
+  rdfs:comment "Reference identifier of the participating organisation." .
 
 :participationRoleCode a owl:DatatypeProperty ;
   rdfs:domain  :Participation ;
@@ -775,19 +860,10 @@
   rdfs:label   "participation type code" ;
   rdfs:comment "Organisation type code as defined in the IATI codelists." .
 
-:participationRef a owl:DatatypeProperty ;
-  rdfs:domain  :Participation ;
-  rdfs:range   xsd:string ;
-  rdfs:label   "participation ref" ;
-  rdfs:comment "Reference identifier of the participating organisation." .
-
-
 
 ##########################################################
 ########## DOMAIN E — POLICY, LEGAL & NORMATIVE ##########
 ##########################################################
-
-# --- Policy & Legal Class  ---
 
 :NationalLaw a owl:Class ;
   rdfs:subClassOf :LegalFramework ;
@@ -813,98 +889,66 @@
 
 :Policy a owl:Class ;
   rdfs:subClassOf :DocumentaryArtifact ;
-  rdfs:label   "Policy" ;
-  rdfs:comment "A formal UNHCR or inter-agency policy document." .
+  rdfs:label   "Policy" .
 
 :SOP a owl:Class ;
   rdfs:subClassOf :DocumentaryArtifact ;
-  rdfs:label   "Standard Operating Procedure" ;
-  rdfs:comment "A standard operating procedure defining operational steps." .
+  rdfs:label   "Standard Operating Procedure" .
 
 :LegalFramework a owl:Class ;
   rdfs:subClassOf :DocumentaryArtifact ;
-  rdfs:label   "Legal Framework" ;
-  rdfs:comment "An international, regional, or national legal framework relevant to protection." .
+  rdfs:label   "Legal Framework" .
 
-# --- Policy & Legal Datatype Property  ---
+# --- Policy & Legal Datatype Properties ---
 
 :policyCode a owl:DatatypeProperty ;
   rdfs:domain  :Policy ;
   rdfs:range   xsd:string ;
-  rdfs:label   "policy code" ;
-  rdfs:comment "UNHCR internal policy reference code." .
+  rdfs:label   "policy code" .
 
 :instrumentType a owl:DatatypeProperty ;
   rdfs:domain  :LegalFramework ;
   rdfs:range   xsd:string ;
-  rdfs:label   "instrument type" ;
-  rdfs:comment "Type of legal instrument (e.g., Convention, Protocol, Domestic Law)." .
+  rdfs:label   "instrument type" .
 
-# --- Policy & Legal Object Property  ---
-
-:appliesTo a owl:ObjectProperty ;
-  rdfs:domain  :LegalFramework ;
-  rdfs:range   :PopulationGroup ;
-  rdfs:label   "applies to" ;
-  rdfs:comment "Identifies the population group to which a legal framework applies. Domain narrowed from :Entity to :LegalFramework." .
+# --- Policy & Legal Object Properties ---
 
 :supersedes a owl:ObjectProperty ;
   rdfs:domain  :DocumentaryArtifact ;
   rdfs:range   :DocumentaryArtifact ;
-  rdfs:label   "supersedes" ;
-  rdfs:comment "Indicates that a document replaces or supersedes an earlier document." .
+  rdfs:label   "supersedes" .
 
 :implementsLegal a owl:ObjectProperty ;
   rdfs:domain  :Operation ;
   rdfs:range   :LegalFramework ;
-  rdfs:label   "implements (legal)" ;
-  rdfs:comment "Indicates that an operation operationalises a legal framework. Domain narrowed from :Entity to :Operation." .
+  rdfs:label   "implements (legal)" .
 
 :conflictsWith a owl:ObjectProperty , owl:SymmetricProperty ;
   rdfs:domain  :LegalFramework ;
   rdfs:range   :LegalFramework ;
-  rdfs:label   "conflicts with" ;
-  rdfs:comment "Indicates that two legal instruments are in conflict with each other. Symmetric. Domain/range broadened from :NationalLaw/:Entity to :LegalFramework/:LegalFramework." .
+  rdfs:label   "conflicts with" .
 
 :mandates a owl:ObjectProperty ;
   rdfs:domain    :LegalFramework ;
   rdfs:range     :Activity ;
   rdfs:label     "mandates" ;
-  rdfs:comment   "Indicates that a legal framework mandates a particular type of activity or response. Range narrowed from :Entity to :Activity." ;
   owl:inverseOf  :mandatedBy .
 
 :mandatedBy a owl:ObjectProperty ;
   rdfs:domain    :Activity ;
   rdfs:range     :LegalFramework ;
   rdfs:label     "mandated by" ;
-  rdfs:comment   "Inverse of :mandates." ;
   owl:inverseOf  :mandates .
-
-:governs a owl:ObjectProperty ;
-  rdfs:domain    :LegalFramework ;
-  rdfs:range     :PopulationGroup ;
-  rdfs:label     "governs" ;
-  rdfs:comment   "Indicates that a legal framework governs the status or treatment of a population group. Domain narrowed from :Entity to :LegalFramework." ;
-  owl:inverseOf  :governedBy .
-
-:governedBy a owl:ObjectProperty ;
-  rdfs:domain    :PopulationGroup ;
-  rdfs:range     :LegalFramework ;
-  rdfs:label     "governed by" ;
-  rdfs:comment   "Inverse of :governs." ;
-  owl:inverseOf  :governs .
 
 :references a owl:ObjectProperty ;
   rdfs:domain  :DocumentaryArtifact ;
   rdfs:range   :Entity ;
-  rdfs:label   "references" ;
-  rdfs:comment "Indicates that a document references another entity." .
+  rdfs:label   "references" .
 
 :endorsedBy a owl:ObjectProperty ;
   rdfs:domain  :Policy ;
   rdfs:range   :Organisation ;
-  rdfs:label   "endorsed by" ;
-  rdfs:comment "Identifies the organisation(s) that formally endorsed a policy. Range narrowed from :Entity to :Organisation." .
+  rdfs:label   "endorsed by" .
 
 
 ####################################################
@@ -941,7 +985,7 @@
   rdfs:label   "Funding Appeal" ;
   rdfs:comment "A formal funding appeal document (e.g., Flash Appeal, Consolidated Appeal). Now subClassOf :DocumentaryArtifact." .
 
-# --- Finance Data type Property---
+# --- Finance Datatype Properties ---
 
 :donorCode a owl:DatatypeProperty ;
   rdfs:domain  :Donor ;
@@ -960,32 +1004,38 @@
 :transactionTypeCode a owl:DatatypeProperty ;
   rdfs:domain  :IATITransaction ;
   rdfs:range   xsd:string ;
-  rdfs:label   "transaction type code" .
+  rdfs:label   "transaction type code" ;
+  :xmlBinding "transaction-type/@code" .
 
 :transactionDate a owl:DatatypeProperty ;
   rdfs:domain  :IATITransaction ;
   rdfs:range   xsd:date ;
-  rdfs:label   "transaction date" .
+  rdfs:label   "transaction date" ;
+  :xmlBinding "transaction-date/@iso-date" .
 
 :transactionValue a owl:DatatypeProperty ;
   rdfs:domain  :IATITransaction ;
   rdfs:range   xsd:decimal ;
-  rdfs:label   "transaction value" .
+  rdfs:label   "transaction value" ;
+  :xmlBinding "value" .
 
 :transactionCurrency a owl:DatatypeProperty ;
   rdfs:domain  :IATITransaction ;
   rdfs:range   xsd:string ;
-  rdfs:label   "transaction currency" .
+  rdfs:label   "transaction currency" ;
+  :xmlBinding "value/@currency" .
 
 :transactionValueDate a owl:DatatypeProperty ;
   rdfs:domain  :IATITransaction ;
   rdfs:range   xsd:date ;
-  rdfs:label   "transaction value date" .
+  rdfs:label   "transaction value date" ;
+  :xmlBinding "value/@value-date" .
 
 :transactionDescription a owl:DatatypeProperty ;
   rdfs:domain  :IATITransaction ;
   rdfs:range   xsd:string ;
-  rdfs:label   "transaction description" .
+  rdfs:label   "transaction description" ;
+  :xmlBinding "description/narrative" .
 
 :transactionValueUSD a owl:DatatypeProperty ;
   rdfs:domain  :IATITransaction ;
@@ -995,15 +1045,16 @@
 :transactionAidTypeCode a owl:DatatypeProperty ;
   rdfs:domain  :IATITransaction ;
   rdfs:range   xsd:string ;
-  rdfs:label   "transaction aid type code" .
+  rdfs:label   "transaction aid type code" ;
+  :xmlBinding "aid-type/@code" .
 
 :transactionAidTypeVocabulary a owl:DatatypeProperty ;
   rdfs:domain  :IATITransaction ;
   rdfs:range   xsd:string ;
-  rdfs:label   "transaction aid type vocabulary" .
+  rdfs:label   "transaction aid type vocabulary" ;
+  :xmlBinding "aid-type/@vocabulary" .
 
-
-# --- Finance Object Property---
+# --- Finance Object Properties ---
 
 :funds a owl:ObjectProperty ;
   rdfs:domain    :Donor ;
@@ -1012,7 +1063,7 @@
   rdfs:comment   "Links a donor to the project it funds. Range narrowed from :Entity to :Project." ;
   owl:inverseOf  :fundedBy .
 
-:fundedBy a owl:ObjectProperty ;
+fundedBy a owl:ObjectProperty ;
   rdfs:domain    :Project ;
   rdfs:range     :Donor ;
   rdfs:label     "funded by" ;
@@ -1112,7 +1163,8 @@
 :Organisation a owl:Class ;
   rdfs:subClassOf :Entity ;
   rdfs:label   "Organisation" ;
-  rdfs:comment "Any organisation relevant to UNHCR operations: UN agencies, NGOs, government authorities, donors, private sector." .
+  rdfs:comment "Any organisation relevant to UNHCR operations: UN agencies, NGOs, government authorities, donors, private sector." ;
+  owl:hasKey   ( :orgRef ) .
 
 :Person a owl:Class ;
   rdfs:subClassOf :Entity ;
@@ -1241,17 +1293,46 @@
 :contactEmail a owl:DatatypeProperty ;
   rdfs:domain  :ContactInfo ;
   rdfs:range   xsd:string ;
-  rdfs:label   "contact email" .
+  rdfs:label   "contact email" ;
+  :xmlBinding "email" .
 
 :contactWebsite a owl:DatatypeProperty ;
   rdfs:domain  :ContactInfo ;
   rdfs:range   xsd:anyURI ;
-  rdfs:label   "contact website" .
+  rdfs:label   "contact website" ;
+  :xmlBinding "website" .
 
 :contactAddress a owl:DatatypeProperty ;
   rdfs:domain  :ContactInfo ;
   rdfs:range   xsd:string ;
-  rdfs:label   "contact address" .
+  rdfs:label   "contact address" ;
+  :xmlBinding "mailing-address/narrative" .
+
+
+# --- Stakeholder Subclasses (DIP Taxonomy v0.4.1) ---
+
+
+
+
+:LocalCommunityLeader a owl:Class ;
+  rdfs:subClassOf :Role ;
+  rdfs:label   "Local Community Leader" ;
+  rdfs:comment "A role exercised by formal or informal traditional/civil community leaders." .
+
+:LocalCivilSocietyMember a owl:Class ;
+  rdfs:subClassOf :Person ;
+  rdfs:label   "Local Civil Society Member" ;
+  rdfs:comment "A person associated with local or national non-profit civic organizations." .
+
+:HostCommunityMember a owl:Class ;
+  rdfs:subClassOf :Person ;
+  rdfs:label   "Host Community Member" ;
+  rdfs:comment "A resident of the host community hosting displaced populations." .
+
+:PartnerServiceProvider a owl:Class ;
+  rdfs:subClassOf :Organisation ;
+  rdfs:label   "Partner or Service Provider" ;
+  rdfs:comment "An institutional partner or private entity providing specialized services to beneficiaries." .
 
 # ---- Stakeholder Object Properties ----
 
@@ -1262,7 +1343,7 @@
   rdfs:label   "holds role" ;
   rdfs:comment "The functional role(s) a person exercises. A person may hold multiple roles simultaneously (e.g. Field Officer + Cluster Focal Point)." .
 
-# Person ↔ Position
+
 :assignedTo a owl:ObjectProperty ;
   rdfs:domain    :Person ;
   rdfs:range     :Position ;
@@ -1281,59 +1362,49 @@
   rdfs:domain    :Position ;
   rdfs:range     :Person ;
   rdfs:label     "filled by" ;
-  rdfs:comment   "Inverse of :assignedTo — the person currently filling this position." ;
   owl:inverseOf  :assignedTo .
 
-# Position ↔ Organisation
 :hasPosition a owl:ObjectProperty ;
   rdfs:domain    :Organisation ;
   rdfs:range     :Position ;
   rdfs:label     "has position" ;
-  rdfs:comment   "The funded positions that belong to this organisation." ;
   owl:inverseOf  :positionIn .
 
 :positionIn a owl:ObjectProperty ;
   rdfs:domain    :Position ;
   rdfs:range     :Organisation ;
   rdfs:label     "position in" ;
-  rdfs:comment   "Inverse of :hasPosition — the organisation to which this position belongs." ;
   owl:inverseOf  :hasPosition .
 
-# Position ↔ Role
 :carriesRole a owl:ObjectProperty ;
   rdfs:domain  :Position ;
   rdfs:range   :Role ;
   rdfs:label   "carries role" ;
   rdfs:comment "The role type(s) associated with this position (i.e. the functional profile expected of its holder)." .
 
-# Role ↔ Organisation (contextual)
 :roleIn a owl:ObjectProperty ;
   rdfs:domain  :Role ;
   rdfs:range   :Organisation ;
-  rdfs:label   "role in" ;
-  rdfs:comment "Optional: contextualises a role as being exercised within a specific organisation (useful when the same role type exists in multiple orgs)." .
+  rdfs:label   "role in" .
 
-# FocalPoint scope
 :focalFor a owl:ObjectProperty ;
   rdfs:domain  :FocalPoint ;
   rdfs:range   :Entity ;
-  rdfs:label   "focal for" ;
-  rdfs:comment "The thematic area, geographic zone, cluster, sector, or topic for which this FocalPoint position bears primary responsibility. Range is :Entity to allow linking to :ClusterSector, :GeographicEntity, :InterventionType, etc." .
+  rdfs:label   "focal for" .
 
-# Person ↔ Organisation
 :memberOf a owl:ObjectProperty ;
   rdfs:domain    :Person ;
   rdfs:range     :Organisation ;
   rdfs:label     "member of" ;
-  rdfs:comment   "The organisation(s) to which a person belongs as staff or associated personnel." ;
-  owl:inverseOf  :hasMember .
+  owl:inverseOf  :hasMember ;
+  owl:propertyChainAxiom ( :assignedTo :positionIn ) .
 
 :hasMember a owl:ObjectProperty ;
   rdfs:domain    :Organisation ;
   rdfs:range     :Person ;
   rdfs:label     "has member" ;
-  rdfs:comment   "Inverse of :memberOf." ;
   owl:inverseOf  :memberOf .
+
 
 # Activity/IATI contact
 :hasContactInfo a owl:ObjectProperty ;
@@ -1342,11 +1413,11 @@
   rdfs:label   "has contact info" ;
   rdfs:comment "Contact information associated with the IATI activity." .
 
+
 :reportedBy a owl:ObjectProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   :Organisation ;
-  rdfs:label   "reported by" ;
-  rdfs:comment "The organisation reporting the IATI activity." .
+  rdfs:label   "reported by" .
 
 
 ########################################################
@@ -1396,33 +1467,27 @@
 
 :Document a owl:Class ;
   rdfs:subClassOf :DocumentaryArtifact ;
-  rdfs:label   "Document" ;
-  rdfs:comment "A generic document artifact. For more specific document types, use subclasses." .
+  rdfs:label   "Document" .
 
 :Assessment a owl:Class ;
   rdfs:subClassOf :DocumentaryArtifact ;
-  rdfs:label   "Assessment" ;
-  rdfs:comment "A systematic needs assessment." .
+  rdfs:label   "Assessment" .
 
 :SituationReport a owl:Class ;
   rdfs:subClassOf :DocumentaryArtifact ;
-  rdfs:label   "Situation Report" ;
-  rdfs:comment "A periodic report on a humanitarian situation." .
+  rdfs:label   "Situation Report" .
 
 :ActivityReport a owl:Class ;
   rdfs:subClassOf :DocumentaryArtifact ;
-  rdfs:label   "Activity Report" ;
-  rdfs:comment "A periodic report on humanitarian activities." .  
+  rdfs:label   "Activity Report" .  
 
 :TrainingMaterial a owl:Class ;
   rdfs:subClassOf :DocumentaryArtifact ;
-  rdfs:label   "Training Material" ;
-  rdfs:comment "Material used for capacity building or training." .
+  rdfs:label   "Training Material" .
 
 :Dataset a owl:Class ;
   rdfs:subClassOf :DocumentaryArtifact ;
-  rdfs:label   "Dataset" ;
-  rdfs:comment "A structured collection of data relevant to UNHCR operations." .
+  rdfs:label   "Dataset" .
 
 :Evaluation a owl:Class ;
   rdfs:subClassOf :DocumentaryArtifact ;
@@ -1460,34 +1525,36 @@
   rdfs:domain  :Sector ;
   rdfs:range   xsd:string ;
   rdfs:label   "sector code" ;
-  rdfs:comment "The code for the sector (e.g., DAC 5-digit purpose code)." .
+  rdfs:comment "The code for the sector (e.g., DAC 5-digit purpose code)." ;
+  :xmlBinding "@code" .
 
 :sectorVocabulary a owl:DatatypeProperty ;
   rdfs:domain  :Sector ;
   rdfs:range   xsd:string ;
   rdfs:label   "sector vocabulary" ;
-  rdfs:comment "The vocabulary used for the sector classification (e.g., DAC, UNHCR)." .
+  rdfs:comment "The vocabulary used for the sector classification (e.g., DAC, UNHCR)." ;
+  :xmlBinding "@vocabulary" .
 
 :sectorPercentage a owl:DatatypeProperty ;
   rdfs:domain  :Sector ;
   rdfs:range   xsd:decimal ;
   rdfs:label   "sector percentage" ;
-  rdfs:comment "Percentage of the activity attributed to this sector." .
+  rdfs:comment "Percentage of the activity attributed to this sector." ;
+  :xmlBinding "@percentage" .
 
 :sectorLabel a owl:DatatypeProperty ;
   rdfs:domain  :Sector ;
-  rdfs:range   xsd:string ;
   rdfs:label   "sector label" ;
-  rdfs:comment "Human-readable label for the sector." .
+  rdfs:comment "Human-readable label for the sector." ;
+  :xmlBinding "narrative" .
+  rdfs:label   "sector label".
 
-
-# --- Knowledge Object Property---
+# --- Knowledge Object Properties ---
 
 :documents a owl:ObjectProperty ;
   rdfs:domain  :DocumentaryArtifact ;
   rdfs:range   :Entity ;
-  rdfs:label   "documents" ;
-  rdfs:comment "Indicates the entity or situation documented by a documentary artifact." .
+  rdfs:label   "documents" .
 
 :cites a owl:ObjectProperty ;
   rdfs:domain  :DocumentaryArtifact ;
@@ -1512,82 +1579,64 @@
 :informs a owl:ObjectProperty ;
   rdfs:domain  :EvidenceFinding ;
   rdfs:range   :Policy ;
-  rdfs:label   "informs" ;
-  rdfs:comment "Indicates that evidence informs a policy decision. Domain/range narrowed from :Entity/:Entity to :EvidenceFinding/:Policy." .
+  rdfs:label   "informs" .
 
 :records a owl:ObjectProperty ;
   rdfs:domain  :Assessment ;
   rdfs:range   :Indicator ;
-  rdfs:label   "records" ;
-  rdfs:comment "Indicates that an assessment records specific indicator measurements. " .
+  rdfs:label   "records" .
 
 :updates a owl:ObjectProperty ;
   rdfs:domain  :SituationReport ;
   rdfs:range   :Situation ;
-  rdfs:label   "updates" ;
-  rdfs:comment "Indicates that a situation report provides updated information on a situation. Range narrowed from :Entity to :Situation." .
+  rdfs:label   "updates" .
 
 :trainedOn a owl:ObjectProperty ;
   rdfs:domain  :TrainingMaterial ;
   rdfs:range   :InterventionType ;
-  rdfs:label   "trained on" ;
-  rdfs:comment "Identifies the intervention type or topic a training material covers. Range narrowed from :Entity to :InterventionType." .
-
-:evaluates a owl:ObjectProperty ;
-  rdfs:domain  :Evaluation ;
-  rdfs:range   :Programme ;
-  rdfs:label   "evaluates" ;
-  rdfs:comment "Links an evaluation to the programme it evaluates. Range narrowed from :Entity to :Programme." .
+  rdfs:label   "trained on" .
 
 :produces a owl:ObjectProperty ;
   rdfs:domain  :Evaluation ;
   rdfs:range   :EvidenceFinding ;
-  rdfs:label   "produces (finding)" ;
-  rdfs:comment "Indicates that an evaluation produces evidence findings. Range narrowed from :Entity to :EvidenceFinding." .
+  rdfs:label   "produces (finding)" .
 
 :appliesIn a owl:ObjectProperty ;
   rdfs:domain  :InterventionType ;
   rdfs:range   :ContextCondition ;
-  rdfs:label   "applies in" ;
-  rdfs:comment "Identifies the context conditions under which an intervention type is applicable. Domain narrowed from :Entity to :InterventionType." .
+  rdfs:label   "applies in" .
 
 :contradicts a owl:ObjectProperty , owl:SymmetricProperty ;
   rdfs:domain  :EvidenceFinding ;
   rdfs:range   :EvidenceFinding ;
-  rdfs:label   "contradicts" ;
-  rdfs:comment "Indicates that two evidence findings are in contradiction. Symmetric." .
+  rdfs:label   "contradicts" .
 
 :corroborates a owl:ObjectProperty , owl:SymmetricProperty ;
   rdfs:domain  :EvidenceFinding ;
   rdfs:range   :EvidenceFinding ;
-  rdfs:label   "corroborates" ;
-  rdfs:comment "Indicates that one evidence finding supports another. Symmetric." .
+  rdfs:label   "corroborates" .
 
 :enabledBy a owl:ObjectProperty ;
   rdfs:domain    :InterventionType ;
   rdfs:range     :ContextCondition ;
   rdfs:label     "enabled by" ;
-  rdfs:comment   "Identifies context conditions that enable an intervention type." ;
   owl:inverseOf  :enables .
 
 :enables a owl:ObjectProperty ;
   rdfs:domain    :ContextCondition ;
   rdfs:range     :InterventionType ;
   rdfs:label     "enables" ;
-  rdfs:comment   "Inverse of :enabledBy." ;
   owl:inverseOf  :enabledBy .
 
 :riskOf a owl:ObjectProperty ;
   rdfs:domain  :InterventionType ;
   rdfs:range   :UnintendedEffect ;
-  rdfs:label   "risk of" ;
-  rdfs:comment "Identifies the unintended effects that an intervention type risks producing." .
+  rdfs:label   "risk of" .
 
 :comparedTo a owl:ObjectProperty , owl:SymmetricProperty ;
   rdfs:domain  :EffectivenessMetric ;
   rdfs:range   :EffectivenessMetric ;
-  rdfs:label   "compared to" ;
-  rdfs:comment "Indicates that two effectiveness metrics are compared. Symmetric." .
+  rdfs:label   "compared to" .
 
 :generatedFrom a owl:ObjectProperty ;
   rdfs:domain  :LessonsLearned ;
@@ -1623,53 +1672,43 @@
 
 :DocumentVersion a owl:Class ;
   rdfs:subClassOf :DocumentaryArtifact ;
-  rdfs:label   "Document Version" ;
-  rdfs:comment "A specific, immutable snapshot of a :DocumentaryArtifact at a point in time. Enables provenance tracking across revisions. Each version carries its own hash, ingestion run reference, and status." .
+  rdfs:label   "Document Version" .
 
 :ContentChunk a owl:Class ;
   rdfs:subClassOf :Entity ;
-  rdfs:label   "Content Chunk" ;
-  rdfs:comment "A discrete unit of text extracted from a :DocumentVersion for indexing or embedding (e.g., a paragraph, a table row, a slide). Carries character offsets and embedding metadata." .
+  rdfs:label   "Content Chunk" .
 
 :Section a owl:Class ;
   rdfs:subClassOf :Entity ;
-  rdfs:label   "Section" ;
-  rdfs:comment "A logical structural division of a document (chapter, heading level, annex). A Section groups one or more ContentChunks and may nest within other Sections." .
+  rdfs:label   "Section" .
 
 :WikiBlock a owl:Class ;
   rdfs:subClassOf :ContentChunk ;
-  rdfs:label   "Wiki Block" ;
-  rdfs:comment "A ContentChunk originating from a wiki or collaborative editing platform (e.g., Confluence, MediaWiki). Carries a page ID, revision ID, and author." .
+  rdfs:label   "Wiki Block" .
 
 :KnowledgeCard a owl:Class ;
   rdfs:subClassOf :Entity ;
-  rdfs:label   "Knowledge Card" ;
-  rdfs:comment "A curated, human-readable summary of a :CanonicalFact or cluster of related facts, intended for display in a knowledge base UI or briefing note. Links back to its source CanonicalFacts and reviewer." .
+  rdfs:label   "Knowledge Card" .
 
 :EvidenceSpan a owl:Class ;
   rdfs:subClassOf :Entity ;
-  rdfs:label   "Evidence Span" ;
-  rdfs:comment "A fine-grained text span (sentence or passage) within a :ContentChunk that directly supports or contradicts a :Claim. Carries character-level offsets for highlight rendering." .
+  rdfs:label   "Evidence Span" .
 
 :Claim a owl:Class ;
-  rdfs:subClassOf :Entity ;
-  rdfs:label   "Claim" ;
-  rdfs:comment "An atomic factual assertion extracted or inferred from one or more EvidenceSpans. A Claim is the unit of knowledge that gets verified, conflicted, or canonicalised. May be machine-extracted (by an :ExtractionRun) or human-authored." .
+  rdfs:subClassOf :Entity , prov:Entity ;
+  rdfs:label   "Claim" .
 
 :CanonicalFact a owl:Class ;
-  rdfs:subClassOf :Entity ;
-  rdfs:label   "Canonical Fact" ;
-  rdfs:comment "A Claim that has been reviewed, verified, and accepted as the authoritative statement of a fact for the knowledge base. A CanonicalFact may supersede earlier conflicting Claims." .
+  rdfs:subClassOf :Entity , prov:Entity ;
+  rdfs:label   "Canonical Fact" .
 
 :ConflictRecord a owl:Class ;
   rdfs:subClassOf :Entity ;
-  rdfs:label   "Conflict Record" ;
-  rdfs:comment "A record capturing the tension between two or more Claims that make incompatible assertions about the same subject. Carries a conflict class (from :ConflictClassScheme) and severity level." .
+  rdfs:label   "Conflict Record" .
 
 :CuratorDecision a owl:Class ;
   rdfs:subClassOf :Entity ;
-  rdfs:label   "Curator Decision" ;
-  rdfs:comment "The documented outcome of a human (or validated AI) curator adjudicating a :ConflictRecord or approving a :Claim. Links to the resulting :CanonicalFact (if accepted) and the curator (:Person)." .
+  rdfs:label   "Curator Decision" .
 
 :ExtractionRun a owl:Class ;
   rdfs:subClassOf :Entity ;
@@ -1684,7 +1723,6 @@
 
 # ---- I.2  Datatype Properties ----
 
-# DocumentVersion
 :versionNumber a owl:DatatypeProperty ;
   rdfs:domain  :DocumentVersion ;
   rdfs:range   xsd:string ;
@@ -1694,16 +1732,13 @@
 :contentHash a owl:DatatypeProperty ;
   rdfs:domain  :DocumentVersion ;
   rdfs:range   xsd:string ;
-  rdfs:label   "content hash" ;
-  rdfs:comment "SHA-256 or MD5 hash of the document content enabling deduplication." .
+  rdfs:label   "content hash" .
 
 :ingestedAt a owl:DatatypeProperty ;
   rdfs:domain  :DocumentVersion ;
   rdfs:range   xsd:dateTime ;
-  rdfs:label   "ingested at" ;
-  rdfs:comment "Timestamp of ingestion into the knowledge pipeline." .
+  rdfs:label   "ingested at" .
 
-# ContentChunk
 :chunkIndex a owl:DatatypeProperty ;
   rdfs:domain  :ContentChunk ;
   rdfs:range   xsd:integer ;
@@ -1719,8 +1754,7 @@
 :charOffsetEnd a owl:DatatypeProperty ;
   rdfs:domain  :ContentChunk ;
   rdfs:range   xsd:integer ;
-  rdfs:label   "character offset end" ;
-  rdfs:comment "End character position of the chunk in the source document text." .
+  rdfs:label   "character offset end" .
 
 :chunkText a owl:DatatypeProperty ;
   rdfs:domain  :ContentChunk ;
@@ -1734,7 +1768,6 @@
   rdfs:label   "embedding model" ;
   rdfs:comment "Identifier of the model used to produce the vector embedding for this chunk." .
 
-# Section
 :sectionHeading a owl:DatatypeProperty ;
   rdfs:domain  :Section ;
   rdfs:range   xsd:string ;
@@ -1743,8 +1776,7 @@
 :sectionDepth a owl:DatatypeProperty ;
   rdfs:domain  :Section ;
   rdfs:range   xsd:integer ;
-  rdfs:label   "section depth" ;
-  rdfs:comment "Nesting depth of this section in the document outline (1 = top-level chapter)." .
+  rdfs:label   "section depth" .
 
 # WikiBlock
 :wikiPageId a owl:DatatypeProperty ;
@@ -1766,6 +1798,18 @@
 :spanText a owl:DatatypeProperty ;
   rdfs:domain  :EvidenceSpan ;
   rdfs:range   xsd:string ;
+  rdfs:label   "span text" .
+
+:spanOffsetStart a owl:DatatypeProperty ;
+  rdfs:domain  :EvidenceSpan ;
+  rdfs:range   xsd:integer ;
+  rdfs:label   "span offset start" .
+
+:spanOffsetEnd a owl:DatatypeProperty ;
+  rdfs:domain  :EvidenceSpan ;
+  rdfs:range   xsd:integer ;
+  rdfs:label   "span offset end" .
+
   rdfs:label   "span text" ;
   rdfs:comment "Verbatim text of the evidence span." .
 
@@ -1804,13 +1848,11 @@
   rdfs:range   xsd:string ;
   rdfs:label   "canonical statement" ;
   rdfs:comment "The authoritative, curated statement of this fact." .
-
 :canonicalisedAt a owl:DatatypeProperty ;
   rdfs:domain  :CanonicalFact ;
   rdfs:range   xsd:dateTime ;
   rdfs:label   "canonicalised at" .
 
-# ConflictRecord
 :conflictDescription a owl:DatatypeProperty ;
   rdfs:domain  :ConflictRecord ;
   rdfs:range   xsd:string ;
@@ -1822,7 +1864,6 @@
   rdfs:range   xsd:dateTime ;
   rdfs:label   "detected at" .
 
-# CuratorDecision
 :decisionRationale a owl:DatatypeProperty ;
   rdfs:domain  :CuratorDecision ;
   rdfs:range   xsd:string ;
@@ -1834,12 +1875,10 @@
   rdfs:range   xsd:dateTime ;
   rdfs:label   "decided at" .
 
-# ExtractionRun
 :pipelineVersion a owl:DatatypeProperty ;
   rdfs:domain  :ExtractionRun ;
   rdfs:range   xsd:string ;
-  rdfs:label   "pipeline version" ;
-  rdfs:comment "Version string of the extraction pipeline or model used." .
+  rdfs:label   "pipeline version" .
 
 :runStartedAt a owl:DatatypeProperty ;
   rdfs:domain  :ExtractionRun ;
@@ -1854,15 +1893,13 @@
 :claimsExtracted a owl:DatatypeProperty ;
   rdfs:domain  :ExtractionRun ;
   rdfs:range   xsd:integer ;
-  rdfs:label   "claims extracted" ;
-  rdfs:comment "Count of :Claim instances produced by this run." .
+  rdfs:label   "claims extracted" .
 
 :chunksProcessed a owl:DatatypeProperty ;
   rdfs:domain  :ExtractionRun ;
   rdfs:range   xsd:integer ;
   rdfs:label   "chunks processed" .
 
-# ReviewTask
 :taskDeadline a owl:DatatypeProperty ;
   rdfs:domain  :ReviewTask ;
   rdfs:range   xsd:date ;
@@ -1879,15 +1916,12 @@
   rdfs:range   xsd:string ;
   rdfs:label   "task notes" .
 
-
 # ---- I.3  Object Properties ----
 
-# DocumentVersion provenance
 :versionOf a owl:ObjectProperty ;
   rdfs:domain    :DocumentVersion ;
   rdfs:range     :DocumentaryArtifact ;
   rdfs:label     "version of" ;
-  rdfs:comment   "Links a DocumentVersion to the parent DocumentaryArtifact it is a snapshot of." ;
   owl:inverseOf  :hasVersion .
 
 :hasVersion a owl:ObjectProperty ;
@@ -1899,16 +1933,13 @@
 :previousVersion a owl:ObjectProperty ;
   rdfs:domain  :DocumentVersion ;
   rdfs:range   :DocumentVersion ;
-  rdfs:label   "previous version" ;
-  rdfs:comment "The immediately preceding version of this document snapshot." .
+  rdfs:label   "previous version" .
 
 :processedBy a owl:ObjectProperty ;
   rdfs:domain  :DocumentVersion ;
   rdfs:range   :ExtractionRun ;
-  rdfs:label   "processed by" ;
-  rdfs:comment "The ExtractionRun that ingested this DocumentVersion." .
+  rdfs:label   "processed by" .
 
-# DocumentVersion → ContentChunk
 :hasChunk a owl:ObjectProperty ;
   rdfs:domain    :DocumentVersion ;
   rdfs:range     :ContentChunk ;
@@ -1921,82 +1952,87 @@
   rdfs:label     "chunk of" ;
   owl:inverseOf  :hasChunk .
 
-# Section structure
 :hasSection a owl:ObjectProperty ;
   rdfs:domain  :DocumentVersion ;
   rdfs:range   :Section ;
   rdfs:label   "has section" .
 
-:subSectionOf a owl:ObjectProperty ;
+:subSectionOf a owl:ObjectProperty , owl:TransitiveProperty ;
   rdfs:domain  :Section ;
   rdfs:range   :Section ;
   rdfs:label   "sub-section of" ;
-  rdfs:comment "Nesting relationship between sections." .
+  rdfs:comment "Transitive nesting relationship between sections." .
 
 :containsChunk a owl:ObjectProperty ;
   rdfs:domain  :Section ;
   rdfs:range   :ContentChunk ;
   rdfs:label   "contains chunk" .
 
-# ContentChunk → EvidenceSpan
 :hasSpan a owl:ObjectProperty ;
-  rdfs:domain  :ContentChunk ;
-  rdfs:range   :EvidenceSpan ;
-  rdfs:label   "has span" .
+  rdfs:domain    :ContentChunk ;
+  rdfs:range     :EvidenceSpan ;
+  rdfs:label     "has span" ;
+  owl:inverseOf  :spanFrom .
 
 :spanFrom a owl:ObjectProperty ;
-  rdfs:domain  :EvidenceSpan ;
-  rdfs:range   :ContentChunk ;
-  rdfs:label   "span from" ;
-  rdfs:comment "The ContentChunk from which this EvidenceSpan is drawn." .
+  rdfs:domain    :EvidenceSpan ;
+  rdfs:range     :ContentChunk ;
+  rdfs:label     "span from" ;
+  owl:inverseOf  :hasSpan .
 
-# EvidenceSpan → Claim
 :supports a owl:ObjectProperty ;
-  rdfs:domain  :EvidenceSpan ;
-  rdfs:range   :Claim ;
-  rdfs:label   "supports" ;
-  rdfs:comment "The EvidenceSpan provides textual evidence supporting the Claim." .
+  rdfs:domain    :EvidenceSpan ;
+  rdfs:range     :Claim ;
+  rdfs:label     "supports" ;
+  owl:inverseOf  :supportedBySpan .
+
+:supportedBySpan a owl:ObjectProperty ;
+  rdfs:domain    :Claim ;
+  rdfs:range     :EvidenceSpan ;
+  rdfs:label     "supported by span" ;
+  owl:inverseOf  :supports .
 
 :refutes a owl:ObjectProperty ;
-  rdfs:domain  :EvidenceSpan ;
-  rdfs:range   :Claim ;
-  rdfs:label   "refutes" ;
-  rdfs:comment "The EvidenceSpan provides textual evidence contradicting the Claim." .
+  rdfs:domain    :EvidenceSpan ;
+  rdfs:range     :Claim ;
+  rdfs:label     "refutes" ;
+  owl:inverseOf  :refutedBySpan .
 
-# Claim provenance
+:refutedBySpan a owl:ObjectProperty ;
+  rdfs:domain    :Claim ;
+  rdfs:range     :EvidenceSpan ;
+  rdfs:label     "refuted by span" ;
+  owl:inverseOf  :refutes .
+
 :extractedBy a owl:ObjectProperty ;
+  rdfs:subPropertyOf prov:wasGeneratedBy ;
   rdfs:domain  :Claim ;
   rdfs:range   :ExtractionRun ;
-  rdfs:label   "extracted by" ;
-  rdfs:comment "The ExtractionRun that produced this Claim." .
+  rdfs:label   "extracted by" .
 
 :claimVerificationStatus a owl:ObjectProperty ;
   rdfs:domain  :Claim ;
   rdfs:range   skos:Concept ;
-  rdfs:label   "claim verification status" ;
-  rdfs:comment "Verification state of this claim, drawn from :VerificationStateScheme." .
+  rdfs:label   "claim verification status" .
 
 :sourceTrust a owl:ObjectProperty ;
   rdfs:domain  :Claim ;
   rdfs:range   skos:Concept ;
-  rdfs:label   "source trust" ;
-  rdfs:comment "Trust level of the source document, drawn from :SourceTrustScheme." .
+  rdfs:label   "source trust" .
 
-# Claim → CanonicalFact
 :canonicalisedAs a owl:ObjectProperty ;
   rdfs:domain    :Claim ;
   rdfs:range     :CanonicalFact ;
   rdfs:label     "canonicalised as" ;
-  rdfs:comment   "The CanonicalFact that this Claim was promoted to after curation." ;
   owl:inverseOf  :derivedFromClaim .
 
 :derivedFromClaim a owl:ObjectProperty ;
+  rdfs:subPropertyOf prov:wasDerivedFrom ;
   rdfs:domain    :CanonicalFact ;
   rdfs:range     :Claim ;
   rdfs:label     "derived from claim" ;
   owl:inverseOf  :canonicalisedAs .
 
-# ConflictRecord
 :conflictBetween a owl:ObjectProperty ;
   rdfs:domain  :ConflictRecord ;
   rdfs:range   :Claim ;
@@ -2012,10 +2048,8 @@
 :severity a owl:ObjectProperty ;
   rdfs:domain  :ConflictRecord ;
   rdfs:range   skos:Concept ;
-  rdfs:label   "severity" ;
-  rdfs:comment "Severity level drawn from :SeverityScheme." .
+  rdfs:label   "severity" .
 
-# CuratorDecision
 :resolvesConflict a owl:ObjectProperty ;
   rdfs:domain  :CuratorDecision ;
   rdfs:range   :ConflictRecord ;
@@ -2024,8 +2058,7 @@
 :acceptsClaim a owl:ObjectProperty ;
   rdfs:domain  :CuratorDecision ;
   rdfs:range   :Claim ;
-  rdfs:label   "accepts claim" ;
-  rdfs:comment "The Claim(s) the curator adjudicated as acceptable." .
+  rdfs:label   "accepts claim" .
 
 :rejectsClaim a owl:ObjectProperty ;
   rdfs:domain  :CuratorDecision ;
@@ -2035,8 +2068,7 @@
 :producesCanonical a owl:ObjectProperty ;
   rdfs:domain  :CuratorDecision ;
   rdfs:range   :CanonicalFact ;
-  rdfs:label   "produces canonical" ;
-  rdfs:comment "The CanonicalFact that resulted from this curator decision." .
+  rdfs:label   "produces canonical" .
 
 :reviewOutcome a owl:ObjectProperty ;
   rdfs:domain  :CuratorDecision ;
@@ -2045,12 +2077,12 @@
   rdfs:comment "The outcome classification drawn from :ReviewOutcomeScheme." .
 
 :decidedBy a owl:ObjectProperty ;
+  rdfs:subPropertyOf prov:wasAttributedTo ;
   rdfs:domain  :CuratorDecision ;
   rdfs:range   :Person ;
   rdfs:label   "decided by" ;
   rdfs:comment "The curator (Person) who made this decision." .
 
-# ReviewTask
 :reviewTaskFor a owl:ObjectProperty ;
   rdfs:domain  :ReviewTask ;
   rdfs:range   :Entity ;
@@ -2098,7 +2130,6 @@
   rdfs:range   :Person ;
   rdfs:label   "run by" ;
   rdfs:comment "The person or automated agent that triggered the extraction run." .
-
 
 #####################################################################
 ########## DOMAIN J — CONTROLLED VOCABULARIES (SKOS)    ############
@@ -2166,8 +2197,8 @@
   skos:prefLabel "Superseded" ;
   skos:notation "VS-SUP" ;
   skos:definition "The claim was once verified but has been replaced by a more recent CanonicalFact." ;
-  skos:broader :vsVerified .
-
+  skos:topConceptOf :VerificationStateScheme ;
+  skos:related :vsVerified .
 
 # ---- J.2  Conflict Classes ----
 
@@ -2180,7 +2211,7 @@
   skos:inScheme :ConflictClassScheme ;
   skos:prefLabel "Numerical Discrepancy" ;
   skos:notation "CC-NUM" ;
-  skos:definition "Two claims report different numeric values for the same measurable phenomenon (e.g., population figures)." ;
+  skos:definition "Two claims report different numeric values for the same measurable phenomenon." ;
   skos:topConceptOf :ConflictClassScheme .
 
 :ccTemporalInconsistency a skos:Concept ;
@@ -2201,7 +2232,7 @@
   skos:inScheme :ConflictClassScheme ;
   skos:prefLabel "Classification Mismatch" ;
   skos:notation "CC-CLS" ;
-  skos:definition "Claims assign different categories or types to the same entity (e.g., refugee vs IDP)." ;
+  skos:definition "Claims assign different categories or types to the same entity." ;
   skos:topConceptOf :ConflictClassScheme .
 
 :ccGeographicAmbiguity a skos:Concept ;
@@ -2218,7 +2249,6 @@
   skos:definition "Two claims are near-identical extractions of the same underlying fact and should be merged." ;
   skos:topConceptOf :ConflictClassScheme .
 
-
 # ---- J.3  Severity Levels ----
 
 :SeverityScheme a skos:ConceptScheme ;
@@ -2226,45 +2256,61 @@
   skos:prefLabel "UNHCR Severity Levels" ;
   rdfs:comment "Generic severity / criticality classification applicable to ConflictRecords, ProtectionIncidents, and other prioritised entities." .
 
+:severityRank a owl:DatatypeProperty ;
+  rdfs:domain  skos:Concept ;
+  rdfs:range   xsd:integer ;
+  rdfs:label   "severity rank" ;
+  rdfs:comment "Numeric ordinal rank (0=lowest to 4=highest) for ordered SKOS concepts, avoiding taxonomic misuse of skos:broader/skos:narrower." .
+
+:higherSeverityThan a owl:ObjectProperty , owl:TransitiveProperty ;
+  rdfs:domain  skos:Concept ;
+  rdfs:range   skos:Concept ;
+  rdfs:label   "higher severity than" ;
+  rdfs:comment "Strict ordinal precedence relation between severity concepts." .
+
 :svCritical a skos:Concept ;
   skos:inScheme :SeverityScheme ;
-  skos:prefLabel "Critical" ;
-  skos:notation "SV-4" ;
-  skos:definition "Immediate risk of severe harm or major operational/legal consequence; requires urgent escalation." ;
   skos:topConceptOf :SeverityScheme ;
-  skos:narrower :svHigh .
+  skos:prefLabel "Critical"@en ;
+  skos:notation "SV-4" ;
+  :severityRank 4 ;
+  :higherSeverityThan :svHigh ;
+  skos:definition "Immediate risk of severe harm or major operational/legal consequence; requires urgent escalation."@en .
 
 :svHigh a skos:Concept ;
   skos:inScheme :SeverityScheme ;
-  skos:prefLabel "High" ;
+  skos:topConceptOf :SeverityScheme ;
+  skos:prefLabel "High"@en ;
   skos:notation "SV-3" ;
-  skos:definition "Significant risk or impact; requires prompt action within 24–48 hours." ;
-  skos:broader :svCritical ;
-  skos:narrower :svMedium .
+  :severityRank 3 ;
+  :higherSeverityThan :svMedium ;
+  skos:definition "Significant risk or impact; requires prompt action within 24–48 hours."@en .
 
 :svMedium a skos:Concept ;
   skos:inScheme :SeverityScheme ;
-  skos:prefLabel "Medium" ;
+  skos:topConceptOf :SeverityScheme ;
+  skos:prefLabel "Medium"@en ;
   skos:notation "SV-2" ;
-  skos:definition "Moderate risk or discrepancy; should be addressed in the next review cycle." ;
-  skos:broader :svHigh ;
-  skos:narrower :svLow .
+  :severityRank 2 ;
+  :higherSeverityThan :svLow ;
+  skos:definition "Moderate risk or discrepancy; should be addressed in the next review cycle."@en .
 
 :svLow a skos:Concept ;
   skos:inScheme :SeverityScheme ;
-  skos:prefLabel "Low" ;
+  skos:topConceptOf :SeverityScheme ;
+  skos:prefLabel "Low"@en ;
   skos:notation "SV-1" ;
-  skos:definition "Minor issue; address when bandwidth permits." ;
-  skos:broader :svMedium ;
-  skos:narrower :svInformational .
+  :severityRank 1 ;
+  :higherSeverityThan :svInformational ;
+  skos:definition "Minor issue; address when bandwidth permits."@en .
 
 :svInformational a skos:Concept ;
   skos:inScheme :SeverityScheme ;
-  skos:prefLabel "Informational" ;
+  skos:topConceptOf :SeverityScheme ;
+  skos:prefLabel "Informational"@en ;
   skos:notation "SV-0" ;
-  skos:definition "No operational impact; logged for awareness only." ;
-  skos:broader :svLow .
-
+  :severityRank 0 ;
+  skos:definition "No operational impact; logged for awareness only."@en .
 
 # ---- J.4  Document Types ----
 
@@ -2339,7 +2385,6 @@
   skos:notation "DT-LEGAL" ;
   skos:topConceptOf :DocumentTypeScheme .
 
-
 # ---- J.5  Intervention Categories ----
 
 :InterventionCategoryScheme a skos:ConceptScheme ;
@@ -2407,19 +2452,18 @@
   skos:notation "IC-GBV" ;
   skos:broader :icProtection .
 
-
 # ---- J.6  Source Trust Classes ----
 
 :SourceTrustScheme a skos:ConceptScheme ;
   rdfs:label   "Source Trust Scheme" ;
   skos:prefLabel "UNHCR Source Trust Classes" ;
-  rdfs:comment "Reliability and credibility tiers for knowledge sources. Informs RAG weighting and conflict resolution priority." .
+  rdfs:comment "Reliability and credibility tiers for knowledge sources." .
 
 :stPrimary a skos:Concept ;
   skos:inScheme :SourceTrustScheme ;
   skos:prefLabel "Primary Source" ;
   skos:notation "ST-1" ;
-  skos:definition "Original data collected first-hand by UNHCR or a mandated partner (registration data, official surveys, field reports)." ;
+  skos:definition "Original data collected first-hand by UNHCR or a mandated partner." ;
   skos:topConceptOf :SourceTrustScheme .
 
 :stPeerReviewed a skos:Concept ;
@@ -2447,16 +2491,15 @@
   skos:inScheme :SourceTrustScheme ;
   skos:prefLabel "Media / Press" ;
   skos:notation "ST-5" ;
-  skos:definition "News articles, press releases, or journalistic content. Use with caution; verify against primary sources." ;
+  skos:definition "News articles, press releases, or journalistic content." ;
   skos:topConceptOf :SourceTrustScheme .
 
 :stUnverifiedOpen a skos:Concept ;
   skos:inScheme :SourceTrustScheme ;
   skos:prefLabel "Unverified Open Source" ;
   skos:notation "ST-6" ;
-  skos:definition "Social media, crowd-sourced, or anonymous online content. High risk of misinformation; flag for review." ;
+  skos:definition "Social media, crowd-sourced, or anonymous online content." ;
   skos:topConceptOf :SourceTrustScheme .
-
 
 # ---- J.7  Review Outcomes ----
 
@@ -2504,17 +2547,17 @@
   skos:inScheme :ReviewOutcomeScheme ;
   skos:prefLabel "Deferred" ;
   skos:notation "RO-DEF" ;
-  skos:definition "The review could not be completed due to missing information; awaiting further evidence or a senior decision." ;
+  skos:definition "The review could not be completed due to missing information." ;
   skos:topConceptOf :ReviewOutcomeScheme .
 
 :roEscalated a skos:Concept ;
   skos:inScheme :ReviewOutcomeScheme ;
   skos:prefLabel "Escalated" ;
   skos:notation "RO-ESC" ;
-  skos:definition "The task was escalated to a senior curator or specialist due to complexity or critical severity." ;
+  skos:definition "The task was escalated to a senior curator or specialist." ;
   skos:broader :roDeferred .
 
-# ---- J.8  Cross-domain SKOS binding helper property ----
+# ---- J.8  Cross-domain SKOS binding helper properties ----
 
 :hasDocumentType a owl:ObjectProperty ;
   rdfs:domain  :DocumentaryArtifact ;
@@ -2549,132 +2592,152 @@
 # the vocabulary are separate properties and stay separate facts.
 
 # --- IATIActivity: activity-level attributes (124 activities) ---------------
-
 :activityStatus a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "activity status code" ;
-  rdfs:comment "IATI activity-status/@code (1 pipeline, 2 implementation, 3 finalisation, 4 closed, 5 cancelled). 124 occurrences." .
+  rdfs:comment "IATI activity-status/@code (1 pipeline, 2 implementation, 3 finalisation, 4 closed, 5 cancelled). 124 occurrences." ;
+  :xmlBinding "activity-status/@code" .
 
 :activityScopeCode a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "activity scope code" ;
-  rdfs:comment "IATI activity-scope/@code: the geographic granularity of the activity. 124 occurrences." .
+  rdfs:comment "IATI activity-scope/@code: the geographic granularity of the activity. 124 occurrences." ;
+  :xmlBinding "activity-scope/@code" .
 
 :collaborationTypeCode a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "collaboration type code" ;
-  rdfs:comment "IATI collaboration-type/@code. 124 occurrences (all code 4: bilateral)." .
+  rdfs:comment "IATI collaboration-type/@code. 124 occurrences (all code 4: bilateral)." ;
+  :xmlBinding "collaboration-type/@code" .
 
 :defaultFlowTypeCode a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "default flow type code" ;
-  rdfs:comment "IATI default-flow-type/@code, the default flow type for the activity's transactions. 124 occurrences." .
+  rdfs:comment "IATI default-flow-type/@code, the default flow type for the activity's transactions. 124 occurrences." ;
+  :xmlBinding "default-flow-type/@code" .
 
 :defaultFinanceTypeCode a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "default finance type code" ;
-  rdfs:comment "IATI default-finance-type/@code. 124 occurrences." .
+  rdfs:comment "IATI default-finance-type/@code. 124 occurrences." ;
+  :xmlBinding "default-finance-type/@code" .
 
 :defaultAidTypeCode a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "default aid type code" ;
-  rdfs:comment "IATI default-aid-type/@code, the aid type applied when a transaction does not state its own. 124 occurrences." .
+  rdfs:comment "IATI default-aid-type/@code, the aid type applied when a transaction does not state its own. 124 occurrences." ;
+  :xmlBinding "default-aid-type/@code" .
 
 :defaultTiedStatus a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "default tied status code" ;
-  rdfs:comment "IATI default-tied-status/@code: whether the activity's aid is tied. 124 occurrences." .
+  rdfs:comment "IATI default-tied-status/@code: whether the activity's aid is tied. 124 occurrences." ;
+  :xmlBinding "default-tied-status/@code" .
 
 :defaultCurrency a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "default currency" ;
-  rdfs:comment "IATI iati-activity/@default-currency for amounts that state no currency of their own. 124 occurrences (USD)." .
+  rdfs:comment "IATI iati-activity/@default-currency for amounts that state no currency of their own. 124 occurrences (USD)." ;
+  :xmlBinding "@default-currency" .
 
 :hierarchyLevel a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "hierarchy level" ;
-  rdfs:comment "IATI iati-activity/@hierarchy: the level of the activity in the reporting hierarchy. 124 occurrences." .
+  rdfs:comment "IATI iati-activity/@hierarchy: the level of the activity in the reporting hierarchy. 124 occurrences." ;
+  :xmlBinding "@hierarchy" .
 
 :isHumanitarian a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:boolean ;
   rdfs:label   "humanitarian flag" ;
-  rdfs:comment "IATI iati-activity/@humanitarian: whether the activity is humanitarian. 124 occurrences." .
+  rdfs:comment "IATI iati-activity/@humanitarian: whether the activity is humanitarian. 124 occurrences." ;
+  :xmlBinding "@humanitarian" .
 
 :capitalSpendPercentage a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:decimal ;
   rdfs:label   "capital spend percentage" ;
-  rdfs:comment "IATI capital-spend/@percentage: the share of the activity that is capital expenditure. 124 occurrences." .
+  rdfs:comment "IATI capital-spend/@percentage: the share of the activity that is capital expenditure. 124 occurrences." ;
+  :xmlBinding "capital-spend/@percentage" .
 
 :reportingOrgRef a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "reporting organisation reference" ;
-  rdfs:comment "IATI reporting-org/@ref: the organisation publishing the activity (XM-DAC-41121 for UNHCR). 124 occurrences." .
+  rdfs:comment "IATI reporting-org/@ref: the organisation publishing the activity (XM-DAC-41121 for UNHCR). 124 occurrences." ;
+  :xmlBinding "reporting-org/@ref" .
 
 :reportingOrgTypeCode a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "reporting organisation type code" ;
-  rdfs:comment "IATI reporting-org/@type, an OECD DAC organisation type code. 124 occurrences." .
+  rdfs:comment "IATI reporting-org/@type, an OECD DAC organisation type code. 124 occurrences." ;
+  :xmlBinding "reporting-org/@type" .
 
 :lastUpdatedDatetime a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:dateTime ;
   rdfs:label   "last updated" ;
-  rdfs:comment "IATI iati-activity/@last-updated-datetime. 124 occurrences." .
+  rdfs:comment "IATI iati-activity/@last-updated-datetime. 124 occurrences." ;
+  :xmlBinding "@last-updated-datetime" .
 
 :activityStartDate a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:date ;
   rdfs:label   "activity start date" ;
-  rdfs:comment "IATI activity-date[@type=1 or 2]/@iso-date: the planned or actual start. 248 occurrences." .
+  rdfs:comment "IATI activity-date[@type=1 or 2]/@iso-date: the planned or actual start. 248 occurrences." ;
+  :xmlBinding "activity-date[type=1,2]/@iso-date" .
 
 :activityEndDate a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:date ;
   rdfs:label   "activity end date" ;
-  rdfs:comment "IATI activity-date[@type=3 or 4]/@iso-date: the planned or actual end. 248 occurrences." .
+  rdfs:comment "IATI activity-date[@type=3 or 4]/@iso-date: the planned or actual end. 248 occurrences." ;
+  :xmlBinding "activity-date[type=3,4]/@iso-date" .
 
 :conditionAttached a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "conditions attached" ;
-  rdfs:comment "IATI conditions/@attached: whether the activity carries attached conditions. 124 occurrences." .
+  rdfs:comment "IATI conditions/@attached: whether the activity carries attached conditions. 124 occurrences." ;
+  :xmlBinding "conditions/@attached" .
 
 :policyMarkerCode a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "policy marker code" ;
-  rdfs:comment "IATI policy-marker/@code (with @significance). Repeated: an activity carries several markers. 87 occurrences." .
+  rdfs:comment "IATI policy-marker/@code (with @significance). Repeated: an activity carries several markers. 87 occurrences." ;
+  :xmlBinding "policy-marker/@code" .
 
 :policyMarkerSignificance a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "policy marker significance" ;
-  rdfs:comment "IATI policy-marker/@significance: 0 not targeted, 1 significant, 2 principal, 3 principal and significant. 87 occurrences." .
+  rdfs:comment "IATI policy-marker/@significance: 0 not targeted, 1 significant, 2 principal, 3 principal and significant. 87 occurrences." ;
+  :xmlBinding "policy-marker/@significance" .
 
 :humanitarianScopeCode a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "humanitarian scope code" ;
-  rdfs:comment "IATI humanitarian-scope/@code: the humanitarian response plan or appeal the activity belongs to. 59 occurrences." .
+  rdfs:comment "IATI humanitarian-scope/@code: the humanitarian response plan or appeal the activity belongs to. 59 occurrences." ;
+  :xmlBinding "humanitarian-scope/@code" .
 
 :tagCode a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "tag code" ;
-  rdfs:comment "IATI tag/@code in its declared vocabulary. Repeated: an activity carries several tags. 643 occurrences." .
+  rdfs:comment "IATI tag/@code in its declared vocabulary. Repeated: an activity carries several tags. 643 occurrences." ;
+  :xmlBinding "tag/@code" .
 
 # --- IATIActivity: facts the export states about the activity itself -------
 #
@@ -2687,159 +2750,158 @@
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "activity title" ;
-  rdfs:comment "The English narrative of the activity's title. 124 occurrences." .
+  rdfs:comment "The English narrative of the activity's title." ;
+  :xmlBinding "title/narrative" .
 
 :sectorCode a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "sector code" ;
-  rdfs:comment "IATI sector/@code as a share of the activity. The code means nothing without @vocabulary, so both are recorded. 2,509 occurrences." .
+  rdfs:comment "IATI sector/@code as a share of the activity. The code means nothing without @vocabulary, so both are recorded. 2,509 occurrences." ;
+  :xmlBinding "sector/@code" .
 
 :sectorVocabulary a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "sector vocabulary code" ;
-  rdfs:comment "IATI sector/@vocabulary: which code list the sector belongs to (1 CRS, 10 UNHCR strategic, 12 humanitarian, 98 impact, 99 outcome). 2,509 occurrences." .
+  rdfs:comment "IATI sector/@vocabulary: which code list the sector belongs to (1 CRS, 10 UNHCR strategic, 12 humanitarian, 98 impact, 99 outcome). 2,509 occurrences." ;
+  :xmlBinding "sector/@vocabulary" .
 
 :sectorPercentage a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:decimal ;
   rdfs:label   "sector percentage" ;
-  rdfs:comment "IATI sector/@percentage: the share of the activity attributed to the sector. 2,509 occurrences." .
+  rdfs:comment "IATI sector/@percentage: the share of the activity attributed to the sector. 2,509 occurrences." ;
+  :xmlBinding "sector/@percentage" .
 
 :sectorLabel a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "sector label" ;
-  rdfs:comment "The narrative text of the IATI sector element. 2,509 occurrences." .
+  rdfs:comment "The narrative text of the IATI sector element. 2,509 occurrences." ;
+  :xmlBinding "sector/narrative" .
 
 :participatingOrgRef a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "participating organisation reference" ;
-  rdfs:comment "IATI participating-org/@ref. 1,557 occurrences." .
+  :xmlBinding "participating-org/@ref" .
 
 :participatingOrgName a owl:DatatypeProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   xsd:string ;
   rdfs:label   "participating organisation name" ;
-  rdfs:comment "The narrative name of an IATI participating-org, kept even when the name cannot stand as a node of its own. 1,562 occurrences." .
+  :xmlBinding "participating-org/narrative" .
 
 :hasParticipatingOrg a owl:ObjectProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   :Organisation ;
-  rdfs:label   "has participating organisation" ;
-  rdfs:comment "A direct edge from an activity to an organisation taking part in it, with @role recorded on the organisation as orgRoleCode." .
+  rdfs:label   "has participating organisation" .
 
-# --- IATIActivity: relationships to the records it contains ----------------
+# --- IATIActivity: relationships to nested entities ---
 
 :hasRecipientCountry a owl:ObjectProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   :Country ;
-  rdfs:label   "has recipient country" ;
-  rdfs:comment "IATI recipient-country: a country the activity delivers in. 101 declarations, an explicit country claim that a gazetteer mention cannot make." .
+  rdfs:label   "has recipient country" .
 
 :hasBudget a owl:ObjectProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   :Budget ;
-  rdfs:label   "has budget" ;
-  rdfs:comment "IATI budget: a budget line of the activity. 116 occurrences." .
+  rdfs:label   "has budget" .
 
 :hasIndicator a owl:ObjectProperty ;
   rdfs:domain  :IATIActivity ;
   rdfs:range   :Indicator ;
-  rdfs:label   "has indicator" ;
-  rdfs:comment "IATI result/indicator: an indicator the activity reports against. 2,873 occurrences." .
+  rdfs:label   "has indicator" .
 
 :hasDocumentLink a owl:ObjectProperty ;
   rdfs:domain  :IATIActivity ;
-  rdfs:range   :Document ;
-  rdfs:label   "has document link" ;
-  rdfs:comment "IATI document-link: a document the activity points to. 2,094 occurrences." .
+  rdfs:range   :DocumentaryArtifact .
 
-# --- IATITransaction: the amounts and the parties -------------------------
+# --- IATITransaction: amounts and parties ---
 
 :transactionRef a owl:DatatypeProperty ;
   rdfs:domain  :IATITransaction ;
   rdfs:range   xsd:string ;
   rdfs:label   "transaction reference" ;
-  rdfs:comment "IATI transaction/@ref: the donor's or provider's own reference. 3,425 occurrences." .
+  :xmlBinding "@ref" .
 
 :providerOrgRef a owl:DatatypeProperty ;
   rdfs:domain  :IATITransaction ;
   rdfs:range   xsd:string ;
   rdfs:label   "provider organisation reference" ;
-  rdfs:comment "IATI provider-org/@ref: the organisation providing the funds. 4,075 occurrences." .
+  :xmlBinding "provider-org/@ref" .
 
 :providerOrgTypeCode a owl:DatatypeProperty ;
   rdfs:domain  :IATITransaction ;
   rdfs:range   xsd:string ;
   rdfs:label   "provider organisation type code" ;
-  rdfs:comment "IATI provider-org/@type, an OECD DAC organisation type code. 4,080 occurrences." .
+  :xmlBinding "provider-org/@type" .
 
 :providerActivityId a owl:DatatypeProperty ;
   rdfs:domain  :IATITransaction ;
   rdfs:range   xsd:string ;
   rdfs:label   "provider activity identifier" ;
-  rdfs:comment "IATI provider-org/@provider-activity-id: the provider's own identifier for the activity. 879 occurrences." .
+  :xmlBinding "provider-org/@provider-activity-id" .
 
 :receiverOrgRef a owl:DatatypeProperty ;
   rdfs:domain  :IATITransaction ;
   rdfs:range   xsd:string ;
   rdfs:label   "receiver organisation reference" ;
-  rdfs:comment "IATI receiver-org/@ref: the organisation receiving the funds. 357 occurrences." .
+  :xmlBinding "receiver-org/@ref" .
 
 :receiverOrgTypeCode a owl:DatatypeProperty ;
   rdfs:domain  :IATITransaction ;
   rdfs:range   xsd:string ;
   rdfs:label   "receiver organisation type code" ;
-  rdfs:comment "IATI receiver-org/@type. 357 occurrences." .
+  :xmlBinding "receiver-org/@type" .
 
 :providerOrg a owl:ObjectProperty ;
+  owl:equivalentProperty :transactionProviderOrg ;
   rdfs:domain  :IATITransaction ;
   rdfs:range   :Organisation ;
-  rdfs:label   "provider organisation" ;
-  rdfs:comment "The organisation that provided the funds: a typed edge from the money to the party, rather than a name in a string." .
+  rdfs:label   "provider organisation" .
 
 :receiverOrg a owl:ObjectProperty ;
   rdfs:domain  :IATITransaction ;
   rdfs:range   :Organisation ;
-  rdfs:label   "receiver organisation" ;
-  rdfs:comment "The organisation that received the funds." .
+  rdfs:label   "receiver organisation" .
 
-# --- Country: the codes a country is actually keyed by ---------------------
+# --- Country codes ---
 
 :iso2Code a owl:DatatypeProperty ;
   rdfs:domain  :Country ;
   rdfs:range   xsd:string ;
-  rdfs:label   "ISO 3166-1 alpha-2 code" ;
-  rdfs:comment "The two-letter country code used by IATI recipient-country/@code (AR, BR, CD). The corpus keys countries by this, not by ISO-3, which is why `iso3` alone produced no facts." .
+  rdfs:label   "ISO 3166-1 alpha-2 code" .
 
 :recipientCountryCode a owl:DatatypeProperty ;
   rdfs:domain  :Country ;
   rdfs:range   xsd:string ;
   rdfs:label   "IATI recipient country code" ;
-  rdfs:comment "The verbatim IATI recipient-country/@code as published, when a deployment reports something other than ISO alpha-2." .
+  :xmlBinding "@code" .
 
-# --- Organisation: identity as IATI states it -----------------------------
+# --- Organisation IATI metadata ---
 
 :orgRef a owl:DatatypeProperty ;
   rdfs:domain  :Organisation ;
   rdfs:range   xsd:string ;
   rdfs:label   "organisation reference" ;
-  rdfs:comment "The IATI organisation identifier (XM-DAC-41121, XM-DAC-3-1, US-GOV-11). 1,686 participating-org plus 124 reporting-org references." .
+  rdfs:comment "The IATI organisation identifier (XM-DAC-41121, XM-DAC-3-1, US-GOV-11).  participating-org plus reporting-org references." ;
+  :xmlBinding "@ref" .
 
 :orgTypeCode a owl:DatatypeProperty ;
   rdfs:domain  :Organisation ;
   rdfs:range   xsd:string ;
   rdfs:label   "organisation type code" ;
-  rdfs:comment "The OECD DAC organisation type code (10 government, 40 multilateral, 22 don't know, 70 private sector). 1,686 occurrences." .
+  :xmlBinding "@type" .
 
 :orgRoleCode a owl:DatatypeProperty ;
+  owl:deprecated true ;
   rdfs:domain  :Organisation ;
   rdfs:range   xsd:string ;
-  rdfs:label   "organisation role code" ;
-  rdfs:comment "IATI participating-org/@role: 1 funding, 2 accountable, 3 extending, 4 implementing. 1,562 occurrences." .
+  rdfs:label   "organisation role code (deprecated on Organisation)" ;
+  :xmlBinding "@role" .
 
 :acronym a owl:DatatypeProperty ;
   rdfs:domain  :Organisation ;
@@ -2851,139 +2913,157 @@
   rdfs:domain  :ContactInfo ;
   rdfs:range   xsd:string ;
   rdfs:label   "contact email" ;
-  rdfs:comment "IATI contact-info/email. 124 occurrences." .
+  rdfs:comment "IATI contact-info/email. 124 occurrences." ;
+  :xmlBinding "email" .
 
 :contactWebsite a owl:DatatypeProperty ;
   rdfs:domain  :ContactInfo ;
   rdfs:range   xsd:string ;
   rdfs:label   "contact website" ;
-  rdfs:comment "IATI contact-info/website. 124 occurrences." .
+  rdfs:comment "IATI contact-info/website. 124 occurrences." ;
+  :xmlBinding "website" .
 
 :contactAddress a owl:DatatypeProperty ;
   rdfs:domain  :ContactInfo ;
   rdfs:range   xsd:string ;
   rdfs:label   "contact mailing address" ;
-  rdfs:comment "IATI contact-info/mailing-address. 124 occurrences." .
+  rdfs:comment "IATI contact-info/mailing-address. 124 occurrences." ;
+  :xmlBinding "mailing-address/narrative" .
+  rdfs:comment "The short form of the organisation's name, where the corpus states one (UNHCR, AECID, DANIDA).".
 
-# --- Donor: the funding relationship --------------------------------------
+:contactEmail a owl:DatatypeProperty ;
+  rdfs:domain  :ContactInfo ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "contact email" ;
+  rdfs:comment "IATI contact-info/email. 124 occurrences." ;
+  :xmlBinding "email" .
+
+:contactWebsite a owl:DatatypeProperty ;
+  rdfs:domain  :ContactInfo ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "contact website" ;
+  rdfs:comment "IATI contact-info/website. 124 occurrences." ;
+  :xmlBinding "website" .
+
+:contactAddress a owl:DatatypeProperty ;
+  rdfs:domain  :ContactInfo ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "contact mailing address" ;
+  rdfs:comment "IATI contact-info/mailing-address. 124 occurrences." ;
+  :xmlBinding "mailing-address/narrative" .
+
+# --- Donor funding refs ---
 
 :donorRef a owl:DatatypeProperty ;
   rdfs:domain  :Donor ;
   rdfs:range   xsd:string ;
-  rdfs:label   "donor reference" ;
-  rdfs:comment "The IATI organisation reference of a funding participant (role 1)." .
+  rdfs:label   "donor reference" .
 
 :donorTypeCode a owl:DatatypeProperty ;
   rdfs:domain  :Donor ;
   rdfs:range   xsd:string ;
-  rdfs:label   "donor type code" ;
-  rdfs:comment "The OECD DAC organisation type code of the donor." .
+  rdfs:label   "donor type code" .
 
-# --- Budget: the amount and its period ------------------------------------
+# --- Budget structures ---
 
 :budgetPeriodStart a owl:DatatypeProperty ;
   rdfs:domain  :Budget ;
   rdfs:range   xsd:date ;
   rdfs:label   "budget period start" ;
-  rdfs:comment "IATI budget/period-start/@iso-date. 116 occurrences." .
+  :xmlBinding "period-start/@iso-date" .
 
 :budgetPeriodEnd a owl:DatatypeProperty ;
   rdfs:domain  :Budget ;
   rdfs:range   xsd:date ;
   rdfs:label   "budget period end" ;
-  rdfs:comment "IATI budget/period-end/@iso-date. 116 occurrences." .
+  :xmlBinding "period-end/@iso-date" .
 
 :budgetValue a owl:DatatypeProperty ;
   rdfs:domain  :Budget ;
   rdfs:range   xsd:decimal ;
   rdfs:label   "budget value" ;
-  rdfs:comment "IATI budget/value, with @currency and @value-date. 116 occurrences." .
+  :xmlBinding "value" .
 
 :budgetCurrency a owl:DatatypeProperty ;
   rdfs:domain  :Budget ;
   rdfs:range   xsd:string ;
   rdfs:label   "budget currency" ;
-  rdfs:comment "IATI budget/value/@currency. 116 occurrences." .
+  :xmlBinding "value/@currency" .
 
 :budgetStatus a owl:DatatypeProperty ;
   rdfs:domain  :Budget ;
   rdfs:range   xsd:string ;
   rdfs:label   "budget status code" ;
-  rdfs:comment "IATI budget/@status: 1 indicative, 2 committed. 116 occurrences." .
+  :xmlBinding "@status" .
 
 :budgetType a owl:DatatypeProperty ;
   rdfs:domain  :Budget ;
   rdfs:range   xsd:string ;
   rdfs:label   "budget type code" ;
-  rdfs:comment "IATI budget/@type: 1 original, 2 revised. 116 occurrences." .
+  :xmlBinding "@type" .
 
-# --- Indicator: what a result is measured by ------------------------------
+# --- Indicator measurement structures ---
 
 :indicatorMeasure a owl:DatatypeProperty ;
   rdfs:domain  :Indicator ;
   rdfs:range   xsd:string ;
   rdfs:label   "indicator measure" ;
-  rdfs:comment "IATI result/indicator/@measure: unit 1, currency 2, number 3, percentage 4. 2,873 occurrences." .
+  :xmlBinding "@measure" .
 
 :indicatorAscending a owl:DatatypeProperty ;
   rdfs:domain  :Indicator ;
   rdfs:range   xsd:boolean ;
   rdfs:label   "indicator ascending" ;
-  rdfs:comment "IATI result/indicator/@ascending: whether a higher value is an improvement. 2,873 occurrences." .
+  :xmlBinding "@ascending" .
 
 :indicatorAggregationStatus a owl:DatatypeProperty ;
   rdfs:domain  :Indicator ;
   rdfs:range   xsd:boolean ;
   rdfs:label   "indicator aggregation status" ;
-  rdfs:comment "IATI result/indicator/@aggregation-status: whether the indicator is suitable for aggregation. 2,873 occurrences." .
+  :xmlBinding "@aggregation-status" .
 
 :indicatorReferenceCode a owl:DatatypeProperty ;
   rdfs:domain  :Indicator ;
   rdfs:range   xsd:string ;
   rdfs:label   "indicator reference code" ;
-  rdfs:comment "IATI result/indicator/reference/@code, the standard indicator it follows. 3,435 occurrences." .
+  rdfs:comment "IATI result/indicator/reference/@code, the standard indicator it follows. " ;
+  :xmlBinding "reference/@code" .
 
 :indicatorReferenceVocabulary a owl:DatatypeProperty ;
   rdfs:domain  :Indicator ;
   rdfs:range   xsd:string ;
   rdfs:label   "indicator reference vocabulary" ;
-  rdfs:comment "IATI result/indicator/reference/@vocabulary. 3,435 occurrences." .
+  :xmlBinding "reference/@vocabulary" .
 
 :indicatorURI a owl:DatatypeProperty ;
   rdfs:domain  :Indicator ;
-  rdfs:range   xsd:string ;
-  rdfs:label   "indicator URI" ;
-  rdfs:comment "IATI result/indicator/reference/@indicator-uri. 3,103 occurrences." .
+  rdfs:range   xsd:anyURI ;
+  :xmlBinding "reference/@indicator-uri" .
 
 :periodStart a owl:DatatypeProperty ;
   rdfs:domain  :Indicator ;
   rdfs:range   xsd:date ;
-  rdfs:label   "reporting period start" ;
-  rdfs:comment "IATI result/indicator/period/period-start/@iso-date. 2,873 occurrences." .
+  rdfs:label   "reporting period start" .
 
 :periodEnd a owl:DatatypeProperty ;
   rdfs:domain  :Indicator ;
   rdfs:range   xsd:date ;
-  rdfs:label   "reporting period end" ;
-  rdfs:comment "IATI result/indicator/period/period-end/@iso-date. 2,873 occurrences." .
+  rdfs:label   "reporting period end" .
 
 :baselineValue a owl:DatatypeProperty ;
   rdfs:domain  :Indicator ;
   rdfs:range   xsd:decimal ;
-  rdfs:label   "baseline value" ;
-  rdfs:comment "IATI result/indicator/baseline/@value. 2,625 occurrences." .
+  rdfs:label   "baseline value" .
 
 :targetValue a owl:DatatypeProperty ;
   rdfs:domain  :Indicator ;
   rdfs:range   xsd:decimal ;
-  rdfs:label   "target value" ;
-  rdfs:comment "IATI result/indicator/period/target/@value. 1,830 occurrences." .
+  rdfs:label   "target value" .
 
 :actualValue a owl:DatatypeProperty ;
   rdfs:domain  :Indicator ;
   rdfs:range   xsd:decimal ;
-  rdfs:label   "actual value" ;
-  rdfs:comment "IATI result/indicator/period/actual/@value. 4,529 occurrences." .
+  rdfs:label   "actual value" .
 
 :dimensionName a owl:DatatypeProperty ;
   rdfs:domain  :Indicator ;
@@ -2997,54 +3077,2045 @@
   rdfs:label   "dimension value" ;
   rdfs:comment "IATI result/indicator/period/actual/dimension/@value. 4,529 occurrences." .
 
-# --- IATILocation: the words the export uses -------------------------------
+# --- Location Reach refs ---
 
 :locationReachCode a owl:DatatypeProperty ;
   rdfs:domain  :IATILocation ;
   rdfs:range   xsd:string ;
   rdfs:label   "location reach code" ;
-  rdfs:comment "IATI location/location-reach/@code: 1 activity, 2 intra-activity. 1,278 occurrences." .
+  rdfs:comment "IATI location/location-reach/@code: 1 activity, 2 intra-activity. 1,278 occurrences." ;
+  :xmlBinding "location-reach/@code" .
 
-# --- Document: what a document link states --------------------------------
+# --- Document specifications ---
 
 :documentUrl a owl:DatatypeProperty ;
-  rdfs:domain  :Document ;
-  rdfs:range   xsd:string ;
-  rdfs:label   "document URL" ;
-  rdfs:comment "IATI document-link/@url. 2,094 occurrences." .
+  rdfs:domain  :DocumentaryArtifact ;
+  rdfs:range   xsd:anyURI ;
+  :xmlBinding "@url" .
 
 :documentFormat a owl:DatatypeProperty ;
-  rdfs:domain  :Document ;
+  rdfs:domain  :DocumentaryArtifact ;
   rdfs:range   xsd:string ;
   rdfs:label   "document format" ;
-  rdfs:comment "IATI document-link/@format: the IANA media type of the linked file. 2,094 occurrences." .
+  :xmlBinding "@format" .
 
 :documentCategoryCode a owl:DatatypeProperty ;
-  rdfs:domain  :Document ;
+  rdfs:domain  :DocumentaryArtifact ;
   rdfs:range   xsd:string ;
   rdfs:label   "document category code" ;
-  rdfs:comment "IATI document-link/category/@code, the IATI document category. 2,094 occurrences." .
+  :xmlBinding "category/@code" .
 
 :documentLanguageCode a owl:DatatypeProperty ;
-  rdfs:domain  :Document ;
+  rdfs:domain  :DocumentaryArtifact ;
   rdfs:range   xsd:string ;
   rdfs:label   "document language code" ;
-  rdfs:comment "IATI document-link/language/@code, an ISO 639-1 or 639-2 code. 2,094 occurrences." .
+  :xmlBinding "language/@code" .
 
 :documentDate a owl:DatatypeProperty ;
-  rdfs:domain  :Document ;
+  rdfs:domain  :DocumentaryArtifact ;
   rdfs:range   xsd:date ;
   rdfs:label   "document date" ;
-  rdfs:comment "IATI document-link/document-date/@iso-date. 2,094 occurrences." .
+  :xmlBinding "document-date/@iso-date" .
 
-# --- Sector: the vocabulary question the export makes explicit -------------
+# --- Sector vocabulary ---
 
 :sectorVocabularyName a owl:DatatypeProperty ;
   rdfs:domain  :Sector ;
   rdfs:range   xsd:string ;
-  rdfs:label   "sector vocabulary name" ;
-  rdfs:comment "The human name of the IATI sector vocabulary (1 OECD DAC CRS, 10 UNHCR strategic, 12 humanitarian, 98 impact areas, 99 outcome areas). The export uses five vocabularies; the code means nothing without which one." .
+  rdfs:label   "sector vocabulary name" .
 
+
+# ============================================================================
+# L.  v0.3 ARCHITECTURAL EXTENSIONS: N-ARY OBSERVATIONS, KG GROUNDING,
+#     AGENTIC PROVENANCE & DISJOINTNESS AXIOMS
+# ============================================================================
+
+# --- L.1  N-ary Indicator Observation & Disaggregation ---
+
+:IndicatorObservation a owl:Class ;
+  rdfs:subClassOf :Entity , prov:Entity ;
+  rdfs:label   "Indicator Observation" ;
+  rdfs:comment "A time-bounded, optionally disaggregated measurement (baseline, target, or actual) of an :Indicator for a specific reporting period and demographic slice." ;
+  :xmlBinding "baseline || target || actual || period" .
+
+:DisaggregationDimension a owl:Class ;
+  rdfs:subClassOf :Entity ;
+  rdfs:label   "Disaggregation Dimension" ;
+  rdfs:comment "A key-value demographic or operational slice qualifying an :IndicatorObservation." ;
+  :xmlBinding "dimension" .
+
+:hasObservation a owl:ObjectProperty ;
+  rdfs:domain    :Indicator ;
+  rdfs:range     :IndicatorObservation ;
+  rdfs:label     "has observation" ;
+  owl:inverseOf  :observationOf .
+
+:observationOf a owl:ObjectProperty ;
+  rdfs:domain    :IndicatorObservation ;
+  rdfs:range     :Indicator ;
+  rdfs:label     "observation of" ;
+  owl:inverseOf  :hasObservation .
+
+:hasDisaggregation a owl:ObjectProperty ;
+  rdfs:domain  :IndicatorObservation ;
+  rdfs:range   :DisaggregationDimension ;
+  rdfs:label   "has disaggregation" .
+
+:hasIndicatorObservation a owl:ObjectProperty ;
+  rdfs:domain    :IATIActivity ;
+  rdfs:range     :IndicatorObservation ;
+  rdfs:label     "has indicator observation" ;
+  owl:inverseOf  :indicatorObservationOf .
+
+:indicatorObservationOf a owl:ObjectProperty ;
+  rdfs:domain    :IndicatorObservation ;
+  rdfs:range     :IATIActivity ;
+  rdfs:label     "indicator observation of" ;
+  owl:inverseOf  :hasIndicatorObservation .
+
+:observationPeriodStart a owl:DatatypeProperty ;
+  rdfs:domain  :IndicatorObservation ;
+  rdfs:range   xsd:date ;
+  rdfs:label   "observation period start" ;
+  :xmlBinding "period-start/@iso-date || @iso-date" .
+
+:observationPeriodEnd a owl:DatatypeProperty ;
+  rdfs:domain  :IndicatorObservation ;
+  rdfs:range   xsd:date ;
+  rdfs:label   "observation period end" ;
+  :xmlBinding "period-end/@iso-date" .
+
+:observationType a owl:DatatypeProperty ;
+  rdfs:domain  :IndicatorObservation ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "observation type" ;
+  :xmlBinding "@tag" .
+
+:observationValue a owl:DatatypeProperty ;
+  rdfs:domain  :IndicatorObservation ;
+  rdfs:range   xsd:decimal ;
+  rdfs:label   "observation value" ;
+  :xmlBinding "@value" .
+
+:dimensionAxis a owl:DatatypeProperty ;
+  rdfs:domain  :DisaggregationDimension ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "dimension axis" ;
+  :xmlBinding "@name" .
+
+:dimensionCategory a owl:DatatypeProperty ;
+  rdfs:domain  :DisaggregationDimension ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "dimension category" ;
+  :xmlBinding "@value" .
+
+# --- L.2  N-ary Policy Marker Assignment ---
+
+:PolicyMarkerAssignment a owl:Class ;
+  rdfs:subClassOf :Entity ;
+  rdfs:label   "Policy Marker Assignment" ;
+  rdfs:comment "N-ary relation pairing an IATI policy-marker/@code with its @significance score (0-4) for a specific :IATIActivity." .
+
+:hasPolicyMarkerAssignment a owl:ObjectProperty ;
+  rdfs:domain  :IATIActivity ;
+  rdfs:range   :PolicyMarkerAssignment ;
+  rdfs:label   "has policy marker assignment" .
+
+:assignedMarkerCode a owl:DatatypeProperty ;
+  rdfs:domain  :PolicyMarkerAssignment ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "assigned marker code" .
+
+:assignedMarkerVocabulary a owl:DatatypeProperty ;
+  rdfs:domain  :PolicyMarkerAssignment ;
+  rdfs:range   xsd:string ;
+  rdfs:label   "assigned marker vocabulary" .
+
+:assignedMarkerSignificance a owl:DatatypeProperty ;
+  rdfs:domain  :PolicyMarkerAssignment ;
+  rdfs:range   xsd:integer ;
+  rdfs:label   "assigned marker significance" .
+
+# --- L.3  Neuro-Symbolic RAG & Knowledge Graph Grounding ---
+
+:aboutEntity a owl:ObjectProperty ;
+  rdfs:domain  :Claim ;
+  rdfs:range   :Entity ;
+  rdfs:label   "about entity" .
+
+:claimSubject a owl:ObjectProperty ;
+  rdfs:subPropertyOf :aboutEntity ;
+  rdfs:domain  :Claim ;
+  rdfs:range   :Entity ;
+  rdfs:label   "claim subject" .
+
+:claimPredicateIRI a owl:DatatypeProperty ;
+  rdfs:domain  :Claim ;
+  rdfs:range   xsd:anyURI ;
+  rdfs:label   "claim predicate IRI" .
+
+:claimObjectEntity a owl:ObjectProperty ;
+  rdfs:domain  :Claim ;
+  rdfs:range   :Entity ;
+  rdfs:label   "claim object entity" .
+
+:claimObjectLiteral a owl:DatatypeProperty ;
+  rdfs:domain  :Claim ;
+  rdfs:range   rdfs:Literal ;
+  rdfs:label   "claim object literal" .
+
+:validFrom a owl:DatatypeProperty ;
+  rdfs:domain  :CanonicalFact ;
+  rdfs:range   xsd:dateTime ;
+  rdfs:label   "valid from" .
+
+:validUntil a owl:DatatypeProperty ;
+  rdfs:domain  :CanonicalFact ;
+  rdfs:range   xsd:dateTime ;
+  rdfs:label   "valid until" .
+
+:supersedesFact a owl:ObjectProperty ;
+  rdfs:domain  :CanonicalFact ;
+  rdfs:range   :CanonicalFact ;
+  rdfs:label   "supersedes fact" .
+
+:evidencedBySpan a owl:ObjectProperty ;
+  rdfs:domain  :CanonicalFact ;
+  rdfs:range   :EvidenceSpan ;
+  rdfs:label   "evidenced by span" ;
+  owl:propertyChainAxiom ( :derivedFromClaim :supportedBySpan ) .
+
+# --- L.4  Automated Agent Support for Provenance ---
+
+:SoftwareAgent a owl:Class ;
+  rdfs:subClassOf :Entity , prov:Agent ;
+  rdfs:label   "Software Agent" .
+
+:executedByAgent a owl:ObjectProperty ;
+  rdfs:subPropertyOf prov:wasAssociatedWith ;
+  rdfs:domain  :ExtractionRun ;
+  rdfs:range   prov:Agent ;
+  rdfs:label   "executed by agent" .
+
+
+# ============================================================================
+# M.  v0.4 ARCHITECTURAL EXTENSIONS: DIP PROTECTION TAXONOMY INTEGRATION
+# ============================================================================
+
+# --- M.1  Core Human Rights & Protection Violation Classes ---
+
+:HumanRightsCategory a owl:Class ;
+  rdfs:subClassOf :Entity ;
+  rdfs:label   "Human Rights Category" ;
+  rdfs:comment "A standard, top-level human rights branch from international standards (e.g., Right to Life, Right to Privacy, Access to Justice)." .
+
+# Properties linking Operational Incidents to Human Rights Principles
+:violatesRight a owl:ObjectProperty ;
+  rdfs:domain  :ProtectionIncident ;
+  rdfs:range   :HumanRightsCategory ;
+  rdfs:label   "violates right" ;
+  rdfs:comment "Links an active Protection Incident to the specific Human Rights Category it violates, enabling automated rights compliance reasoning." .
+
+:hasProtectionCategory a owl:ObjectProperty ;
+  rdfs:domain  :Entity ;
+  rdfs:range   skos:Concept ;
+  rdfs:label   "has protection category" ;
+  rdfs:comment "Binds any operational entity (such as ContentChunks, EvidenceSpans, or PopulationGroups) to a specific DIP taxonomy category." .
+
+:mitigatesProtectionRisk a owl:ObjectProperty ;
+  rdfs:domain  :ProgrammaticUnit ;
+  rdfs:range   skos:Concept ;
+  rdfs:label   "mitigates protection risk" ;
+  rdfs:comment "Links a programmatic intervention, activity, or project to a DIP taxonomy protection risk it aims to reduce." .
+
+:addressesVulnerability a owl:ObjectProperty ;
+  rdfs:domain  :ProgrammaticUnit ;
+  rdfs:range   skos:Concept ;
+  rdfs:label   "addresses vulnerability" ;
+  rdfs:comment "Links an activity or program to a specific caseload vulnerability it addresses." .
+
+# --- M.2  Caseload Vulnerability & Child Protection Subclasses ---
+
+:UASCProfile a owl:Class ;
+  rdfs:subClassOf :VulnerabilityProfile ;
+  rdfs:label   "UASC Profile" ;
+  rdfs:comment "Unaccompanied and Separated Children caseload profile." .
+
+:UnaccompaniedChildProfile a owl:Class ;
+  rdfs:subClassOf :UASCProfile ;
+  rdfs:label   "Unaccompanied Child Profile" ;
+  rdfs:comment "A child separated from both parents and other relatives, not being cared for by an adult responsible by law or custom." .
+
+:SeparatedChildProfile a owl:Class ;
+  rdfs:subClassOf :UASCProfile ;
+  rdfs:label   "Separated Child Profile" ;
+  rdfs:comment "A child separated from both parents or primary caregivers, but not necessarily from other relatives." .
+
+:ChildAtRiskProfile a owl:Class ;
+  rdfs:subClassOf :VulnerabilityProfile ;
+  rdfs:label   "Child At Risk Profile" ;
+  rdfs:comment "A child at heightened risk of violence, exploitation, abuse, or neglect due to wider environmental factors." .
+
+# BIP (Best Interests Procedure) Case Management Modeling
+:BestInterestsProcedure a owl:Class ;
+  rdfs:subClassOf :Activity ;
+  rdfs:label   "Best Interests Procedure" ;
+  rdfs:comment "UNHCR's individual case management procedure for children under its mandate." .
+
+:BestInterestsAssessment a owl:Class ;
+  rdfs:subClassOf :BestInterestsProcedure ;
+  rdfs:label   "Best Interests Assessment" ;
+  rdfs:comment "Case action step to ensure any action taken gives primary consideration to the child's best interests." .
+
+:BestInterestsDetermination a owl:Class ;
+  rdfs:subClassOf :BestInterestsProcedure ;
+  rdfs:label   "Best Interests Determination" ;
+  rdfs:comment "Formal case action step with strict procedural safeguards for particularly important child decisions." .
+
+# --- M.3  GBV & Sector-Specific Programmatic Interventions ---
+
+:GBVIncident a owl:Class ;
+  rdfs:subClassOf :ProtectionIncident ;
+  rdfs:label   "GBV Incident" ;
+  rdfs:comment "A gender-based violence protection incident." .
+
+:Rape a owl:Class ;
+  rdfs:subClassOf :GBVIncident ;
+  rdfs:label   "Rape" ;
+  rdfs:comment "Non-consensual penetration of a sexual nature." .
+
+:SexualAssault a owl:Class ;
+  rdfs:subClassOf :GBVIncident ;
+  rdfs:label   "Sexual Assault" ;
+  rdfs:comment "Non-consensual sexual contact not resulting in penetration." .
+
+:IntimatePartnerViolence a owl:Class ;
+  rdfs:subClassOf :GBVIncident ;
+  rdfs:label   "Intimate Partner Violence" ;
+  rdfs:comment "Physical, sexual, or emotional abuse within an intimate relationship." .
+
+:ForcedMarriage a owl:Class ;
+  rdfs:subClassOf :GBVIncident ;
+  rdfs:label   "Forced Marriage" ;
+  rdfs:comment "Any union without full and free consent of both parties." .
+
+:FemaleGenitalMutilation a owl:Class ;
+  rdfs:subClassOf :GBVIncident ;
+  rdfs:label   "Female Genital Mutilation" ;
+  rdfs:comment "Procedures involving partial or total removal of female external genitalia for non-medical reasons." .
+
+:DenialOfResources a owl:Class ;
+  rdfs:subClassOf :GBVIncident ;
+  rdfs:label   "Denial of Resources" ;
+  rdfs:comment "Denial of rightful access to economic resources or services based on gender differences." .
+
+# HLP (Housing, Land, and Property) Incident Model
+:HLPIncident a owl:Class ;
+  rdfs:subClassOf :ProtectionIncident ;
+  rdfs:label   "HLP Incident" .
+
+:ForcibleEviction a owl:Class ;
+  rdfs:subClassOf :HLPIncident ;
+  rdfs:label   "Forcible Eviction" ;
+  rdfs:comment "The permanent or temporary removal of persons against their will from home or land without legal safeguards." .
+
+:PropertyConfiscation a owl:Class ;
+  rdfs:subClassOf :HLPIncident ;
+  rdfs:label   "Property Confiscation" ;
+  rdfs:comment "Willful spoliation or legal seizure of property as punishment or in enforcement." .
+
+:SecondaryOccupation a owl:Class ;
+  rdfs:subClassOf :HLPIncident ;
+  rdfs:label   "Secondary Occupation" ;
+  rdfs:comment "The resident use of a home or land after the legitimate owners have fled." .
+
+# --- M.4  Human Rights Individuals ---
+
+:RightToLife a :HumanRightsCategory ;
+  rdfs:label "Right to Life" ;
+  rdfs:comment "The supreme right from which no derogation is permitted." .
+
+:RightToLibertyAndSecurity a :HumanRightsCategory ;
+  rdfs:label "Right to Liberty and Security of Person" ;
+  rdfs:comment "Guarantees freedom from arbitrary detention, forced labor, and compulsory enlistment." .
+
+:RightToPersonalIntegrity a :HumanRightsCategory ;
+  rdfs:label "Right to Personal Integrity" ;
+  rdfs:comment "Guarantees freedom from torture, physical assault, and cruel, inhuman, or degrading treatment." .
+
+:RightToPrivacy a :HumanRightsCategory ;
+  rdfs:label "Right to Privacy" ;
+  rdfs:comment "Protects against arbitrary interference with home, correspondence, and personal data." .
+
+:RightToAccessToJustice a :HumanRightsCategory ;
+  rdfs:label "Right to Access to Justice" ;
+  rdfs:comment "The ability to seek and obtain remedy through competent and fair tribunals." .
+
+:RightToFreedomOfMovement a :HumanRightsCategory ;
+  rdfs:label "Right to Freedom of Movement" ;
+  rdfs:comment "The right to move freely within a territory, choose residence, and exit/enter countries." .
+
+
+# ============================================================================
+# N.  v0.4.1 ARCHITECTURAL EXTENSIONS: RESULTS FRAMEWORK & OPERATIONAL AREAS
+# ============================================================================
+
+# --- N.1  COMPASS Results Framework Class & Property Schema ---
+
+:OperationalArea a owl:Class ;
+  rdfs:subClassOf :Entity ;
+  rdfs:label   "Operational Area (COMPASS)" ;
+  rdfs:comment "A formal strategic results area (Outcome Area) within the UNHCR Results Framework (COMPASS) representing core lines of operations." .
+
+:alignedOperationalArea a owl:ObjectProperty ;
+  rdfs:domain  :ProgrammaticUnit ;
+  rdfs:range   :OperationalArea ;
+  rdfs:label   "aligned operational area" ;
+  rdfs:comment "Links an active Country Strategic Plan, Operation, Programme, Project, or Activity to its COMPASS Operational Area." .
+
+# --- N.2  The 16 Outcome Areas (COMPASS Results Framework) ---
+
+:oa1AccessToTerritory a :OperationalArea , skos:Concept ;
+  rdfs:label "Access to Territory, Registration and Documentation" ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Access to territory, documentation and asylum" ;
+  skos:notation "OA1" ;
+  skos:topConceptOf :DIPTaxonomyScheme ;
+  skos:definition "Ensures access to territory, non-penalization for irregular entry, unhindered access to asylum, civil registration, and travel documentation." .
+
+:oa2StatusDetermination a :OperationalArea , skos:Concept ;
+  rdfs:label "Status Determination" ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Status Determination" ;
+  skos:notation "OA2" ;
+  skos:topConceptOf :DIPTaxonomyScheme ;
+  skos:definition "The legal or administrative process by which governments or UNHCR determine refugee status, promoting fairness, transparency, and timely processing." .
+
+:oa3ProtectionPolicyAndLaw a :OperationalArea , skos:Concept ;
+  rdfs:label "Protection Policy and Law" ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Protection Policy and Law" ;
+  skos:notation "OA3" ;
+  skos:topConceptOf :DIPTaxonomyScheme ;
+  skos:definition "Supports legal and policy reforms, statelessness prevention, and guarantees of fundamental freedoms." .
+
+:oa4GBV a :OperationalArea , skos:Concept ;
+  rdfs:label "Gender-Based Violence" ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Gender-Based Violence" ;
+  skos:notation "OA4" ;
+  skos:topConceptOf :DIPTaxonomyScheme ;
+  skos:definition "Aims to prevent, mitigate, and respond to gender-based violence, protecting victims of sexual exploitation, domestic abuse, and harmful traditional practices." .
+
+:oa5ChildProtection a :OperationalArea , skos:Concept ;
+  rdfs:label "Child Protection" ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Child Protection" ;
+  skos:notation "OA5" ;
+  skos:topConceptOf :DIPTaxonomyScheme ;
+  skos:definition "Ensures dedicated child case-management procedures, alternative care arrangements, family tracing, and the prevention of child labor or corporal punishment." .
+
+:oa6SafetyAndAccessToJustice a :OperationalArea , skos:Concept ;
+  rdfs:label "Safety and Access to Justice" ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Safety and access to justice" ;
+  skos:notation "OA6" ;
+  skos:topConceptOf :DIPTaxonomyScheme ;
+  skos:definition "Protects civilians from hostilities, extrajudicial killings, arbitrary detention, and guarantees the right to a fair trial, legal aid, and effective remedy." .
+
+:oa7CommunityEngagementWomenEmpowerment a :OperationalArea , skos:Concept ;
+  rdfs:label "Community Engagement and Women's Empowerment" ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Community engagement and women's empowerment" ;
+  skos:notation "OA7" ;
+  skos:topConceptOf :DIPTaxonomyScheme ;
+  skos:definition "Promotes two-way communication channels, community centres, outreach volunteer networks, feedback mechanisms, and peaceful social cohesion." .
+
+:oa8WellBeingBasicNeeds a :OperationalArea , skos:Concept ;
+  rdfs:label "Well-Being and Basic Needs" ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Well Being and Basic Needs" ;
+  skos:notation "OA8" ;
+  skos:topConceptOf :DIPTaxonomyScheme ;
+  skos:definition "Encompasses the delivery of food assistance, core relief items, cash-based interventions, and tracking of harmful coping strategies." .
+
+:oa9SustainableHousingSettlements a :OperationalArea , skos:Concept ;
+  rdfs:label "Sustainable Housing and Settlements" ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Sustainable Housing and Settlements" ;
+  skos:notation "OA9" ;
+  skos:topConceptOf :DIPTaxonomyScheme ;
+  skos:definition "Secures land, housing, security of tenure, basic infrastructure, and clean cooking/lighting energy for displaced households." .
+
+:oa10HealthyLife a :OperationalArea , skos:Concept ;
+  rdfs:label "Healthy Lives" ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Healthy Live" ;
+  skos:notation "OA10" ;
+  skos:topConceptOf :DIPTaxonomyScheme ;
+  skos:definition "Ensures access to primary, secondary, and tertiary health care, MHPSS, healthy diets, and inclusive education programs." .
+
+:oa12WASH a :OperationalArea , skos:Concept ;
+  rdfs:label "Clean Water, Sanitation and Hygiene (WASH)" ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Clean water, Sanitation and Hygiene" ;
+  skos:notation "OA12" ;
+  skos:topConceptOf :DIPTaxonomyScheme ;
+  skos:definition "Secures access to safe drinking water, sewage networks, hand-washing facilities, and menstrual hygiene products." .
+
+:oa13LivelihoodsEconomicInclusion a :OperationalArea , skos:Concept ;
+  rdfs:label "Self-Reliance, Economic Inclusion and Livelihoods" ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Self-reliance, economic inclusion and livelihoods" ;
+  skos:notation "OA13" ;
+  skos:topConceptOf :DIPTaxonomyScheme ;
+  skos:definition "Supports agriculture, self-employment, vocational training, financial credit, work safety, and dignified working conditions." .
+
+:oa14ReturnReintegration a :OperationalArea , skos:Concept ;
+  rdfs:label "Voluntary Repatriation and Sustainable Reintegration" ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Return and Reintegration" ;
+  skos:notation "OA14" ;
+  skos:topConceptOf :DIPTaxonomyScheme ;
+  skos:definition "Coordinates the voluntary return of refugees and IDPs, provisioning support packages and tracking safety in areas of return." .
+
+:oa15ResettlementComplementaryPathways a :OperationalArea , skos:Concept ;
+  rdfs:label "Resettlement and Complementary Pathways" ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Resettlement and complementary pathways" ;
+  skos:notation "OA15" ;
+  skos:topConceptOf :DIPTaxonomyScheme ;
+  skos:definition "Facilitates resettlement to third countries, complementary pathway options, and legal refugee family reunification avenues." .
+
+:oa16LocalIntegration a :OperationalArea , skos:Concept ;
+  rdfs:label "Local Integration and Other Local Solutions" ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Local integration and other local solutions" ;
+  skos:notation "OA16" ;
+  skos:topConceptOf :DIPTaxonomyScheme ;
+  skos:definition "Expands legal pathways for local integration, permanent residency, naturalization, and access to national social protection schemes." .
+
+
+# --- N.3  Formal SKOS DIP Protection Taxonomy Concept Scheme ---
+
+:DIPTaxonomyScheme a skos:ConceptScheme ;
+  rdfs:label   "DIP Protection Taxonomy Scheme" ;
+  skos:prefLabel "UNHCR DIP Protection Taxonomy" ;
+  rdfs:comment "A standardized taxonomy representing the Division of International Protection (DIP) protection risks, results areas, and operational terms." .
+
+# --- Sub-Category Concepts (HKO v0.4.1) ---
+
+# OA1 Sub-Categories & Terms
+:dipAccessToTerritoryAndAdmission a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Access to territory/admission" ;
+  skos:broader :oa1AccessToTerritory ;
+  skos:definition "Measures related to border entry, admission, and non-refoulement." .
+
+:dipBorderIssues a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Border issues" ;
+  skos:broader :dipAccessToTerritoryAndAdmission ;
+  skos:definition "Legislation, policies, and strategies related to the entry and exit of persons from a State territory." .
+
+:dipAdmission a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Admission" ;
+  skos:broader :dipAccessToTerritoryAndAdmission ;
+  skos:definition "The lawful entry of an alien onto the territory of a State after inspection and authorization." .
+
+:dipRefoulementAtBorder a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Refoulement at border" ;
+  skos:broader :dipAccessToTerritoryAndAdmission ;
+  skos:definition "The removal of a person to a territory where they face risk of persecution." .
+
+:dipDetentionLinkedToEntry a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Detention linked to entry" ;
+  skos:broader :dipAccessToTerritoryAndAdmission ;
+  skos:definition "Confinement for asylum or migration-related reasons upon entry." .
+
+:dipReceptionAtBorder a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Reception at border" ;
+  skos:broader :dipAccessToTerritoryAndAdmission ;
+  skos:definition "Arrival services addressing immediate psychosocial and material needs." .
+
+:dipInterception a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Interception" ;
+  skos:broader :dipAccessToTerritoryAndAdmission ;
+  skos:definition "Measures employed to prevent embarkation or onward travel of undocumented persons." .
+
+:dipUNHCRRegistrationIdentity a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "UNHCR Registration and Identity management" ;
+  skos:broader :oa1AccessToTerritory ;
+  skos:definition "Recording, verifying, and documenting individuals under the mandate." .
+
+:dipRegistrationReception a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Reception" ;
+  skos:broader :dipUNHCRRegistrationIdentity ;
+  skos:definition "Initial point of contact, scheduling, and referral at UNHCR reception desks." .
+
+:dipRegistrationProcessTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Registration process" ;
+  skos:broader :dipUNHCRRegistrationIdentity ;
+  skos:definition "Factual recording and updating of individual details to verify legal status." .
+
+:dipAsylumDocumentationTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Asylum documentation" ;
+  skos:broader :dipUNHCRRegistrationIdentity ;
+  skos:definition "Formal credentials regularizing stay and preventing arbitrary refoulement." .
+
+:dipBiometricsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Biometrics" ;
+  skos:broader :dipUNHCRRegistrationIdentity ;
+  skos:definition "Biometrical anatomical details used to establish legal identity." .
+
+:dipCivilTravelDocumentation a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Civil and travel documentation" ;
+  skos:broader :oa1AccessToTerritory .
+
+:dipBirthCertificateTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Birth certificate/ birth registration" ;
+  skos:broader :dipCivilTravelDocumentation ;
+  skos:definition "The official recording and issuance of credentials establishing birth identity." .
+
+:dipIDCardTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "ID card/ Identity paper" ;
+  skos:broader :dipCivilTravelDocumentation ;
+  skos:definition "Official credentials issued to establish legal identity." .
+
+:dipCivilStatusDocTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Civil status documentation (marriage, partnership, divorce)" ;
+  skos:broader :dipCivilTravelDocumentation ;
+  skos:definition "Official registration of vital events establishing marital status." .
+
+:dipDeathCertificateTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Death Certificate" ;
+  skos:broader :dipCivilTravelDocumentation ;
+  skos:definition "Official credentials state the date, location, and cause of a person's death." .
+
+:dipTravelDocumentsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Travel documents" ;
+  skos:broader :dipCivilTravelDocumentation ;
+  skos:definition "Convention travel documents enabling international travel." .
+
+:dipExpulsionRemoval a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Expulsion/ removal from territory" ;
+  skos:broader :oa1AccessToTerritory .
+
+:dipExpulsionDeportationTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Expulsion/Deportation" ;
+  skos:broader :dipExpulsionRemoval ;
+  skos:definition "A formal act of securing the forced removal of non-nationals." .
+
+:dipCollectiveMassExpulsionsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Collective/mass expulsions" ;
+  skos:broader :dipExpulsionRemoval ;
+  skos:definition "Measures compelling a group of non-nationals to leave without case-by-case review." .
+
+# OA2 Sub-Categories
+:dipUNHCR_RSD a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "UNHCR RSD" ;
+  skos:broader :oa2StatusDetermination .
+
+:dipRSDReceptionTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Access to process/ Reception" ;
+  skos:broader :dipUNHCR_RSD .
+
+:dipRSDTransparencyTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Transparency of process" ;
+  skos:broader :dipUNHCR_RSD .
+
+:dipRSDLengthTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Length of Process" ;
+  skos:broader :dipUNHCR_RSD .
+
+:dipRSDFairnessTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Fairness of process/outcomes" ;
+  skos:broader :dipUNHCR_RSD .
+
+:dipRSDLanguageTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Language barriers/ issues" ;
+  skos:broader :dipUNHCR_RSD .
+
+:dipNationalRSDProcedures a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "National RSD Procedures" ;
+  skos:broader :oa2StatusDetermination ;
+  skos:definition "Status determination procedures conducted directly by national governments." .
+
+# OA3 Sub-Categories
+:dipStatelessnessCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Statelessness" ;
+  skos:broader :oa3ProtectionPolicyAndLaw .
+
+:dipFreedomExpressionCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Freedom of opinion and expression" ;
+  skos:broader :oa3ProtectionPolicyAndLaw .
+
+:dipPublicationsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Publications (articles, books or leaflets)" ;
+  skos:broader :dipFreedomExpressionCategory .
+
+:dipBroadcastingTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Television or radio broadcasting" ;
+  skos:broader :dipFreedomExpressionCategory .
+
+:dipInternetSocialMediaTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Internet and social media" ;
+  skos:broader :dipFreedomExpressionCategory .
+
+:dipXenophobiaTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Xenophobia/ public attitude" ;
+  skos:broader :dipFreedomExpressionCategory ;
+  skos:definition "Prejudices and behaviors that reject, exclude, and vilify foreigners." .
+
+:dipHateSpeechTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Hate speech/ inflammatory language" ;
+  skos:broader :dipFreedomExpressionCategory ;
+  skos:definition "Discriminatory communication attacking or demeaning individuals based on identity factors." .
+
+:dipPoliticalParticipationCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Political participation" ;
+  skos:broader :oa3ProtectionPolicyAndLaw .
+
+:dipRightToVoteTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Right to vote and be elected" ;
+  skos:broader :dipPoliticalParticipationCategory ;
+  skos:definition "The fundamental right to participate in public affairs, vote, and stand for genuine elections." .
+
+:dipLocalGovernanceParticipationTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Participation in local governance" ;
+  skos:broader :dipPoliticalParticipationCategory ;
+  skos:definition "Full and equal involvement of community members in decision-making processes." .
+
+:dipFreedomThoughtReligionCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Freedom of thought, conscience and religion" ;
+  skos:broader :oa3ProtectionPolicyAndLaw .
+
+:dipReligiousDiscriminationTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Discrimination/persecution on religious ground" ;
+  skos:broader :dipFreedomThoughtReligionCategory ;
+  skos:definition "Distinction, exclusion, or persecution based on religious faith or practices." .
+
+:dipManifestingWorshipTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Manifesting religion/ worship" ;
+  skos:broader :dipFreedomThoughtReligionCategory ;
+  skos:definition "The right to express, adopt, teach, and practice one's faith in public or private." .
+
+:dipConscientiousObjectionTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Conscientious objection to military service" ;
+  skos:broader :dipFreedomThoughtReligionCategory ;
+  skos:definition "Opposition to compulsory military service based on religious, ethical, or moral beliefs." .
+
+:dipRacialEthnicDiscriminationTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Racial and ethnic discrimination" ;
+  skos:broader :dipFreedomThoughtReligionCategory ;
+  skos:definition "Distinction, exclusion, or restriction based on race, color, descent, or ethnic origin." .
+
+# OA4 Sub-Categories
+:dipGBV_Violations a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "GBV Violations" ;
+  skos:broader :oa4GBV .
+
+:dipRapeTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Rape" ;
+  skos:broader :dipGBV_Violations ;
+  skos:definition "Non-consensual penetration of a sexual nature." .
+
+:dipSexualAssaultTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Sexual assault" ;
+  skos:broader :dipGBV_Violations ;
+  skos:definition "Non-consensual sexual contact not resulting in penetration." .
+
+:dipIPV_Term a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Intimate partner violence (IPV)" ;
+  skos:broader :dipGBV_Violations ;
+  skos:definition "Physical, sexual, or emotional abuse within an intimate relationship." .
+
+:dipForcedMarriageTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Forced marriage" ;
+  skos:broader :dipGBV_Violations ;
+  skos:definition "Marriage where one or both parties have not expressed full and free consent." .
+
+:dipDenialResourcesTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Denial of resources and opportunities and services" ;
+  skos:broader :dipGBV_Violations ;
+  skos:definition "Denial of rightful access to economic resources, health, or education based on gender." .
+
+:dipHarmfulTraditionalPracticesTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Harmful Traditional Practices" ;
+  skos:broader :dipGBV_Violations ;
+  skos:definition "Includes FGM and other harmful cultural practices." .
+
+:dipSEA_ UN_Personnel a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "SEA by UN and partner personnel" ;
+  skos:broader :oa4GBV ;
+  skos:definition "Sexual Exploitation and Abuse perpetrated by humanitarian workers." .
+
+:dipGBV_ResponseServices a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "GBV Response Services" ;
+  skos:broader :oa4GBV ;
+  skos:definition "Survivors' safety, health, psychosocial support, and legal response." .
+
+:dipGBV_Prevention a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "GBV Prevention" ;
+  skos:broader :oa4GBV ;
+  skos:definition "Addressing root causes, gender inequality, and unequal power relations." .
+
+:dipGBV_RiskMitigation a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "GBV Risk Mitigation" ;
+  skos:broader :oa4GBV ;
+  skos:definition "Process and interventions across all sectors to reduce risk and improve safety." .
+
+# OA5 Sub-Categories
+:dipRightsViolationsCP a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Rights violations (Child)" ;
+  skos:broader :oa5ChildProtection .
+
+:dipViolenceAbuseNeglectTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Violence, abuse, neglect" ;
+  skos:broader :dipRightsViolationsCP ;
+  skos:definition "All forms of physical or mental violence, injury, neglect, or maltreatment." .
+
+:dipChildLabourTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Child Labour" ;
+  skos:broader :dipRightsViolationsCP ;
+  skos:definition "Work performed by a child that deprives them of childhood, potential, and dignity." .
+
+:dipCorporalPunishmentTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Corporal punishment" ;
+  skos:broader :dipRightsViolationsCP ;
+  skos:definition "Physical force intended to cause some degree of pain or discomfort as discipline." .
+
+:dipCP_ServicesProgramming a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Child Protection Services & Programming" ;
+  skos:broader :oa5ChildProtection .
+
+:dipBIP_Term a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Best interests procedure (BIP)" ;
+  skos:broader :dipCP_ServicesProgramming ;
+  skos:definition "UNHCR's case management procedure for children, including BIA and BID." .
+
+:dipAlternativeCareTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Alternative care (including foster care)" ;
+  skos:broader :dipCP_ServicesProgramming ;
+  skos:definition "Kinship care, foster care, or residential placement for unaccompanied children." .
+
+:dipFamilyTracingTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Family tracing/reunification" ;
+  skos:broader :dipCP_ServicesProgramming ;
+  skos:definition "Efforts to ascertain the whereabouts of family members to restore unity." .
+
+:dipOtherCP_ServicesTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Other Child Protection Services" ;
+  skos:broader :dipCP_ServicesProgramming ;
+  skos:definition "Child-friendly spaces, psychosocial support, and systems mapping." .
+
+:dipUASC_Term a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "UASC" ;
+  skos:broader :dipCP_ServicesProgramming ;
+  skos:definition "Unaccompanied and Separated Children caseload classification." .
+
+# OA6 Sub-Categories
+:dipArmedConflictCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Armed conflict" ;
+  skos:broader :oa6SafetyAndAccessToJustice .
+
+:dipCivilianDeathsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Civilian Deaths/ Injuries" ;
+  skos:broader :dipArmedConflictCategory .
+
+:dipAttacksCivilianInfrastructureTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Attacks againt civilian objects/infrastructure" ;
+  skos:broader :dipArmedConflictCategory .
+
+:dipCivilianCharacterSitesTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Civilian character of sites" ;
+  skos:broader :dipArmedConflictCategory ;
+  skos:definition "Measures to protect the non-military character of refugee camps and settlements." .
+
+:dipExplosiveHazardsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Explosive hazards/ ordnance/ remnants of war (IED, landmines, ERW…)" ;
+  skos:broader :dipArmedConflictCategory ;
+  skos:definition "Explosive remnant of war, cluster munitions, or landmines impeding safety." .
+
+:dipRightToLifeCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Right to life" ;
+  skos:broader :oa6SafetyAndAccessToJustice .
+
+:dipExtrajudicialExecutionsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Extrajudicial/ Summary/ Arbitrary executions" ;
+  skos:broader :dipRightToLifeCategory ;
+  skos:definition "The deliberate killing of individuals outside of any legal framework by State or non-State actors." .
+
+:dipOtherUnlawfulKillingsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Other Unlawful killings" ;
+  skos:broader :dipRightToLifeCategory ;
+  skos:definition "Deprivation of life by State or non-State actors as a result of unlawful use of force." .
+
+:dipDeathThreatsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Death threats" ;
+  skos:broader :dipRightToLifeCategory ;
+  skos:definition "Actions or statements likely to instill fear of arbitrary execution." .
+
+:dipRightLibertySecurityCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Right to Liberty and security" ;
+  skos:broader :oa6SafetyAndAccessToJustice .
+
+:dipDeprivationOfLibertyTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Deprivation of liberty (incl. arbitrary/unlawful detention)" ;
+  skos:broader :dipRightLibertySecurityCategory ;
+  skos:definition "Confinement of a person without legal basis or in breach of legal formalities." .
+
+:dipAbductionInvoluntaryDisappearanceTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Abduction, kidnapping or enforced/involuntary disappearance" ;
+  skos:broader :dipRightLibertySecurityCategory ;
+  skos:definition "Arrest, detention, or abduction followed by a refusal to disclose fate or whereabouts." .
+
+:dipImmigrationDetentionTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Immigration detention" ;
+  skos:broader :dipRightLibertySecurityCategory ;
+  skos:definition "Deprivation of liberty for migration-related reasons ordered by administrative authorities." .
+
+:dipForcedRecruitmentTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Forced recruitment or conscription" ;
+  skos:broader :dipRightLibertySecurityCategory ;
+  skos:definition "Compulsory incorporation of a person into armed forces or non-State groups." .
+
+:dipSlaveryServitudeTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Slavery / Servitude" ;
+  skos:broader :dipRightLibertySecurityCategory ;
+  skos:definition "Exercise of powers of ownership over a person, or the state of being subservient to another." .
+
+:dipForcedLabourTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Forced Labour" ;
+  skos:broader :dipRightLibertySecurityCategory ;
+  skos:definition "Work exacted from a person under menace of penalty and not offered voluntarily." .
+
+:dipSmugglingTraffickingTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Smuggling and Trafficking" ;
+  skos:broader :dipRightLibertySecurityCategory ;
+  skos:definition "Irregular border crossing services or recruitment for the purposes of exploitation." .
+
+:dipThreatIntimidationTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Threat/ intimidation/ harassment/ humiliation" ;
+  skos:broader :dipRightLibertySecurityCategory ;
+  skos:definition "Actions or statements likely to instill fear of integrity or security restrictions." .
+
+:dipTheftRobberyExtortionTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Theft / robbery/ extortion" ;
+  skos:broader :dipRightLibertySecurityCategory ;
+  skos:definition "Willful subtraction of property or wrongful use of force/intimidation to gain assets." .
+
+:dipRightPersonalIntegrityCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Right to Personal Integrity" ;
+  skos:broader :oa6SafetyAndAccessToJustice .
+
+:dipTortureIllTreatmentTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Torture / inhuman/ degrading treatment" ;
+  skos:broader :dipRightPersonalIntegrityCategory ;
+  skos:definition "Severe pain intentionally inflicted by public officials, or other cruel treatment." .
+
+:dipPhysicalAssaultTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Physical assault or abuse" ;
+  skos:broader :dipRightPersonalIntegrityCategory ;
+  skos:definition "Non-sexual violence by or with the consent of authorities against a defenseless person." .
+
+:dipExcessiveUseOfForceTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Excessive use of force" ;
+  skos:broader :dipRightPersonalIntegrityCategory ;
+  skos:definition "Use of force going beyond principles of legality, necessity, and proportionality." .
+
+:dipRightPrivacyCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Right to privacy" ;
+  skos:broader :oa6SafetyAndAccessToJustice .
+
+:dipArbitraryInterferenceHomeTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Arbitrary interference with home/family life" ;
+  skos:broader :dipRightPrivacyCategory ;
+  skos:definition "Unlawful or arbitrary interference with privacy, family, or home under Article 17 ICCPR." .
+
+:dipPersonalDataProtectionTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Personal data protection" ;
+  skos:broader :dipRightPrivacyCategory ;
+  skos:definition "Principles protecting the processing, structured storage, and privacy of personal data." .
+
+:dipFreedomMovementCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Freedom of Movement" ;
+  skos:broader :oa6SafetyAndAccessToJustice .
+
+:dipForcedDisplacementTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Forced Displacement" ;
+  skos:broader :dipFreedomMovementCategory ;
+  skos:definition "Forced flight of persons to avoid hostilities, disasters, or rights violations." .
+
+:dipSiegesTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Sieges" ;
+  skos:broader :dipFreedomMovementCategory ;
+  skos:definition "Military tactic completely isolating defending parties and civilians." .
+
+:dipEvacuationsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Evacuations" ;
+  skos:broader :dipFreedomMovementCategory ;
+  skos:definition "Movement of civilian populations to protect them from hostilities under IHL." .
+
+:dipEncampmentPoliciesTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Encampment policies" ;
+  skos:broader :dipFreedomMovementCategory ;
+  skos:definition "Limitation of rights and choices by centralized displacement settings." .
+
+:dipCheckpointsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Checkpoints" ;
+  skos:broader :dipFreedomMovementCategory ;
+  skos:definition "Traffic check stations enforced by military, police, or armed groups." .
+
+:dipScreeningProcessesTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Screening processes" ;
+  skos:broader :dipFreedomMovementCategory ;
+  skos:definition "Processes identifying needs or separating combatants from civilian populations." .
+
+:dipCurfewsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Curfews" ;
+  skos:broader :dipFreedomMovementCategory ;
+  skos:definition "Ordinances forbidding public presence during specified night hours." .
+
+:dipQuarantineTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Quarantine" ;
+  skos:broader :dipFreedomMovementCategory ;
+  skos:definition "Restriction of activities for early detection of infectious diseases." .
+
+:dipAbuseAuthorityCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Abuse of authority" ;
+  skos:broader :oa6SafetyAndAccessToJustice .
+
+:dipMisconductTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Misconduct" ;
+  skos:broader :dipAbuseAuthorityCategory ;
+  skos:definition "Failure by staff to comply with obligations or standard expectations of international civil servants." .
+
+:dipAccessJusticeCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Access to justice" ;
+  skos:broader :oa6SafetyAndAccessToJustice .
+
+:dipLegalAwarenessTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Legal Awareness" ;
+  skos:broader :dipAccessJusticeCategory ;
+  skos:definition "Empowerment of individuals regarding legal cultures and literacy." .
+
+:dipLegalAssistanceTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Legal assistance" ;
+  skos:broader :dipAccessJusticeCategory ;
+  skos:definition "Legal advice, counseling, and representation by attorneys." .
+
+:dipRightCompensationTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Right to Compensation/Effective remedy" ;
+  skos:broader :dipAccessJusticeCategory ;
+  skos:definition "Rights to redress following human rights violations." .
+
+# OA7 Sub-Categories
+:dipCommunityEngagementCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Community Engagement" ;
+  skos:broader :oa7CommunityEngagementWomenEmpowerment .
+
+:dipCommunityManagementTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Community Management" ;
+  skos:broader :dipCommunityEngagementCategory .
+
+:dipCommunityOutreachTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Community-based Outreach" ;
+  skos:broader :dipCommunityEngagementCategory ;
+  skos:definition "Outreach volunteer networks conducting structured CBP activities." .
+
+:dipCommunityCentresTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Community Centres/Spaces" ;
+  skos:broader :dipCommunityEngagementCategory ;
+  skos:definition "Safe public centres where communities meet for social and protection services." .
+
+:dipLeadershipStructuresTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Leadership Structures" ;
+  skos:broader :dipCommunityEngagementCategory ;
+  skos:definition "Formal and informal leadership and community participation systems." .
+
+:dipParticipationInclusionTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Participation and Inclusion" ;
+  skos:broader :dipCommunityEngagementCategory ;
+  skos:definition "Enabling diverse groups to take part fully in barrier-free environments." .
+
+:dipInformationFeedbackCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Information/communication, feedback and response" ;
+  skos:broader :oa7CommunityEngagementWomenEmpowerment .
+
+:dipInformationCommunicationTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Information and Communication to communities" ;
+  skos:broader :dipInformationFeedbackCategory ;
+  skos:definition "Safeguarding the right to be informed about decisions affecting lives." .
+
+:dipFeedbackMechanismsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Feedback mechanisms from affected people" ;
+  skos:broader :dipInformationFeedbackCategory ;
+  skos:definition "Hotlines, suggestion boxes, and systems to capture grievances." .
+
+:dipResponseToFeedbackTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Response to feedback from affected people" ;
+  skos:broader :dipInformationFeedbackCategory ;
+  skos:definition "Communication back to affected communities in response to their feedback." .
+
+:dipReferralMechanismsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Referral mechansisms" ;
+  skos:broader :dipInformationFeedbackCategory ;
+  skos:definition "Mechanisms allowing feedback to be referred to appropriate service providers." .
+
+:dipFreedomAssemblyCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Freedom of assembly and association" ;
+  skos:broader :oa7CommunityEngagementWomenEmpowerment .
+
+:dipGrassrootsCBOs_Term a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Grassroots/Community-Based organisations" ;
+  skos:broader :dipFreedomAssemblyCategory ;
+  skos:definition "Local public not-for-profit resource hubs and refugee-led organizations." .
+
+:dipRegistrationNGOs_Term a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Registration of local/national organisations" ;
+  skos:broader :dipFreedomAssemblyCategory ;
+  skos:definition "Process legally recognizing local and international NGOs." .
+
+:dipProtestsStrikesTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Protests/strikes/ demonstrations" ;
+  skos:broader :dipFreedomAssemblyCategory ;
+  skos:definition "Individual or collective expressions of reactive or oppositional views." .
+
+:dipTradeUnionsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Trade Unions" ;
+  skos:broader :dipFreedomAssemblyCategory ;
+  skos:definition "Membership-based organizations established to protect worker interests." .
+
+:dipPeacefulCoexistenceCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Peaceful coexistence/ Social Cohesion" ;
+  skos:broader :oa7CommunityEngagementWomenEmpowerment .
+
+:dipCommunityTensionsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Community tensions/ incidents or disorder" ;
+  skos:broader :dipPeacefulCoexistenceCategory ;
+  skos:definition "Community dynamics which may potentially lead to disorder and raise fear." .
+
+:dipCompetitionResourcesTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Competition over resources" ;
+  skos:broader :dipPeacefulCoexistenceCategory ;
+  skos:definition "The mutual use of insufficient land, grazing, or water resources." .
+
+# OA8 Sub-Categories
+:dipFoodSecurityCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Food security" ;
+  skos:broader :oa8WellBeingBasicNeeds .
+
+:dipFoodAssistanceTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Food assistance" ;
+  skos:broader :dipFoodSecurityCategory .
+
+:dipFoodMarketsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Food markets" ;
+  skos:broader :dipFoodSecurityCategory .
+
+:dipFoodPricesTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Food prices" ;
+  skos:broader :dipFoodSecurityCategory .
+
+:dipFoodProductionTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Food production" ;
+  skos:broader :dipFoodSecurityCategory .
+
+:dipCoreReliefItemsCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Core relief items" ;
+  skos:broader :oa8WellBeingBasicNeeds .
+
+:dipCRI_DeliveryTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Delivery mechanisms" ;
+  skos:broader :dipCoreReliefItemsCategory .
+
+:dipCRI_InsufficientTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Insufficient assistance" ;
+  skos:broader :dipCoreReliefItemsCategory .
+
+:dipCRI_NotAlignedTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Assistance not in line with needs" ;
+  skos:broader :dipCoreReliefItemsCategory .
+
+:dipCRI_TargetingExclusionTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Targeting exclusion" ;
+  skos:broader :dipCoreReliefItemsCategory .
+
+:dipCRI_TensionsRecipientsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Tensions among recipients" ;
+  skos:broader :dipCoreReliefItemsCategory .
+
+:dipCRI_TensionsNonRecipientsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Tensions among recipients and non-recipients" ;
+  skos:broader :dipCoreReliefItemsCategory .
+
+:dipCRI_CorruptionTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Corruption/Bribery/ Irregularity" ;
+  skos:broader :dipCoreReliefItemsCategory .
+
+:dipCashBasedInterventionsCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Cash-based interventions" ;
+  skos:broader :oa8WellBeingBasicNeeds .
+
+:dipCBI_DeliveryTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Delivery mechanisms" ;
+  skos:broader :dipCashBasedInterventionsCategory .
+
+:dipCBI_MarketsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Markets, goods and services" ;
+  skos:broader :dipCashBasedInterventionsCategory .
+
+:dipCBI_NotAlignedTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Assistance not in line with needs" ;
+  skos:broader :dipCashBasedInterventionsCategory .
+
+:dipCBI_TargetingExclusionTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Targeting exclusion" ;
+  skos:broader :dipCashBasedInterventionsCategory .
+
+:dipCBI_TensionsRecipientsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Tensions amongst recipients" ;
+  skos:broader :dipCashBasedInterventionsCategory .
+
+:dipCBI_TensionsNonRecipientsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Tensions among recipients and non-recipients" ;
+  skos:broader :dipCashBasedInterventionsCategory .
+
+:dipCBI_CorruptionTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Corruption/Bribery/ Irregularity" ;
+  skos:broader :dipCashBasedInterventionsCategory .
+
+:dipHarmfulCopingStrategiesCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Harmful coping strategies" ;
+  skos:broader :oa8WellBeingBasicNeeds .
+
+:dipSpendingSavingsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Spending savings" ;
+  skos:broader :dipHarmfulCopingStrategiesCategory .
+
+:dipTakingCreditTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Taking credit/loans" ;
+  skos:broader :dipHarmfulCopingStrategiesCategory .
+
+:dipSellingAssetsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Selling assets" ;
+  skos:broader :dipHarmfulCopingStrategiesCategory .
+
+:dipReducingExpendituresTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Reducing expenditures" ;
+  skos:broader :dipHarmfulCopingStrategiesCategory .
+
+:dipReducingMealFrequencyTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Reducing frequency of meals" ;
+  skos:broader :dipHarmfulCopingStrategiesCategory .
+
+:dipReducingMealQuantityTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Reducing quantity of food per meal" ;
+  skos:broader :dipHarmfulCopingStrategiesCategory .
+
+:dipReducingMealQualityTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Reducing quality of food per meal" ;
+  skos:broader :dipHarmfulCopingStrategiesCategory .
+
+:dipSendingChildrenToWorkTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Sending children to work" ;
+  skos:broader :dipHarmfulCopingStrategiesCategory .
+
+:dipChildSchoolWithdrawalTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Withdrawal of children from schools" ;
+  skos:broader :dipHarmfulCopingStrategiesCategory .
+
+:dipFamilyBeggingTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Sent family members to beg" ;
+  skos:broader :dipHarmfulCopingStrategiesCategory .
+
+:dipDegradingJobsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Socially degrading, exploitative, high risk or illegal temporary jobs" ;
+  skos:broader :dipHarmfulCopingStrategiesCategory .
+
+# OA9 Sub-Categories
+:dipSettlementsCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Settlements" ;
+  skos:broader :oa9SustainableHousingSettlements .
+
+:dipSettlementManagementTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Settlement/Camp Management" ;
+  skos:broader :dipSettlementsCategory ;
+  skos:definition "Oversight and coordination of services, community governance, and monitoring." .
+
+:dipSettlementSafetyTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Safety and security" ;
+  skos:broader :dipSettlementsCategory .
+
+:dipSettlementInfrastructureTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Basic infrastructure" ;
+  skos:broader :dipSettlementsCategory .
+
+:dipHousingAccommodationCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Housing & Accomodation" ;
+  skos:broader :oa9SustainableHousingSettlements .
+
+:dipHousingMarketTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Housing market/Accommodation options" ;
+  skos:broader :dipHousingAccommodationCategory .
+
+:dipHousingInfrastructureTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Basic infrastructure" ;
+  skos:broader :dipHousingAccommodationCategory .
+
+:dipHousingSafetyDwellingTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Safety of dwelling" ;
+  skos:broader :dipHousingAccommodationCategory ;
+  skos:definition "Structural stability, appropriate construction techniques, and extreme weather resilience." .
+
+:dipHousingSafetyInhabitantsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Safety of inhabitants" ;
+  skos:broader :dipHousingAccommodationCategory ;
+  skos:definition "The safety of residents due to localized tensions, location, or lack of privacy." .
+
+:dipHousingDamageDestructionTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Damage or destruction" ;
+  skos:broader :dipHousingAccommodationCategory .
+
+:dipHousingOvercrowdingTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Overcrowding" ;
+  skos:broader :dipHousingAccommodationCategory .
+
+:dipHLP_Category a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "HLP" ;
+  skos:broader :oa9SustainableHousingSettlements ;
+  skos:definition "Housing, Land, and Property rights and tenure protection." .
+
+:dipSecurityTenureTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Security of tenure" ;
+  skos:broader :dipHLP_Category ;
+  skos:definition "Guarantees providing legal protection against arbitrary evictions, harassment, or threats." .
+
+:dipForcibleEvictionTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Forcible evition" ;
+  skos:broader :dipHLP_Category ;
+  skos:definition "Permanent or temporary removal of persons against their will without legal safeguards." .
+
+:dipPropertyRestitutionTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Property Restitution/Compensation" ;
+  skos:broader :dipHLP_Category ;
+  skos:definition "The restoration of housing, land, and property arbitrarily deprived or compensation." .
+
+:dipEnergyCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Energy" ;
+  skos:broader :oa9SustainableHousingSettlements .
+
+:dipEnergyCookingLightingTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Cooking and lighting" ;
+  skos:broader :dipEnergyCategory .
+
+:dipEnergyElectricityTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Electricity" ;
+  skos:broader :dipEnergyCategory ;
+  skos:definition "Refers to electricity supply systems powering household or communal systems." .
+
+# OA10 Sub-Categories
+:dipHealthCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Health" ;
+  skos:broader :oa10HealthyLife .
+
+:dipPrimaryHealthTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Primary Health" ;
+  skos:broader :dipHealthCategory ;
+  skos:definition "The first level of contact with primary care doctors or basic health units." .
+
+:dipSecondaryHealthTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Secondary Health" ;
+  skos:broader :dipHealthCategory ;
+  skos:definition "Intermediate care by specialized personnel at district hospital levels." .
+
+:dipTertiaryHealthTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Tertiary Health" ;
+  skos:broader :dipHealthCategory ;
+  skos:definition "Highly specialized tertiary referral care with complex technical equipment." .
+
+:dipMentalHealthTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Mental Health" ;
+  skos:broader :dipHealthCategory ;
+  skos:definition "Integrates clinical mental health and psychosocial support (MHPSS)." .
+
+:dipReproductiveHealthTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Sexual and Reproductive Health" ;
+  skos:broader :dipHealthCategory ;
+  skos:definition "Services supporting physical and social well-being in reproductive matters." .
+
+:dipHIVAIDS_TB_Term a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "HIV/AIDS and TB" ;
+  skos:broader :dipHealthCategory ;
+  skos:definition "Initiation and follow-up treatments for HIV and Tuberculosis." .
+
+:dipVaccinationTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Vaccination/Immunization" ;
+  skos:broader :dipHealthCategory ;
+  skos:definition "Child immunization protection programs." .
+
+:dipNCD_Term a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Non Communicable Diseases" ;
+  skos:broader :dipHealthCategory ;
+  skos:definition "Care for lifestyle-related diseases (hypertension, cancer, diabetes)." .
+
+:dipHealthInsuranceTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Health Insurance" ;
+  skos:broader :dipHealthCategory ;
+  skos:definition "Financing systems for secondary or tertiary medical expenses." .
+
+:dipDisabilityAdaptiveTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Disability/Adaptive devices" ;
+  skos:broader :dipHealthCategory ;
+  skos:definition "Adaptive devices designed to optimize functioning." .
+
+:dipMenstrualHygieneTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Menstrual Hygiene Products" ;
+  skos:broader :dipHealthCategory ;
+  skos:definition "Secures appropriate menstrual materials and washing/disposal facilities." .
+
+:dipNutritionCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Nutrition" ;
+  skos:broader :oa10HealthyLife .
+
+:dipNutritionHealthyDietsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Healthy diets" ;
+  skos:broader :dipNutritionCategory ;
+  skos:definition "Diversified, balanced, and healthy diets." .
+
+:dipNutritionFeedingPracticesTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Child feeding practices" ;
+  skos:broader :dipNutritionCategory ;
+  skos:definition "Infant and young child breast feeding and complementary feeding support." .
+
+:dipNutritionSupportTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Nutrition support" ;
+  skos:broader :dipNutritionCategory .
+
+:dipNutritionMalnutritionTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Malnutrition" ;
+  skos:broader :dipNutritionCategory ;
+  skos:definition "Poor nutrition resulting in wasting, growth faltering, or obesity." .
+
+:dipEducationProgrammesCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Education Programmes" ;
+  skos:broader :oa10HealthyLife .
+
+:dipEducationLevelTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Education level" ;
+  skos:broader :dipEducationProgrammesCategory .
+
+:dipEducationModalityTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Education modality" ;
+  skos:broader :dipEducationProgrammesCategory .
+
+:dipEducationGovernanceCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Governance" ;
+  skos:broader :oa10HealthyLife .
+
+:dipEducationLearningCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Learning" ;
+  skos:broader :oa10HealthyLife .
+
+# OA12 Sub-Categories
+:dipWaterCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Water" ;
+  skos:broader :oa12WASH ;
+  skos:definition "Access to drinking water." .
+
+:dipSanitationCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Sanitation" ;
+  skos:broader :oa12WASH ;
+  skos:definition "Waste management, sewage, and latrine infrastructures." .
+
+:dipHygieneCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Hygiene" ;
+  skos:broader :oa12WASH ;
+  skos:definition "Toilets, hand-washing, and personal hygiene facilities." .
+
+# OA13 Sub-Categories
+:dipAgricultureCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Agriculture" ;
+  skos:broader :oa13LivelihoodsEconomicInclusion .
+
+:dipAgriLandTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Land for agriculture" ;
+  skos:broader :dipAgricultureCategory .
+
+:dipAgriWaterTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Water sources for irrigation" ;
+  skos:broader :dipAgricultureCategory .
+
+:dipAgriEnergyTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Energy for agriculture" ;
+  skos:broader :dipAgricultureCategory .
+
+:dipAgriInputsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Inputs to agriculture (seeds etc.)" ;
+  skos:broader :dipAgricultureCategory .
+
+:dipSelfEmploymentCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Self-employment" ;
+  skos:broader :oa13LivelihoodsEconomicInclusion ;
+  skos:definition "Jobs where remuneration is directly dependent on derived profits." .
+
+:dipSelfEmpMarketplaceTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Marketplace" ;
+  skos:broader :dipSelfEmploymentCategory ;
+  skos:definition "Structures in which buyers and sellers exchange goods, labor, or services." .
+
+:dipSelfEmpDigitalWorkTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Digital work" ;
+  skos:broader :dipSelfEmploymentCategory ;
+  skos:definition "Online, remote, freelancing, or e-commerce work on digital platforms." .
+
+:dipSelfEmpFairIncomeTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Fair income" ;
+  skos:broader :dipSelfEmploymentCategory .
+
+:dipWageEmploymentCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Wage-employment" ;
+  skos:broader :oa13LivelihoodsEconomicInclusion ;
+  skos:definition "Work for public or private employers in return for salary, commission, or wages." .
+
+:dipWageEmpLabourMarketTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Labour market" ;
+  skos:broader :dipWageEmploymentCategory .
+
+:dipWageEmpDigitalWorkTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Digital work" ;
+  skos:broader :dipWageEmploymentCategory .
+
+:dipWageEmpFairIncomeTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Fair income" ;
+  skos:broader :dipWageEmploymentCategory .
+
+:dipSkillsQualificationsCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Skills and qualifications" ;
+  skos:broader :oa13LivelihoodsEconomicInclusion .
+
+:dipInDemandSkillsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "In demand skills for labor market" ;
+  skos:broader :dipSkillsQualificationsCategory ;
+  skos:definition "Skills demanded on local markets for wage or self-employment." .
+
+:dipSkillsRecognitionTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Recognition of previous skills and qualifications" ;
+  skos:broader :dipSkillsQualificationsCategory ;
+  skos:definition "The validation and recognition of previous diplomas and skills." .
+
+:dipSkillsDevelopmentTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Skills development" ;
+  skos:broader :dipSkillsQualificationsCategory ;
+  skos:definition "TVET, training, and capacity-strengthening interventions." .
+
+:dipFinancialServicesCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Financial Products and Services" ;
+  skos:broader :oa13LivelihoodsEconomicInclusion .
+
+:dipFinancialAccountTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Financial account" ;
+  skos:broader :dipFinancialServicesCategory ;
+  skos:definition "Opening accounts with bank or mobile money service providers." .
+
+:dipFinancialCreditTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Credit" ;
+  skos:broader :dipFinancialServicesCategory ;
+  skos:definition "Obtaining credit from formal banks or microfinance institutions." .
+
+:dipFinancialRemittancesTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Transborder payments/remittances" ;
+  skos:broader :dipFinancialServicesCategory ;
+  skos:definition "Possibility to proceed to transborder payments or remittances." .
+
+:dipInsuranceProductsCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Insurance products" ;
+  skos:broader :oa13LivelihoodsEconomicInclusion .
+
+:dipFinancialInsuranceTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Financial insurance products" ;
+  skos:broader :dipInsuranceProductsCategory ;
+  skos:definition "Standard insurance products from financial service providers." .
+
+:dipOtherInsuranceTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Other insurance products" ;
+  skos:broader :dipInsuranceProductsCategory ;
+  skos:definition "Agriculture, drought, asset, or accident related insurances." .
+
+:dipWorkSafetyCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Work Safety" ;
+  skos:broader :oa13LivelihoodsEconomicInclusion .
+
+:dipWorkAccessSafetyTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Safety and security in accessing work location" ;
+  skos:broader :dipWorkSafetyCategory .
+
+:dipWorkSafetyAtWorkTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Safety and security at work" ;
+  skos:broader :dipWorkSafetyCategory .
+
+:dipDignifiedWorkConditionsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Dignified work conditions" ;
+  skos:broader :dipWorkSafetyCategory ;
+  skos:definition "Access to hygiene facilities, water, and standard labor rights." .
+
+# OA14 Sub-Categories
+:dipReturnCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Return" ;
+  skos:broader :oa14ReturnReintegration ;
+  skos:definition "Repatriation activities, spontaneous returns, or forced returns." .
+
+:dipReturnAssistedTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Assisted" ;
+  skos:broader :dipReturnCategory ;
+  skos:definition "Returns supported by organized programs under the auspices of UNHCR." .
+
+:dipReturnSpontaneousTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Spontaenous" ;
+  skos:broader :dipReturnCategory ;
+  skos:definition "Returns occurring at the refugees' or IDPs' own initiative and means." .
+
+:dipReturnForcedTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Forced return" ;
+  skos:broader :dipReturnCategory ;
+  skos:definition "The forced return of foreign nationals against their will." .
+
+:dipReintegrationCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Reintegration" ;
+  skos:broader :oa14ReturnReintegration ;
+  skos:definition "Enabling returnees to regain physical, social, legal, and material security." .
+
+:dipReintegrationSupportTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Support package" ;
+  skos:broader :dipReintegrationCategory .
+
+:dipReintegrationProcessTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Return process" ;
+  skos:broader :dipReintegrationCategory .
+
+:dipReintegrationInfoOriginTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Information in area of origin" ;
+  skos:broader :dipReintegrationCategory .
+
+:dipReintegrationSafetyOriginTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Safety in area of origin" ;
+  skos:broader :dipReintegrationCategory .
+
+:dipReintegrationSafetyDepartureTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Safety in area of departure" ;
+  skos:broader :dipReintegrationCategory .
+
+# OA15 Sub-Categories
+:dipResettlementCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Resettlement" ;
+  skos:broader :oa15ResettlementComplementaryPathways ;
+  skos:definition "The selection and transfer of refugees to a third State with permanent residence." .
+
+:dipResettlementProcessTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Resettlement process" ;
+  skos:broader :dipResettlementCategory .
+
+:dipResettlementStatusUpdatesTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Status updates/ feedback" ;
+  skos:broader :dipResettlementCategory .
+
+:dipResettlementResettlementCountryTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Country of resettlement" ;
+  skos:broader :dipResettlementCategory .
+
+:dipResettlementDepartureProceduresTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Departure procedures" ;
+  skos:broader :dipResettlementCategory .
+
+:dipResettlementFamilyUnityTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Family unity issues" ;
+  skos:broader :dipResettlementCategory .
+
+:dipResettlementFraudTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Fraud by refugees" ;
+  skos:broader :dipResettlementCategory .
+
+:dipResettlementExploitationTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Exploitation scheme" ;
+  skos:broader :dipResettlementCategory .
+
+:dipComplementaryPathwaysCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Complementary pathways" ;
+  skos:broader :oa15ResettlementComplementaryPathways .
+
+:dipCompPathwaysOptionsTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Complementary pathway options" ;
+  skos:broader :dipComplementaryPathwaysCategory .
+
+:dipCompPathwaysProcessTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Complementary pathway process" ;
+  skos:broader :dipComplementaryPathwaysCategory .
+
+:dipCompPathwaysStatusUpdatesTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Status updates/ feedback" ;
+  skos:broader :dipComplementaryPathwaysCategory .
+
+:dipCompPathwaysFamilyUnityTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Family unity issues" ;
+  skos:broader :dipComplementaryPathwaysCategory .
+
+:dipCompPathwaysFraudTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Fraud by refugees" ;
+  skos:broader :dipComplementaryPathwaysCategory .
+
+:dipCompPathwaysExploitationTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Exploitation Scheme" ;
+  skos:broader :dipComplementaryPathwaysCategory .
+
+:dipFamilyReunificationCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Family reunification" ;
+  skos:broader :oa15ResettlementComplementaryPathways ;
+  skos:definition "Legal avenues allowing refugees to access their right to family unity." .
+
+:dipFamReunTracingTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Family tracing" ;
+  skos:broader :dipFamilyReunificationCategory ;
+  skos:definition "Efforts to ascertain the whereabouts of separated family members." .
+
+:dipFamReunProcessTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Family reunification process" ;
+  skos:broader :dipFamilyReunificationCategory .
+
+:dipFamReunStatusUpdatesTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Status updates/ feedback" ;
+  skos:broader :dipFamilyReunificationCategory .
+
+:dipFamReunFraudTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Fraud by refugees" ;
+  skos:broader :dipFamilyReunificationCategory .
+
+:dipFamReunExploitationTerm a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Exploitation scheme" ;
+  skos:broader :dipFamilyReunificationCategory .
+
+# OA16 Sub-Categories
+:dipNaturalizationCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Naturalization" ;
+  skos:broader :oa16LocalIntegration ;
+  skos:definition "Procedure whereby non-nationals acquire the host state nationality." .
+
+:dipPermanentResidencyCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Permanent residency" ;
+  skos:broader :oa16LocalIntegration ;
+  skos:definition "Stable, factual, and long-term habitual residence permissions." .
+
+:dipSocialProtectionCategory a skos:Concept ;
+  skos:inScheme :DIPTaxonomyScheme ;
+  skos:prefLabel "Social Protection" ;
+  skos:broader :oa16LocalIntegration ;
+  skos:definition "State-led policies protecting vulnerable groups throughout their life-cycle." .
+
+
+# ============================================================================
+# O.  v0.4.1 AGE, GENDER, AND DIVERSITY (AGD) VULNERABILITY SCHEMAS
+# ============================================================================
+
+# --- O.1  AGD Vulnerability Subclasses ---
+
+:LGBTIQProfile a owl:Class ;
+  rdfs:subClassOf :VulnerabilityProfile ;
+  rdfs:label   "LGBTIQ+ Profile" ;
+  rdfs:comment "Caseload profile tracking individuals with diverse sexual orientations, gender identities, expressions, or sex characteristics." .
+
+:DisabilityProfile a owl:Class ;
+  rdfs:subClassOf :VulnerabilityProfile ;
+  rdfs:label   "Disability Profile" ;
+  rdfs:comment "Caseload profile tracking persons with long-term physical, mental, intellectual, or sensory impairments." .
+
+:MinorityIndigenousProfile a owl:Class ;
+  rdfs:subClassOf :VulnerabilityProfile ;
+  rdfs:label   "Minority and Indigenous Profile" ;
+  rdfs:comment "Caseload profile tracking members of non-dominant ethnic, religious, linguistic, or ancestral groups." .
+
+
+# ============================================================================
+# P.  v0.4.1 OWL 2 PAIRWISE DISJOINTNESS AXIOMS (CONSISTENCY CHECKING)
+# ============================================================================
+
+[] a owl:AllDisjointClasses ;
+  owl:members (
+    :GeographicEntity
+    :Event
+    :Situation
+    :PopulationGroup
+    :ProgrammaticUnit
+    :Organisation
+    :Person
+    :Role
+    :Position
+    :DocumentaryArtifact
+    :Claim
+    :CanonicalFact
+    :ExtractionRun
+    :ReviewTask
+    :HumanRightsCategory
+    :OperationalArea
+  ) .
 
 #########################
 ########## END ##########

@@ -22,11 +22,10 @@ interface Probe {
 }
 
 interface SystemInfo {
-  platform: { name: string; api_prefix: string; vector_dimensions: number; storage_provider: string };
+  platform: { name: string; api_prefix: string; vector_dimensions: number };
   database: { name?: string; version?: string; error?: string };
   models: { reasoning: Probe; embeddings: Probe };
   instances: Array<{ id: string; slug: string; status: string; database_name: string | null; mcp_port: number | null }>;
-  legacy_counts: Record<string, number>;
 }
 
 function ProbeRow({ label, probe, note }: { label: string; probe: Probe; note: string }) {
@@ -123,10 +122,6 @@ export default function SystemPage() {
                 <dd style={{ margin: 0 }}>{info.platform.vector_dimensions}</dd>
               </div>
               <div>
-                <dt className="ds-field__hint">Storage provider</dt>
-                <dd style={{ margin: 0 }}>{info.platform.storage_provider}</dd>
-              </div>
-              <div>
                 <dt className="ds-field__hint">API prefix</dt>
                 <dd style={{ margin: 0 }}><code>{info.platform.api_prefix}</code></dd>
               </div>
@@ -185,21 +180,6 @@ export default function SystemPage() {
             )}
           </section>
 
-          <section className="ds-card">
-            <div className="ds-card__header">
-              <h2 className="ds-card__title">Residual pre-instance tables</h2>
-              <p className="ds-card__description">
-                Row counts in the platform tables left from the retired single-tenant pipeline. No screen
-                reads them any more; they are shown only so an operator can confirm what remains before
-                dropping them.
-              </p>
-            </div>
-            <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap" }}>
-              {Object.entries(info.legacy_counts).map(([table, count]) => (
-                <span key={table} className="ds-badge">{table}: {count}</span>
-              ))}
-            </div>
-          </section>
         </>
       )}
     </div>

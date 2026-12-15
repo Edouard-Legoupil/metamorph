@@ -123,15 +123,24 @@ a starting vocabulary:
 
 - **Core starter ontology** (default) — 24 general classes with generated card
   templates. Right for almost any corpus.
+- **Blank knowledge base** — no ontology and no card templates. Start from
+  nothing, then upload a `.ttl` or add types in the Ontology panel. A blank
+  instance extracts nothing until an ontology exists, and the UI states that
+  before creating it.
+- **Upload my own ontology (.ttl)** — a Turtle file you provide. It is validated
+  before the instance is created (class declarations, relationship targets,
+  duplicate names and syntax); an invalid file is shown with its errors and is
+  not imported partially. Card templates are not generated automatically; the
+  dialog offers an optional checkbox (off by default) to generate a default
+  template for each card-worthy type, and you can create templates later in Card
+  templates — including with the guided AI assistant that drafts a template from
+  a brief and shows its reasoning.
 - **Full demonstration** — the UNHCR preset plus sample sites, documents, graph
   and cards.
 
 (The UNHCR ontology is still available through the API — `ontology_preset:
-"unhcr"` — and in the ontology workspace as *Use UNHCR ontology*, but it is no
-longer offered as a starting point in this screen.)
-
-An empty ontology is not an option: with no declared types extraction produces
-nothing, so a "blank slate" was really a broken start.
+"unhcr"` — and in the ontology workspace as *Use UNHCR ontology*, but it is not
+one of the radio options in this screen.)
 
 **From the API.**
 
@@ -142,10 +151,15 @@ export KEY=<your MCP_API_KEY>
 curl -s -X POST -H "X-API-Key: $KEY" \
   http://127.0.0.1:8000/api/v1/kb/instances/seed-demo | head -40
 
-# Or an empty one
+# Or a blank one (no ontology, no templates)
 curl -s -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
-  -d '{"name":"My knowledge base","description":"First try"}' \
+  -d '{"name":"My knowledge base","description":"First try","ontology_preset":"empty"}' \
   http://127.0.0.1:8000/api/v1/kb/instances
+
+# Or validate a Turtle ontology before creating an instance with it
+curl -s -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d "$(python -c 'import json; print(json.dumps({"ttl": open("my-ontology.ttl").read()}))')" \
+  http://127.0.0.1:8000/api/v1/kb/ontology/validate
 ```
 
 Each instance gets its own database (`kb_<slug>`) and its own MCP server on a
@@ -299,7 +313,7 @@ npm run typecheck && npm run test:unit && npm run build
 
 # MCP contract tests
 cd mcp
-python -m pytest kb/tests wiki/tests
+python -m pytest kb/tests
 ```
 
 A PostgreSQL `DATABASE_URL` is optional for the backend suite: when set, the
@@ -340,7 +354,7 @@ npm run dev      # http://localhost:3000, proxying /api and /mcp to :8000
 | `backend/app/services/net_guard.py` | Outbound SSRF guard |
 | `backend/app/db/migrations.py` | The migration list |
 | `frontend/src/pages/kb/` | The workspace and its panels |
-| `mcp/kb/`, `mcp/wiki/` | The two MCP servers |
+| `mcp/kb/` | The knowledge-base MCP server |
 | `deploy/` | systemd units for the MCP servers |
 
 ---

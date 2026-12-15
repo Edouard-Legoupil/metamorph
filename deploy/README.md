@@ -20,9 +20,6 @@ timeout — low enough to kill a large upload mid-transfer — stayed invisible.
 quadlet **overrides the image's `CMD`**, so the timeout must be changed here as
 well as in `backend/Dockerfile`.
 
-The wiki MCP unit (`metamorph-wiki-mcp.service`) is a single instance and lives
-with the rest of the stack's units; it is not templated because there is only one.
-
 ### The queue units, and why two of them
 
 `metamorph-redis` is the broker. The two workers split by the resource they

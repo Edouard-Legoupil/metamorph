@@ -106,53 +106,80 @@ def find_entities(term: str, limit: int = 20) -> List[Dict[str, Any]]:
 
 
 def related_entities(entity_id: str, depth: int = 2) -> Dict[str, Any]:
-    """Breadth-first traversal, bounded in depth and breadth."""
+    """Graph neighbourhood via one recursive CTE, bounded with truncation shown.
+
+    The previous breadth-first implementation issued one query per hop with an
+    unconditional ``LIMIT 200``. On this graph (edges skewed over a few hub
+    subjects) that silently truncated the neighbourhood. A recursive CTE walks
+    the reachable set in the database and returns the same edges plus
+    ``truncated`` so a caller can tell a complete neighbourhood from a cut one.
+    """
     depth = max(1, min(int(depth), 3))
+    limit = 200
     with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute("SELECT * FROM kb_entities WHERE id = %s", (entity_id,))
         root = cur.fetchone()
         if not root:
-            return {"entity": None, "neighbours": [], "edges": []}
+            return {"entity": None, "neighbours": [], "edges": [], "truncated": False}
 
-        visited = {entity_id}
-        frontier = [entity_id]
-        nodes: List[Dict[str, Any]] = []
-        edges: List[Dict[str, Any]] = []
-        for _ in range(depth):
-            if not frontier:
-                break
-            cur.execute(
-                """
+        cur.execute(
+            """
+            WITH RECURSIVE reachable(node_id, depth) AS (
+                SELECT %s::varchar, 0
+                UNION
+                SELECT n.next_id, r.depth + 1
+                FROM reachable r
+                JOIN kb_relationships rel
+                  ON (rel.subject_id = r.node_id OR rel.object_id = r.node_id)
+                 AND rel.status <> 'rejected'
+                CROSS JOIN LATERAL (
+                    SELECT CASE WHEN rel.subject_id = r.node_id
+                                THEN rel.object_id ELSE rel.subject_id END AS next_id
+                ) n
+                WHERE r.depth < %s
+            ),
+            edge_rows AS (
                 SELECT r.id, r.subject_id, r.predicate, r.object_id, r.provenance,
                        s.name AS subject_name, s.entity_type AS subject_type,
                        o.name AS object_name, o.entity_type AS object_type
                 FROM kb_relationships r
                 JOIN kb_entities s ON s.id = r.subject_id
                 JOIN kb_entities o ON o.id = r.object_id
-                WHERE r.subject_id = ANY(%s) OR r.object_id = ANY(%s)
-                LIMIT 200
-                """,
-                (frontier, frontier),
+                WHERE r.subject_id IN (SELECT node_id FROM reachable)
+                  AND r.object_id IN (SELECT node_id FROM reachable)
+                  AND r.status <> 'rejected'
+                ORDER BY r.id
+                LIMIT %s
+            ),
+            node_rows AS (
+                SELECT e.id, e.name, e.entity_type
+                FROM reachable r
+                JOIN kb_entities e ON e.id = r.node_id
+                WHERE r.node_id <> %s
+                ORDER BY r.depth, e.id
+                LIMIT %s
             )
-            rows = _rows(cur)
-            next_frontier: List[str] = []
-            for row in rows:
-                edges.append(row)
-                for side in ("subject", "object"):
-                    node_id = row[f"{side}_id"]
-                    if node_id in visited:
-                        continue
-                    visited.add(node_id)
-                    next_frontier.append(node_id)
-                    nodes.append(
-                        {
-                            "id": node_id,
-                            "name": row[f"{side}_name"],
-                            "entity_type": row[f"{side}_type"],
-                        }
-                    )
-            frontier = next_frontier
-        return {"entity": dict(root), "neighbours": nodes, "edges": edges}
+            SELECT
+                COALESCE((SELECT json_agg(edge_rows) FROM edge_rows), '[]'::json) AS edges,
+                COALESCE((SELECT json_agg(node_rows) FROM node_rows), '[]'::json) AS neighbours,
+                (SELECT count(*) FROM edge_rows) AS edge_count,
+                (SELECT count(*) FROM node_rows) AS node_count
+            """,
+            (entity_id, depth, limit + 1, entity_id, limit + 1),
+        )
+        payload = cur.fetchone() or {}
+        edges = payload.get("edges") or []
+        neighbours = payload.get("neighbours") or []
+        truncated = len(edges) > limit or len(neighbours) > limit
+        edges = list(edges)[:limit]
+        neighbours = list(neighbours)[:limit]
+        return {
+            "entity": dict(root),
+            "neighbours": neighbours,
+            "edges": edges,
+            "truncated": truncated,
+            "limits": {"depth": depth, "edges": limit, "nodes": limit},
+        }
 
 
 def registry_status() -> Dict[str, Any]:
@@ -197,7 +224,10 @@ def ontology_summary() -> Dict[str, Any]:
         version = cur.fetchone()
         cur.execute("SELECT entity_type, count(*) AS n FROM kb_entities GROUP BY entity_type")
         population = {row["entity_type"]: row["n"] for row in _rows(cur)}
-        cur.execute("SELECT predicate, count(*) AS n FROM kb_relationships GROUP BY predicate")
+        cur.execute(
+            "SELECT predicate, count(*) AS n FROM kb_relationships "
+            "WHERE status <> 'rejected' GROUP BY predicate"
+        )
         relationships = {row["predicate"]: row["n"] for row in _rows(cur)}
         cur.execute(
             "SELECT kind, label, occurrences FROM kb_unmapped_signals WHERE resolved = false ORDER BY occurrences DESC LIMIT 50"
@@ -258,18 +288,43 @@ def lexical_search(term: str, limit: int = 10) -> Dict[str, List[Dict[str, Any]]
 
 def semantic_search(embedding: List[float], limit: int = 10) -> List[Dict[str, Any]]:
     literal = "[" + ",".join(repr(float(v)) for v in embedding) + "]"
+    dims = int(os.getenv("VECTOR_DIMENSIONS", "1024"))
+    ef_search = max(1, int(os.getenv("KB_VECTOR_EF_SEARCH", "100")))
     with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute(
-            """
-            SELECT document_id, metadata,
-                   1 - (embedding <=> CAST(%s AS vector)) AS similarity
-            FROM document_embeddings
-            ORDER BY similarity DESC
-            LIMIT %s
-            """,
-            (literal, limit),
-        )
-        return _rows(cur)
+        try:
+            cur.execute(f"SET LOCAL hnsw.ef_search = {ef_search}")
+            cur.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+        except Exception:
+            pass
+        try:
+            # ORDER BY the distance operator itself (not the similarity alias),
+            # and use the halfvec projection the HNSW index is built on.
+            cur.execute(
+                f"""
+                SELECT document_id, metadata,
+                       1 - (embedding::halfvec({dims}) <=> CAST(%s AS halfvec({dims}))) AS similarity
+                FROM document_embeddings
+                ORDER BY embedding::halfvec({dims}) <=> CAST(%s AS halfvec({dims}))
+                LIMIT %s
+                """,
+                (literal, literal, limit),
+            )
+            return _rows(cur)
+        except Exception:
+            # Pre-halfvec database or dimension mismatch: operator-ordered
+            # vector query still uses the index if present and stays correct.
+            conn.rollback()
+            cur.execute(
+                """
+                SELECT document_id, metadata,
+                       1 - (embedding <=> CAST(%s AS vector)) AS similarity
+                FROM document_embeddings
+                ORDER BY embedding <=> CAST(%s AS vector)
+                LIMIT %s
+                """,
+                (literal, literal, limit),
+            )
+            return _rows(cur)
 
 
 def embedding(text: str, base_url: Optional[str] = None, model: Optional[str] = None) -> List[float]:
@@ -348,10 +403,12 @@ def get_entity(entity_id: str) -> Optional[Dict[str, Any]]:
         cur.execute(
             """
             SELECT predicate, object_id AS other_id, 'outgoing' AS direction
-            FROM kb_relationships WHERE subject_id = %s
+            FROM kb_relationships
+            WHERE subject_id = %s AND status <> 'rejected'
             UNION ALL
             SELECT predicate, subject_id AS other_id, 'incoming' AS direction
-            FROM kb_relationships WHERE object_id = %s
+            FROM kb_relationships
+            WHERE object_id = %s AND status <> 'rejected'
             LIMIT 200
             """,
             (entity_id, entity_id),
@@ -415,7 +472,7 @@ def coverage() -> Dict[str, Any]:
         extraction = {(row["extraction_state"] or "pending"): row["n"] for row in _rows(cur)}
         cur.execute("SELECT count(*) AS n FROM kb_entities")
         entities = cur.fetchone()["n"]
-        cur.execute("SELECT count(*) AS n FROM kb_relationships")
+        cur.execute("SELECT count(*) AS n FROM kb_relationships WHERE status <> 'rejected'")
         relationships = cur.fetchone()["n"]
         cur.execute("SELECT count(*) AS n FROM kb_wiki_pages")
         cards = cur.fetchone()["n"]

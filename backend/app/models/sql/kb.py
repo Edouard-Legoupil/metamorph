@@ -6,17 +6,14 @@ second, isolated layer over the same PostgreSQL instance the rest of the
 application already uses: the same pgvector extension, the same embedding
 server, the same API process.
 
-Why new tables rather than widening the legacy ones
----------------------------------------------------
-The legacy registry (``websites`` / ``discovered_files``), the graph
-(``kg_entities`` / ``kg_relationships``), and the card store (``knowledge_cards``
-/ ``wiki_blocks``) are single-tenant: none of them carries an instance key, and
-the deduplication model is URL-first rather than content-hash-first. Adding a
-nullable ``instance_id`` to them would make every existing query silently wrong
-(rows with NULL would belong to no instance) and would not give the spec's
-"same content at a new URL is the same document" rule. So the builder owns
-``kb_*`` tables that are correct by construction, and the legacy tables keep
-serving the legacy pages.
+Why a dedicated schema
+----------------------
+The retired single-tenant registry, graph and card store carried no instance
+key and deduplicated by URL rather than content hash. Adding a nullable
+``instance_id`` to them would have made every existing query silently wrong and
+would not give the "same content at a new URL is the same document" rule. The
+knowledge-base builder therefore owns ``kb_*`` tables that are correct by
+construction.
 
 Isolation is enforced in the service layer, but the schema carries the keys and
 the unique constraints too, so a missing ``WHERE instance_id`` is a correctness
@@ -52,8 +49,7 @@ def new_id(prefix: str) -> str:
 # Dedicated metadata for the builder. Each KB instance owns a PostgreSQL database
 # that holds exactly these tables; the control database holds only ``kb_instances``.
 # Keeping a separate base is what lets ``KBBase.metadata.create_all(engine)``
-# provision one instance database without dragging in the legacy application
-# schema (users, websites, cards, kg_* ...).
+# provision one instance database without dragging in unrelated models.
 KBBase = declarative_base()
 
 
@@ -140,6 +136,45 @@ class KBOntologyVersion(KBBase):
             "created_by": self.created_by,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
+
+
+class KBOntologyTerm(KBBase):
+    """One ontology term (entity type, property, relationship, scheme) as a row.
+
+    The immutable ``kb_ontology_versions.document`` JSON is the source of truth
+    for an ontology version. This table is its queryable projection: the class
+    hierarchy (``parent`` and ``ancestors``), property definitions and
+    relationship declarations can be joined in SQL instead of walking JSON in
+    Python. It is rebuilt for a version whenever that version is published.
+
+    ``payload`` carries the term's definition (label, description, datatype,
+    domain/range, cardinality, concepts). ``ancestors`` is an ordered list from
+    direct parent to root, so a subclass check is a membership test and a
+    descendant query is a JSON containment test.
+    """
+
+    __tablename__ = "kb_ontology_terms"
+    __table_args__ = (
+        UniqueConstraint(
+            "instance_id", "ontology_version", "kind", "name",
+            name="uq_kb_ontology_term",
+        ),
+        Index("ix_kb_ontology_term_version", "instance_id", "ontology_version", "kind"),
+        Index("ix_kb_ontology_term_name", "instance_id", "name"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: new_id("kbot"))
+    instance_id = Column(
+        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False
+    )
+    ontology_version = Column(Integer, nullable=False)
+    kind = Column(String(30), nullable=False)  # entity_type | property | relationship | concept_scheme
+    name = Column(String(200), nullable=False)
+    label = Column(String(300), nullable=True)
+    parent = Column(String(120), nullable=True)
+    ancestors = Column(JSON, nullable=False, default=list)
+    payload = Column(JSON, nullable=False, default=dict)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
 class KBCardTemplate(KBBase):
@@ -349,20 +384,20 @@ class KBRegistryDocument(KBBase):
 
     id = Column(String(64), primary_key=True, default=lambda: new_id("kbd"))
     instance_id = Column(
-        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False, index=True
+        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False
     )
     site_id = Column(
         String(64), ForeignKey("kb_reference_sites.id", ondelete="SET NULL"), nullable=True
     )
     canonical_url = Column(String(1000), nullable=False)
-    content_hash = Column(String(64), nullable=False, index=True)
+    content_hash = Column(String(64), nullable=False)
     title = Column(String(500), nullable=False)
     content_type = Column(String(80), nullable=False, default="text/html")
     snippet = Column(Text, nullable=True)
     publication_date = Column(DateTime(timezone=True), nullable=True)
 
     # candidate | validated | rejected | ingested | stale | failed
-    status = Column(String(20), nullable=False, default="candidate", index=True)
+    status = Column(String(20), nullable=False, default="candidate")
     version = Column(Integer, nullable=False, default=1)
 
     discovered_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -379,6 +414,10 @@ class KBRegistryDocument(KBBase):
     extraction_state = Column(String(20), nullable=False, default="pending")
     extraction_version = Column(Integer, nullable=False, default=0)
     extraction_error = Column(Text, nullable=True)
+    # Per-document overrides of the extraction parameters (mode, budgets,
+    # chunk counts). Sparse: only the overridden keys are stored; everything
+    # else follows the deployment default in settings.
+    extraction_params = Column(JSON, nullable=False, default=dict)
 
     def as_dict(self, include_content: bool = False) -> dict:
         data = {
@@ -403,6 +442,7 @@ class KBRegistryDocument(KBBase):
             "extraction_state": self.extraction_state,
             "extraction_version": self.extraction_version,
             "extraction_error": self.extraction_error,
+            "extraction_params": self.extraction_params or {},
         }
         if include_content:
             data["content_text"] = self.content_text
@@ -577,10 +617,10 @@ class KBEntity(KBBase):
 
     id = Column(String(64), primary_key=True, default=lambda: new_id("kbe"))
     instance_id = Column(
-        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False, index=True
+        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False
     )
-    entity_type = Column(String(120), nullable=False, index=True)
-    name = Column(String(500), nullable=False, index=True)
+    entity_type = Column(String(120), nullable=False)
+    name = Column(String(500), nullable=False)
     properties = Column(JSON, nullable=False, default=dict)
     provenance = Column(JSON, nullable=False, default=dict)
     confidence = Column(Float, nullable=True)
@@ -638,16 +678,15 @@ class KBEntityMention(KBBase):
 
     id = Column(String(64), primary_key=True, default=lambda: new_id("kbm"))
     instance_id = Column(
-        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False, index=True
+        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False
     )
     entity_id = Column(
-        String(64), ForeignKey("kb_entities.id", ondelete="CASCADE"), nullable=False, index=True
+        String(64), ForeignKey("kb_entities.id", ondelete="CASCADE"), nullable=False
     )
     document_id = Column(
         String(64),
         ForeignKey("kb_registry_documents.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     chunk_id = Column(String(64), nullable=True)
     occurrence = Column(Integer, nullable=False, default=1)
@@ -680,10 +719,10 @@ class KBRelationship(KBBase):
 
     id = Column(String(64), primary_key=True, default=lambda: new_id("kbr"))
     instance_id = Column(
-        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False, index=True
+        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False
     )
     subject_id = Column(
-        String(64), ForeignKey("kb_entities.id", ondelete="CASCADE"), nullable=False, index=True
+        String(64), ForeignKey("kb_entities.id", ondelete="CASCADE"), nullable=False
     )
     predicate = Column(String(120), nullable=False, index=True)
     object_id = Column(
@@ -710,6 +749,104 @@ class KBRelationship(KBBase):
         }
 
 
+class KBFact(KBBase):
+    """A normalised property fact: one row per (entity, property, value, source).
+
+    Facts used to live only inside ``KBEntity.properties`` as a JSON history
+    array. That was readable but not queryable: no index on value, property or
+    date, every new fact rewrote the whole blob, and contradiction detection had
+    to load and parse every entity in Python. This table is the indexed,
+    temporal representation; the JSON history on the entity remains the
+    materialised view the API and card generator read.
+
+    ``fact_date`` is the validity date as recorded (ISO date/month/year text, not
+    a coerced timestamp, because a model may only know a year). ``stale`` marks
+    a superseded value; ``orphaned`` marks a fact whose source document left the
+    corpus. A fact is unique per (entity, property, value, source document,
+    fact_date) so re-ingestion updates the row instead of duplicating it.
+    """
+
+    __tablename__ = "kb_facts"
+    __table_args__ = (
+        UniqueConstraint(
+            "entity_id", "property", "value_text", "source_document_id", "fact_date",
+            name="uq_kb_fact_source",
+        ),
+        Index("ix_kb_fact_entity_property", "entity_id", "property"),
+        Index("ix_kb_fact_property_value", "property", "value_text"),
+        Index("ix_kb_fact_document", "source_document_id"),
+        Index("ix_kb_fact_status", "stale", "orphaned"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: new_id("kbf"))
+    instance_id = Column(
+        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False
+    )
+    entity_id = Column(
+        String(64), ForeignKey("kb_entities.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    entity_type = Column(String(120), nullable=False, index=True)
+    property = Column(String(200), nullable=False)
+    value_text = Column(Text, nullable=False, default="")
+    value_numeric = Column(Float, nullable=True)
+    datatype = Column(String(40), nullable=False, default="string")
+    fact_date = Column(String(40), nullable=False, default="")
+    source_document_id = Column(String(64), nullable=False, default="")
+    source_title = Column(String(500), nullable=True)
+    source_url = Column(String(1000), nullable=True)
+    confidence = Column(Float, nullable=True)
+    stale = Column(Boolean, nullable=False, default=False)
+    orphaned = Column(Boolean, nullable=False, default=False)
+    # Curation outcome for a contradiction: "chosen" for the value the
+    # curator kept, "rejected" for the other value(s), NULL when the fact
+    # has not been arbitrated. The rejecting side stays in the table as
+    # auditable history, but scans and evidence readers ignore it.
+    arbitration = Column(String(20), nullable=True)
+    arbitration_suggestion_id = Column(String(64), nullable=True)
+    arbitrated_at = Column(DateTime(timezone=True), nullable=True)
+    arbitrated_by = Column(String(120), nullable=True)
+    # Evidence provenance from the model pass: the quoted source text the fact
+    # was verified against and how the verification went (verified, verified_fuzzy,
+    # missing, unchecked).
+    evidence_text = Column(Text, nullable=True)
+    evidence_status = Column(String(20), nullable=True)
+    evidence_method = Column(String(20), nullable=True)
+    evidence_chunk = Column(Integer, nullable=True)
+    valid_from = Column(String(40), nullable=True)
+    valid_until = Column(String(40), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+
+class KBLlmCache(KBBase):
+    """Chunk-level cache for model extraction responses.
+
+    The prompt (chunk text + ontology vocabulary + budgets) is hashed into an id.
+    Re-extracting a document after raising the chunk ceiling or the time budget
+    then reuses the answers for chunks already read instead of paying for them
+    again; a changed ontology or model changes the prompt and therefore misses
+    the cache. Rows are instance-scoped and can be pruned at any time.
+    """
+
+    __tablename__ = "kb_llm_cache"
+    __table_args__ = (
+        Index("ix_kb_llm_cache_instance_id", "instance_id"),
+    )
+    id = Column(String(64), primary_key=True)
+    instance_id = Column(String(64), nullable=False)
+    model = Column(String(120), nullable=True)
+    response = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "instance_id": self.instance_id,
+            "model": self.model,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
 class KBChunk(KBBase):
     """A chunk of an ingested document.
 
@@ -722,24 +859,25 @@ class KBChunk(KBBase):
     __tablename__ = "kb_chunks"
     __table_args__ = (
         UniqueConstraint("document_id", "chunk_index", name="uq_kb_chunk_index"),
+        Index("ix_kb_chunks_document_id", "document_id"),
+        Index("ix_kb_chunks_section_type", "instance_id", "section_type"),
     )
 
     id = Column(String(64), primary_key=True, default=lambda: new_id("kbc"))
     instance_id = Column(
-        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False, index=True
+        String(64), ForeignKey("kb_instances.id", ondelete="CASCADE"), nullable=False
     )
     document_id = Column(
         String(64),
         ForeignKey("kb_registry_documents.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     chunk_index = Column(Integer, nullable=False)
     content = Column(Text, nullable=False)
     # Document-section label (findings, methodology, …), assigned by
     # services/kb/section_typing.py. "other" until typing runs, so the column is
     # never NULL and a filter can always match it.
-    section_type = Column(String(40), nullable=False, default="other", index=True)
+    section_type = Column(String(40), nullable=False, default="other")
     section_type_source = Column(String(20), nullable=False, default="default")
     embedding_ref = Column(String(255), nullable=True)
     embedding_status = Column(String(20), nullable=False, default="pending")
@@ -824,6 +962,12 @@ class KBWikiPage(KBBase):
     entity_id = Column(
         String(64), ForeignKey("kb_entities.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    # The primary graph node stays in ``entity_id``. A card may be built on
+    # more than one node — a Country card supported by its settlements and
+    # operations — and those additional node ids live here. Section-level links
+    # (which node and which property feeds each section) are stored on the
+    # section itself under ``links``.
+    linked_entity_ids = Column(JSON, nullable=False, default=list)
     template_id = Column(String(64), nullable=True)
     card_code = Column(String(40), nullable=True)
     entity_type = Column(String(120), nullable=False, index=True)
@@ -853,6 +997,7 @@ class KBWikiPage(KBBase):
             "id": self.id,
             "instance_id": self.instance_id,
             "entity_id": self.entity_id,
+            "linked_entity_ids": list(self.linked_entity_ids or []),
             "template_id": self.template_id,
             "card_code": self.card_code,
             "entity_type": self.entity_type,

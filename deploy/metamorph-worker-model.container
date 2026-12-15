@@ -30,11 +30,10 @@ Image=localhost/metamorph-backend:latest
 ContainerName=metamorph-worker-model
 Network=host
 EnvironmentFile=/home/edouard/parcimonie/metamorph/.env
-# Same bind mounts as the API: a worker reads the registry, writes originals and
-# sessions, and must see the staging directory the API wrote an upload into.
+# Same bind mounts as the API: writes originals and sessions, and must see the
+# staging directory the API wrote an upload into.
 Volume=/home/edouard/parcimonie/metamorph/originals:/app/originals:Z
 Volume=/home/edouard/parcimonie/metamorph/uploads:/app/uploads:Z
-Volume=/home/edouard/parcimonie/metamorph/registry:/app/registry:ro,Z
 Volume=/home/edouard/parcimonie/metamorph/instances:/app/instances:Z
 Volume=/home/edouard/parcimonie/metamorph/upload-staging:/app/upload-staging:z
 Exec=celery -A app.worker.celery_app:celery_app worker --loglevel=INFO --queues=kb-model --concurrency=1 --pool=threads --prefetch-multiplier=1 --hostname=kb-model

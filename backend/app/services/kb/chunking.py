@@ -20,14 +20,25 @@ ingest can be compared against a previous one.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+from app.core import runtime_settings
+
 log = logging.getLogger(__name__)
 
-DEFAULT_MAX_TOKENS = 450
+DEFAULT_MAX_TOKENS = int(os.getenv("KB_CHUNK_MAX_TOKENS", "450"))
 DEFAULT_MIN_TOKENS = 50
+
+
+def _refresh_settings() -> None:
+    global DEFAULT_MAX_TOKENS
+    DEFAULT_MAX_TOKENS = runtime_settings.get_int("KB_CHUNK_MAX_TOKENS", 450)
+
+
+runtime_settings.register(_refresh_settings)
 MAX_FOOTNOTE_CHARS = 600
 
 # Inline citation markers a document might use for a footnote reference.
@@ -451,7 +462,7 @@ def _is_fragment(text: str) -> bool:
 def chunk_text(
     text: str,
     *,
-    max_tokens: int = DEFAULT_MAX_TOKENS,
+    max_tokens: Optional[int] = None,
     min_tokens: int = DEFAULT_MIN_TOKENS,
     inline_footnotes: bool = True,
 ) -> List[ChunkSpec]:
@@ -465,6 +476,8 @@ def chunk_text(
     """
     if not (text or "").strip():
         return []
+    if max_tokens is None:
+        max_tokens = runtime_settings.get_int("KB_CHUNK_MAX_TOKENS", 450)
     max_tokens = max(50, int(max_tokens))
     min_tokens = max(0, int(min_tokens))
 
@@ -579,7 +592,7 @@ def chunk_text(
     return specs
 
 
-def chunk_text_plain(text: str, *, max_tokens: int = DEFAULT_MAX_TOKENS) -> List[str]:
+def chunk_text_plain(text: str, *, max_tokens: Optional[int] = None) -> List[str]:
     """The old ``_chunk_text`` shape: just the strings."""
     return [spec.text for spec in chunk_text(text, max_tokens=max_tokens)]
 

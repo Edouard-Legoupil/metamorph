@@ -50,6 +50,7 @@ from typing import Any, Dict, Optional
 
 from sqlalchemy.orm import Session
 
+from app.core import runtime_settings
 from app.models.sql.kb import KBJob
 from app.services.kb.session import instance_session
 
@@ -57,6 +58,7 @@ log = logging.getLogger(__name__)
 
 KIND_UPLOAD = "upload"
 KIND_PIPELINE = "pipeline"
+KIND_DOCUMENT = "document"
 
 QUEUED = "queued"
 RUNNING = "running"
@@ -75,6 +77,14 @@ CELERY_STALE_AFTER = timedelta(hours=12)
 # Two at once: a pipeline run is database- and model-heavy, and an upload import
 # saturates a core. More would make one person's long job slow another's.
 WORKERS = int(os.getenv("KB_JOB_WORKERS", "2"))
+
+
+def _refresh_settings() -> None:
+    global WORKERS
+    WORKERS = runtime_settings.get_int("KB_JOB_WORKERS", 2)
+
+
+runtime_settings.register(_refresh_settings)
 
 _EXECUTOR: Optional[ThreadPoolExecutor] = None
 _LOCK = threading.Lock()
@@ -294,8 +304,10 @@ def _run(
     task: str,
     params: Dict[str, Any],
 ) -> None:
+    from app.core import runtime_settings
     from app.services.kb import job_tasks
 
+    runtime_settings.refresh(force=True)
     try:
         with instance_session(instance_id) as (_local, db):
             job = db.get(KBJob, job_id)

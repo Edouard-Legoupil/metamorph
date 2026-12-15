@@ -11,13 +11,10 @@ exchange in that flow: the pair *is* the credential, and minting a bearer token
 first is a separate, optional mechanism that needs the team's own Access domain.
 
 This distinction matters because getting it wrong looks like an empty site
-rather than a configuration error. Metamorph had two implementations: the
-knowledge-base discovery path sent the service-token headers, and the legacy
-website crawler sent only an OAuth2 bearer minted at a hardcoded global URL that
-cannot be right for any specific deployment. Proposal-drafter (the sibling
-project this was ported from) sends the service-token headers directly. There is
-now one implementation — this module — and both crawlers call it, so the two
-paths cannot drift again.
+rather than a configuration error. A bearer minted at a hardcoded global URL
+cannot be right for any specific deployment; the service-token headers are.
+There is one implementation — this module — and the knowledge-base discovery
+path calls it.
 
 **PDF.js viewer URLs.** ``https://site/media/123/pdf.js/web/viewer.html?file=/a.pdf``
 is a page that *displays* a PDF; fetching it returns an HTML shell with no

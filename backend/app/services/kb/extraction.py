@@ -30,15 +30,17 @@ Design constraints
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from app.services.kb import chunking, gazetteer_discovery
+from app.core import runtime_settings
+from app.services.kb import chunking, evidence_verifier as evidence_lib, gazetteer_discovery
 from app.services.kb.entity_validation import (
     concepts_by_type as _concepts_by_type,
     validate_name,
@@ -78,16 +80,18 @@ LLM_EXTRACTION_MAX_TOKENS = int(os.getenv("KB_EXTRACTION_MAX_TOKENS", "2400"))
 # five. Chunks are the unit the chunker already produces, so each request stays
 # small and — unlike an excerpt — the whole document is eventually covered.
 LLM_CHUNK_TOKENS = int(os.getenv("KB_EXTRACTION_LLM_CHUNK_TOKENS", "450"))
-# Coverage is bounded, and the bound is reported. Eight chunks is roughly 3,600
-# tokens of a document, ordered by how likely a chunk is to carry facts: measured
-# on this deployment a chunk costs ~13s of model time, so eight is about two
-# minutes per document. A document whose facts sit deeper is reported as
-# partially read rather than silently half-parsed.
-LLM_MAX_CHUNKS = int(os.getenv("KB_EXTRACTION_LLM_MAX_CHUNKS", "8"))
-# A wall-clock ceiling per document. Measured on this deployment: one request
-# takes ~60s, so an unbounded loop over a 300-page report would hold the model
-# lane for hours. When the budget runs out the pass stops and says so.
-LLM_DOC_BUDGET_SECONDS = float(os.getenv("KB_EXTRACTION_LLM_BUDGET_SECONDS", "180"))
+# Coverage per document, ordered by how likely a chunk is to carry facts. The
+# old default of eight chunks is roughly 3,600 tokens — measured on a real
+# 120-chunk handbook it read about 10% of the document and reported the rest as
+# partial. Forty chunks is ~18,000 tokens (~72,000 characters): enough to read
+# an ordinary report end to end while a 300-page report still stops at a stated
+# bound and reports its coverage rather than silently half-parsing.
+LLM_MAX_CHUNKS = int(os.getenv("KB_EXTRACTION_LLM_MAX_CHUNKS", "40"))
+# A wall-clock ceiling per document. Measured on this deployment a chunk costs
+# ~13s of model time, so 1,200s lets all 40 chunks finish under normal latency
+# while still bounding a pathological document. When the budget runs out the
+# pass stops and says so in ``coverage.stopped_for_time``.
+LLM_DOC_BUDGET_SECONDS = float(os.getenv("KB_EXTRACTION_LLM_BUDGET_SECONDS", "1200"))
 # Per-chunk budgets. Smaller than the whole-document ones because a chunk is a
 # few hundred tokens: asking for twenty entities from 450 tokens is how a reply
 # becomes invented rather than extracted.
@@ -107,6 +111,253 @@ RULES_MIN_TRIPLES = int(os.getenv("KB_EXTRACTION_RULES_MIN_TRIPLES", "5"))
 LLM_ENTITY_BUDGET = int(os.getenv("KB_EXTRACTION_ENTITY_BUDGET", "20"))
 LLM_TRIPLE_BUDGET = int(os.getenv("KB_EXTRACTION_TRIPLE_BUDGET", "12"))
 LLM_PROPERTY_BUDGET = int(os.getenv("KB_EXTRACTION_PROPERTY_BUDGET", "8"))
+# Quote verification policy for model-extracted facts: off (no check), verify
+# (check quotes when supplied; a missing quote is kept and flagged), require
+# (a missing quote or a quote not found in the chunk holds the fact).
+EVIDENCE_POLICY = (os.getenv("KB_EXTRACTION_EVIDENCE_POLICY") or "verify").strip().lower()
+if EVIDENCE_POLICY not in {"off", "verify", "require"}:
+    EVIDENCE_POLICY = "verify"
+
+
+def _refresh_settings() -> None:
+    """Re-read extraction budgets from the runtime settings store.
+
+    These were import-time constants, so a value changed in the administration
+    screen only took effect after a restart. Recomputing them here is what makes
+    the extraction knobs hot.
+    """
+    global MAX_TEXT_CHARS, PROSE_RELATIONS_ENABLED
+    global LLM_EXTRACTION_CHARS, LLM_EXTRACTION_MAX_TOKENS, LLM_CHUNK_TOKENS
+    global LLM_MAX_CHUNKS, LLM_DOC_BUDGET_SECONDS
+    global LLM_CHUNK_ENTITY_BUDGET, LLM_CHUNK_TRIPLE_BUDGET, LLM_CHUNK_PROPERTY_BUDGET
+    global RULES_MIN_TRIPLES, LLM_ENTITY_BUDGET, LLM_TRIPLE_BUDGET, LLM_PROPERTY_BUDGET
+    global EVIDENCE_POLICY
+    MAX_TEXT_CHARS = runtime_settings.get_int("KB_EXTRACTION_MAX_CHARS", 400000)
+    PROSE_RELATIONS_ENABLED = runtime_settings.get_bool("KB_EXTRACTION_PROSE_RELATIONS", False)
+    LLM_EXTRACTION_CHARS = runtime_settings.get_int("KB_EXTRACTION_LLM_CHARS", 8000)
+    LLM_EXTRACTION_MAX_TOKENS = runtime_settings.get_int("KB_EXTRACTION_MAX_TOKENS", 2400)
+    LLM_CHUNK_TOKENS = runtime_settings.get_int("KB_EXTRACTION_LLM_CHUNK_TOKENS", 450)
+    LLM_MAX_CHUNKS = runtime_settings.get_int("KB_EXTRACTION_LLM_MAX_CHUNKS", 40)
+    LLM_DOC_BUDGET_SECONDS = runtime_settings.get_float("KB_EXTRACTION_LLM_BUDGET_SECONDS", 1200.0)
+    LLM_CHUNK_ENTITY_BUDGET = runtime_settings.get_int("KB_EXTRACTION_CHUNK_ENTITIES", 6)
+    LLM_CHUNK_TRIPLE_BUDGET = runtime_settings.get_int("KB_EXTRACTION_CHUNK_TRIPLES", 4)
+    LLM_CHUNK_PROPERTY_BUDGET = runtime_settings.get_int("KB_EXTRACTION_CHUNK_PROPERTIES", 5)
+    RULES_MIN_TRIPLES = runtime_settings.get_int("KB_EXTRACTION_RULES_MIN_TRIPLES", 5)
+    LLM_ENTITY_BUDGET = runtime_settings.get_int("KB_EXTRACTION_ENTITY_BUDGET", 20)
+    LLM_TRIPLE_BUDGET = runtime_settings.get_int("KB_EXTRACTION_TRIPLE_BUDGET", 12)
+    LLM_PROPERTY_BUDGET = runtime_settings.get_int("KB_EXTRACTION_PROPERTY_BUDGET", 8)
+    policy = str(runtime_settings.get("KB_EXTRACTION_EVIDENCE_POLICY", "verify") or "verify").strip().lower()
+    EVIDENCE_POLICY = policy if policy in {"off", "verify", "require"} else "verify"
+
+
+runtime_settings.register(_refresh_settings)
+
+
+# ----------------------------------------------------------------------
+# Per-document extraction parameters
+# ----------------------------------------------------------------------
+# The module constants above are deployment defaults (editable in the admin
+# settings screen, hot-reloaded). A curator can run with those defaults, inspect
+# what a single document produced, and override any of them for that document
+# only. Only overridden keys are stored on the document; every other parameter
+# follows the deployment default.
+DOCUMENT_PARAM_SPECS: Dict[str, Dict[str, Any]] = {
+    "mode": {
+        "type": "enum",
+        "choices": ["auto", "rules", "llm"],
+        "description": "Extraction mode for this document: auto (rules, then the model when rules found no fact), llm (model pass), or rules (deterministic only).",
+    },
+    "evidence_policy": {
+        "type": "enum",
+        "choices": ["off", "verify", "require"],
+        "description": "How model-extracted evidence quotes are checked: verify (check quotes when provided; keep missing ones flagged), require (hold a fact without a verified quote), off (no check).",
+    },
+    "max_chars": {
+        "type": "int",
+        "min": 1000,
+        "description": "Maximum characters of the document text the deterministic pass reads.",
+    },
+    "llm_max_chunks": {
+        "type": "int",
+        "min": 1,
+        "description": "Maximum chunks the model pass reads for this document (chunks are prioritised by fact density).",
+    },
+    "llm_budget_seconds": {
+        "type": "float",
+        "min": 1,
+        "description": "Wall-clock ceiling in seconds for the model pass over this document.",
+    },
+    "llm_chunk_tokens": {
+        "type": "int",
+        "min": 50,
+        "description": "Token budget per chunk sent to the model.",
+    },
+    "llm_chars": {
+        "type": "int",
+        "min": 200,
+        "description": "Excerpt length used when the document is a single chunk (fallback path).",
+    },
+    "max_tokens": {
+        "type": "int",
+        "min": 128,
+        "description": "Reply token cap for one model extraction call.",
+    },
+    "chunk_entities": {
+        "type": "int",
+        "min": 1,
+        "description": "Maximum entities requested per chunk from the model.",
+    },
+    "chunk_triples": {
+        "type": "int",
+        "min": 1,
+        "description": "Maximum triples requested per chunk from the model.",
+    },
+    "chunk_properties": {
+        "type": "int",
+        "min": 1,
+        "description": "Maximum property facts requested per chunk from the model.",
+    },
+    "entity_budget": {
+        "type": "int",
+        "min": 1,
+        "description": "Whole-document entity budget used when the document is read as one excerpt.",
+    },
+    "triple_budget": {
+        "type": "int",
+        "min": 1,
+        "description": "Whole-document triple budget used when the document is read as one excerpt.",
+    },
+    "property_budget": {
+        "type": "int",
+        "min": 1,
+        "description": "Whole-document property budget used when the document is read as one excerpt.",
+    },
+    "rules_min_triples": {
+        "type": "int",
+        "min": 0,
+        "description": "In auto mode, how many triples the rules pass must find before the model pass is skipped.",
+    },
+    "gazetteer": {
+        "type": "bool",
+        "description": "Discover known names (countries, agencies, donors) in this document as mentioned entities.",
+    },
+    "prose_relations": {
+        "type": "bool",
+        "description": "Enable regex prose-relation extraction for this document (off by default: mostly false edges).",
+    },
+}
+
+
+def default_params() -> Dict[str, Any]:
+    """Effective extraction parameters a document would use with no override."""
+    return {
+        "mode": extraction_mode(),
+        "evidence_policy": EVIDENCE_POLICY,
+        "max_chars": MAX_TEXT_CHARS,
+        "llm_max_chunks": LLM_MAX_CHUNKS,
+        "llm_budget_seconds": LLM_DOC_BUDGET_SECONDS,
+        "llm_chunk_tokens": LLM_CHUNK_TOKENS,
+        "llm_chars": LLM_EXTRACTION_CHARS,
+        "max_tokens": LLM_EXTRACTION_MAX_TOKENS,
+        "chunk_entities": LLM_CHUNK_ENTITY_BUDGET,
+        "chunk_triples": LLM_CHUNK_TRIPLE_BUDGET,
+        "chunk_properties": LLM_CHUNK_PROPERTY_BUDGET,
+        "entity_budget": LLM_ENTITY_BUDGET,
+        "triple_budget": LLM_TRIPLE_BUDGET,
+        "property_budget": LLM_PROPERTY_BUDGET,
+        "rules_min_triples": RULES_MIN_TRIPLES,
+        "gazetteer": _gazetteer_enabled(),
+        "prose_relations": bool(PROSE_RELATIONS_ENABLED),
+    }
+
+
+def param_specs() -> List[Dict[str, Any]]:
+    """The tunable parameters with their current default and validation rules."""
+    defaults = default_params()
+    out: List[Dict[str, Any]] = []
+    for key, spec in DOCUMENT_PARAM_SPECS.items():
+        item: Dict[str, Any] = {
+            "key": key,
+            "type": spec["type"],
+            "default": defaults.get(key),
+            "description": spec["description"],
+        }
+        for extra in ("min", "max", "choices"):
+            if extra in spec:
+                item[extra] = spec[extra]
+        out.append(item)
+    return out
+
+
+def _bool_value(key: str, value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{key}: must be true or false")
+
+
+def normalise_document_params(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Validate per-document overrides. Returns only the keys that are set.
+
+    A ``None`` or empty-string value removes the override for that key. Unknown
+    keys and out-of-range values are refused with an operator-readable reason:
+    a silently ignored typo would look like the parameter had no effect.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("extraction parameters must be an object of key -> value")
+    cleaned: Dict[str, Any] = {}
+    for key, value in raw.items():
+        spec = DOCUMENT_PARAM_SPECS.get(key)
+        if spec is None:
+            raise ValueError(f"unknown extraction parameter: {key}")
+        if value is None or value == "":
+            continue
+        kind = spec["type"]
+        if kind == "bool":
+            cleaned[key] = _bool_value(key, value)
+            continue
+        if kind == "enum":
+            text = str(value).strip().lower()
+            if text not in spec["choices"]:
+                raise ValueError(f"{key}: must be one of {', '.join(spec['choices'])}")
+            cleaned[key] = text
+            continue
+        if kind in {"int", "float"}:
+            if isinstance(value, bool):
+                raise ValueError(f"{key}: must be a number")
+            try:
+                number = int(str(value).strip()) if kind == "int" else float(str(value).strip())
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{key}: must be a {'integer' if kind == 'int' else 'number'}") from exc
+            low = spec.get("min")
+            high = spec.get("max")
+            if low is not None and number < low:
+                raise ValueError(f"{key}: must be at least {low}")
+            if high is not None and number > high:
+                raise ValueError(f"{key}: must be at most {high}")
+            cleaned[key] = number
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+def resolve_params(overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Defaults from the current deployment settings, with document overrides."""
+    params = default_params()
+    if overrides:
+        try:
+            params.update(normalise_document_params(overrides))
+        except ValueError as exc:
+            log.warning("Ignoring invalid extraction parameters: %s", exc)
+    return params
+
+
 MAX_TABLE_ROWS = 200
 MAX_RELATION_MATCHES = 400
 MAX_PROPERTY_VALUE = 500
@@ -384,6 +635,35 @@ class OntologyIndex:
     # to it (InterventionType → its declared categories). Empty when the
     # ontology declares no such typology.
     concepts: Dict[str, set] = field(default_factory=dict)
+    # Object property name → the declaration (from/to, inverse_of, symmetric,
+    # cardinality). Used to validate the *type pair* of a triple and to
+    # materialise inverse/symmetric edges.
+    relation_by_name: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # Class → classes declared disjoint with it (symmetrised). Used to explain a
+    # type mismatch that disjointness makes impossible rather than merely
+    # unexpected.
+    disjoint: Dict[str, List[str]] = field(default_factory=dict)
+
+    def type_is_a(self, actual: Optional[str], expected: Optional[str]) -> bool:
+        if not expected:
+            return True
+        if not actual:
+            return False
+        if actual == expected:
+            return True
+        return expected in self.ancestors.get(actual, [])
+
+    def types_disjoint(self, left: Optional[str], right: Optional[str]) -> bool:
+        """Whether two classes (or their ancestors) are declared disjoint."""
+        if not left or not right:
+            return False
+        left_chain = [left] + list(self.ancestors.get(left, []))
+        right_chain = [right] + list(self.ancestors.get(right, []))
+        for a in left_chain:
+            for b in right_chain:
+                if b in (self.disjoint.get(a) or []):
+                    return True
+        return False
 
     @classmethod
     def build(cls, document: Dict[str, Any]) -> "OntologyIndex":
@@ -424,10 +704,13 @@ class OntologyIndex:
                 if key:
                     props_by_key.setdefault(key, []).append(("", prop_name))
 
+        all_relations: List[Dict[str, Any]] = []
         relations: List[Dict[str, Any]] = []
         for relation in document.get("relationships") or []:
             rel = dict(relation)
             rel["_patterns"] = _relation_patterns(rel)
+            if rel.get("name"):
+                all_relations.append(rel)
             if rel["_patterns"]:
                 relations.append(rel)
 
@@ -446,6 +729,19 @@ class OntologyIndex:
                 guard += 1
             ancestors[name] = chain
 
+        relation_by_name = {
+            str(rel.get("name")): rel for rel in all_relations if rel.get("name")
+        }
+        disjoint: Dict[str, List[str]] = {}
+        for name, doc in types.items():
+            for other in doc.get("disjoint_with") or []:
+                other = str(other or "").strip()
+                if not other or other == name or other not in types:
+                    continue
+                if other not in disjoint.setdefault(name, []):
+                    disjoint[name].append(other)
+                if name not in disjoint.setdefault(other, []):
+                    disjoint[other].append(name)
         return cls(
             types=types,
             type_by_key=type_by_key,
@@ -454,6 +750,8 @@ class OntologyIndex:
             relations=relations,
             ancestors=ancestors,
             concepts=_concepts_by_type(document),
+            relation_by_name=relation_by_name,
+            disjoint=disjoint,
         )
 
     def type_name(self, value: str) -> Optional[str]:
@@ -524,6 +822,154 @@ def _relation_patterns(relation: Dict[str, Any]) -> List[re.Pattern]:
     return patterns
 
 
+def relation_index(document: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Object-property declarations by name, for validation and edge semantics."""
+    return {
+        str(rel.get("name")): rel
+        for rel in (document or {}).get("relationships") or []
+        if isinstance(rel, dict) and rel.get("name")
+    }
+
+
+def _ancestor_chain(entity_type: str, types: Dict[str, Dict[str, Any]]) -> List[str]:
+    chain: List[str] = []
+    parent = (types.get(entity_type) or {}).get("parent")
+    guard = 0
+    while parent and parent in types and parent not in chain and guard < 20:
+        chain.append(parent)
+        parent = (types.get(parent) or {}).get("parent")
+        guard += 1
+    return chain
+
+
+def relation_type_error(
+    document: Dict[str, Any],
+    predicate: str,
+    subject_type: Optional[str],
+    object_type: Optional[str],
+) -> Optional[str]:
+    """Why a (subject_type, predicate, object_type) triple violates domain/range.
+
+    Returns None when the relation is unknown (callers decide how to treat an
+    undeclared predicate) or when both types satisfy the declaration, including
+    subclasses of the declared domain/range.
+    """
+    relation = relation_index(document).get(predicate) or {}
+    if not relation:
+        return None
+    types = {
+        t.get("name"): t
+        for t in (document or {}).get("entity_types") or []
+        if isinstance(t, dict) and t.get("name")
+    }
+
+    def fits(actual: Optional[str], expected: Optional[str]) -> bool:
+        if not expected:
+            return True
+        if not actual:
+            return False
+        return actual == expected or expected in _ancestor_chain(actual, types)
+
+    # Symmetric disjoint map for explaining a mismatch.
+    disjoint: Dict[str, set] = {}
+
+    def add_disjoint(left: Optional[str], right: Optional[str]) -> None:
+        if left and right and left != right:
+            disjoint.setdefault(left, set()).add(right)
+            disjoint.setdefault(right, set()).add(left)
+
+    for type_name, type_doc in types.items():
+        for other in type_doc.get("disjoint_with") or []:
+            if other in types:
+                add_disjoint(type_name, str(other))
+
+    def is_disjoint(left: Optional[str], right: Optional[str]) -> bool:
+        if not left or not right:
+            return False
+        left_chain = [left] + _ancestor_chain(left, types)
+        right_chain = [right] + _ancestor_chain(right, types)
+        for a in left_chain:
+            for b in right_chain:
+                if b in disjoint.get(a, set()):
+                    return True
+        return False
+
+    expected_subject = relation.get("from")
+    expected_object = relation.get("to")
+    if not fits(subject_type, expected_subject):
+        extra = " (which is disjoint with it)" if is_disjoint(subject_type, expected_subject) else ""
+        return (
+            f"{predicate}: subject type {subject_type!r} is not a {expected_subject!r} "
+            f"(or a subclass){extra}"
+        )
+    if not fits(object_type, expected_object):
+        extra = " (which is disjoint with it)" if is_disjoint(object_type, expected_object) else ""
+        return (
+            f"{predicate}: object type {object_type!r} is not a {expected_object!r} "
+            f"(or a subclass){extra}"
+        )
+    if (relation.get("irreflexive") or relation.get("asymmetric")) and subject_type and object_type:
+        return None  # self-loop is checked separately by relation_self_loop_error
+    return None
+
+
+def relation_self_loop_error(
+    document: Dict[str, Any], predicate: str, subject: Any, obj: Any
+) -> Optional[str]:
+    """Why a triple violates an irreflexive/asymmetric relation declaration."""
+    relation = relation_index(document).get(predicate) or {}
+    if not (relation.get("irreflexive") or relation.get("asymmetric")):
+        return None
+    if _norm_key(str(subject or "")) and _norm_key(str(subject or "")) == _norm_key(str(obj or "")):
+        return (
+            f"{predicate}: this relation is irreflexive/asymmetric and cannot relate "
+            "an entity to itself"
+        )
+    return None
+
+
+def property_value_error(prop_doc: Optional[Dict[str, Any]], value: Any) -> Optional[str]:
+    """Why a property value violates its declared allowed values or pattern."""
+    if not isinstance(prop_doc, dict):
+        return None
+    text = "" if value is None else str(value)
+    allowed = [
+        str(entry).strip()
+        for entry in (prop_doc.get("allowed_values") or [])
+        if str(entry).strip()
+    ]
+    if allowed:
+        allowed_keys = {_norm_key(entry) for entry in allowed}
+        if _norm_key(text) not in allowed_keys:
+            return (
+                f"value {text!r} is not one of the allowed values: "
+                + ", ".join(allowed)
+            )
+    pattern = prop_doc.get("pattern")
+    if pattern:
+        try:
+            if re.fullmatch(str(pattern), text) is None:
+                return f"value {text!r} does not match the declared pattern {pattern!r}"
+        except re.error:
+            pass
+    return None
+
+
+def _property_doc(
+    index: OntologyIndex, entity_type: Optional[str], prop_name: Optional[str]
+) -> Optional[Dict[str, Any]]:
+    if not entity_type or not prop_name:
+        return None
+    found = (index.props_by_type.get(str(entity_type)) or {}).get(str(prop_name))
+    if found is not None:
+        return found
+    for ancestor in index.ancestors.get(str(entity_type), []):
+        found = (index.props_by_type.get(ancestor) or {}).get(str(prop_name))
+        if found is not None:
+            return found
+    return None
+
+
 # ----------------------------------------------------------------------
 # Result
 # ----------------------------------------------------------------------
@@ -550,10 +996,22 @@ class ExtractionResult:
     # the chunk and time budgets and a partial read must be visible rather than
     # implied.
     coverage: Dict[str, Any] = field(default_factory=dict)
+    # The effective parameters this run used (defaults merged with any
+    # per-document overrides), recorded so a curator can compare runs.
+    params: Dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> Dict[str, Any]:
+        evidence_counts = evidence_lib.summarise_facts(
+            list(self.entities) + list(self.triples) + list(self.properties)
+        )
+        evidence_held = sum(
+            1
+            for item in self.rejected
+            if isinstance(item, dict) and str(item.get("code") or "").startswith("evidence_")
+        )
         return {
             "method": self.method,
+            "params": self.params,
             "triples": self.triples,
             "properties": self.properties,
             "entities": self.entities,
@@ -570,6 +1028,10 @@ class ExtractionResult:
                 "entities": len(self.entities),
                 "unmapped": len(self.unmapped),
                 "rejected": len(self.rejected),
+                "evidence_verified": evidence_counts.get("verified", 0)
+                + evidence_counts.get("verified_fuzzy", 0),
+                "evidence_missing": evidence_counts.get("missing", 0),
+                "evidence_held": evidence_held,
             },
         }
 
@@ -847,10 +1309,18 @@ def _extract_table_block(
 
 
 def _extract_lines(
-    text: str, index: OntologyIndex, document_title: str, ontology_version: int
+    text: str,
+    index: OntologyIndex,
+    document_title: str,
+    ontology_version: int,
+    *,
+    prose_relations: Optional[bool] = None,
+    max_chars: Optional[int] = None,
 ) -> ExtractionResult:
     result = ExtractionResult(ontology_version=ontology_version)
-    lines = (text or "")[:MAX_TEXT_CHARS].splitlines()
+    text_limit = MAX_TEXT_CHARS if max_chars is None else int(max_chars)
+    lines = (text or "")[:text_limit].splitlines()
+    prose_on = PROSE_RELATIONS_ENABLED if prose_relations is None else bool(prose_relations)
 
     current_type: Optional[str] = None
     current_entity: Optional[str] = None
@@ -862,7 +1332,7 @@ def _extract_lines(
             return
         blob = " ".join(paragraph)
         paragraph = []
-        if not PROSE_RELATIONS_ENABLED:
+        if not prose_on:
             # See PROSE_RELATIONS_ENABLED: the pattern cannot separate a
             # statement from a fragment, and the graph is better without the
             # edges it guesses.
@@ -1006,6 +1476,70 @@ def _extract_lines(
 # ----------------------------------------------------------------------
 # Type validation
 # ----------------------------------------------------------------------
+def rejection_code(reason: Any) -> str:
+    """Stable machine code for a human rejection reason.
+
+    The human sentence stays in ``reason`` (the modal shows it). The code is
+    what advice, grouping and the API can count without parsing prose.
+    """
+    text = str(reason or "").strip().lower()
+    if not text:
+        return "validation_failed"
+    if text.startswith("empty"):
+        return "empty_name"
+    if "longer than" in text or "too many words" in text:
+        return "name_too_long"
+    if "unbalanced brackets" in text:
+        return "unbalanced_brackets"
+    if "sentence punctuation" in text:
+        return "sentence_punctuation"
+    if "date" in text and ("not an entity name" in text or "not a name" in text):
+        return "date_as_name"
+    if "measurement" in text and ("not an entity name" in text or "not a name" in text):
+        return "measurement_as_name"
+    if "clause" in text:
+        return "clause_as_name"
+    if "generic word" in text:
+        return "generic_name"
+    if "lower case" in text:
+        return "lowercase_name"
+    if "start with a number" in text:
+        return "leading_digit"
+    if "all-capitals" in text:
+        return "all_caps"
+    if "an operand is not an entity" in text:
+        return "operand_not_established"
+    if "expects subject type" in text or "expects object type" in text:
+        if "disjoint" in text:
+            return "disjoint_types"
+        return "relation_type_mismatch"
+    if "irreflexive" in text or "cannot relate an entity to itself" in text:
+        return "irreflexive_relation"
+    if "allowed values" in text:
+        return "value_not_allowed"
+    if "declared pattern" in text:
+        return "value_pattern_mismatch"
+    if "not a person" in text:
+        return "not_person"
+    if "not an organisation" in text or "not an organization" in text:
+        return "not_organisation"
+    if "is not a country" in text:
+        return "not_country"
+    if "not a donor" in text:
+        return "not_donor"
+    if "not an intervention" in text:
+        return "not_intervention"
+    if "not a named situation" in text:
+        return "not_situation"
+    if "not an operation" in text:
+        return "not_operation"
+    if "not a place" in text:
+        return "not_place"
+    if "a generic word is not a document title" in text:
+        return "generic_name"
+    return "validation_failed"
+
+
 def _validate_facts(result: ExtractionResult, index: OntologyIndex) -> ExtractionResult:
     """Drop facts whose name cannot be a thing of the type the fact assigns.
 
@@ -1033,6 +1567,10 @@ def _validate_facts(result: ExtractionResult, index: OntologyIndex) -> Extractio
                     "name": entity.get("name"),
                     "entity_type": entity.get("entity_type"),
                     "reason": reason,
+                    "code": rejection_code(reason),
+                    # The candidate itself is kept so a curator can restore a
+                    # wrong rejection into the graph without re-deriving it.
+                    "candidate": dict(entity),
                 }
             )
 
@@ -1058,6 +1596,39 @@ def _validate_facts(result: ExtractionResult, index: OntologyIndex) -> Extractio
             if subject_key not in declared or object_key not in declared:
                 reason = "an operand is not an entity this document establishes"
         if reason is None:
+            relation = index.relation_by_name.get(str(triple.get("predicate") or ""))
+            if relation is not None:
+                if (
+                    (relation.get("irreflexive") or relation.get("asymmetric"))
+                    and _norm_key(str(triple.get("subject") or ""))
+                    and _norm_key(str(triple.get("subject") or ""))
+                    == _norm_key(str(triple.get("object") or ""))
+                ):
+                    reason = (
+                        f"predicate {triple.get('predicate')!r} is irreflexive/asymmetric: "
+                        "an entity cannot relate to itself"
+                    )
+                expected_subject = relation.get("from")
+                expected_object = relation.get("to")
+                if reason is None and expected_subject and not index.type_is_a(
+                    triple.get("subject_type"), expected_subject
+                ):
+                    reason = (
+                        f"predicate {triple.get('predicate')!r} expects subject type "
+                        f"{expected_subject!r}, got {triple.get('subject_type')!r}"
+                    )
+                    if index.types_disjoint(triple.get("subject_type"), expected_subject):
+                        reason += " which is disjoint with it"
+                elif reason is None and expected_object and not index.type_is_a(
+                    triple.get("object_type"), expected_object
+                ):
+                    reason = (
+                        f"predicate {triple.get('predicate')!r} expects object type "
+                        f"{expected_object!r}, got {triple.get('object_type')!r}"
+                    )
+                    if index.types_disjoint(triple.get("object_type"), expected_object):
+                        reason += " which is disjoint with it"
+        if reason is None:
             triples.append(triple)
         else:
             result.rejected.append(
@@ -1065,12 +1636,19 @@ def _validate_facts(result: ExtractionResult, index: OntologyIndex) -> Extractio
                     "kind": "triple",
                     "name": f"{triple.get('subject')} → {triple.get('object')}",
                     "reason": reason,
+                    "code": rejection_code(reason),
+                    "candidate": dict(triple),
                 }
             )
 
     properties: List[Dict[str, Any]] = []
     for fact in result.properties:
         reason = check(fact.get("entity"), fact.get("entity_type"))
+        if reason is None:
+            prop_doc = _property_doc(
+                index, fact.get("entity_type"), fact.get("property")
+            )
+            reason = property_value_error(prop_doc, fact.get("value"))
         if reason is None:
             properties.append(fact)
         else:
@@ -1079,6 +1657,8 @@ def _validate_facts(result: ExtractionResult, index: OntologyIndex) -> Extractio
                     "kind": "property",
                     "name": f"{fact.get('entity')}.{fact.get('property')}",
                     "reason": reason,
+                    "code": rejection_code(reason),
+                    "candidate": dict(fact),
                 }
             )
 
@@ -1145,6 +1725,11 @@ def _llm_extract(
     entity_budget: Optional[int] = None,
     triple_budget: Optional[int] = None,
     property_budget: Optional[int] = None,
+    chars_limit: Optional[int] = None,
+    reply_tokens: Optional[int] = None,
+    chunk_index: int = 0,
+    evidence_policy: Optional[str] = None,
+    cache: Optional[Any] = None,
 ) -> Optional[ExtractionResult]:
     """Ask the reasoning server for ontology-bound facts.
 
@@ -1159,9 +1744,11 @@ def _llm_extract(
 
     base = (os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_API_BASE") or "").rstrip("/")
     model = os.getenv("LLM_MODEL") or os.getenv("OPENAI_MODEL_NAME") or "qwen3-30b"
-    entity_budget = entity_budget or LLM_ENTITY_BUDGET
-    triple_budget = triple_budget or LLM_TRIPLE_BUDGET
-    property_budget = property_budget or LLM_PROPERTY_BUDGET
+    entity_budget = entity_budget if entity_budget is not None else LLM_ENTITY_BUDGET
+    triple_budget = triple_budget if triple_budget is not None else LLM_TRIPLE_BUDGET
+    property_budget = property_budget if property_budget is not None else LLM_PROPERTY_BUDGET
+    excerpt_chars = int(chars_limit) if chars_limit is not None else LLM_EXTRACTION_CHARS
+    max_reply_tokens = int(reply_tokens) if reply_tokens is not None else LLM_EXTRACTION_MAX_TOKENS
     types = {
         name: sorted(index.props_by_type.get(name, {}).keys())
         for name in list(index.types)[:80]
@@ -1178,16 +1765,24 @@ def _llm_extract(
             # organisation.
             "You extract facts from a document into a fixed ontology.\n"
             "Return JSON only, with this shape:\n"
-            '{"entities":[{"name":str,"entity_type":str}],'
+            '{"entities":[{"name":str,"entity_type":str,"evidence":str}],'
             '"triples":[{"subject":str,"subject_type":str,"predicate":str,'
-            '"object":str,"object_type":str,"confidence":0-1}],'
+            '"object":str,"object_type":str,"confidence":0-1,"evidence":str}],'
             '"properties":[{"entity":str,"entity_type":str,"property":str,'
             '"value":str,"fact_date":"YYYY-MM-DD or YYYY-MM or YYYY or null",'
-            '"confidence":0-1}]}\n'
+            '"valid_from":"YYYY-MM-DD or null","valid_until":"YYYY-MM-DD or null",'
+            '"confidence":0-1,"evidence":str}]}\n'
             "Rules: use ONLY these entity types and their listed properties. Use ONLY "
             "these relationship names, and respect from/to types. Copy entity names "
             "verbatim from the text. Omit anything you cannot ground in the text. "
             "Never invent numbers.\n"
+            # The quote is what makes a fact checkable after the model returns:
+            # the caller verifies it appears verbatim in the chunk and holds the
+            # fact when it does not. A relation's quote must name both ends.
+            "For EVERY entity, triple and property, set evidence to a short quote "
+            "copied verbatim from the TEXT below that supports it (one sentence or "
+            "phrase). For a triple the quote must mention both subject and object. "
+            "A fact whose evidence is not found in the text is discarded.\n"
             # The date is the point of the field, not decoration. Without it a
             # value cannot be compared across documents: two sources stating
             # different figures could be a change over time and must not be
@@ -1198,7 +1793,10 @@ def _llm_extract(
             "table column, a budget year. A date mentioned near the value is not "
             "the same as the date the value holds: use null rather than the "
             "publication date or an event date. A range or a quarter is not a "
-            "date; use null."
+            "date; use null. When the value is stated to hold over a period "
+            "(a reporting year, a validity window), also set valid_from and "
+            "valid_until to the ISO dates bounding that period; use null when "
+            "the text states no period."
             # A budget, because a truncated reply is an unparseable reply. The
             # extractor then throws the whole document away and falls back to
             # rules, which is the worst of both: the cost was paid and nothing
@@ -1214,8 +1812,19 @@ def _llm_extract(
             # Measured on this deployment, a 2.5k-character excerpt took 108s to
             # answer, so a 24k one could not complete inside a short timeout and
             # every real document degraded to rules.
-            f"TEXT:\n{text[:LLM_EXTRACTION_CHARS]}"
+            f"TEXT:\n{text[:excerpt_chars]}"
         )
+        cache_key: Optional[str] = None
+        if cache is not None:
+            try:
+                cache_key = hashlib.sha256(
+                    (model + "\n" + prompt).encode("utf-8")
+                ).hexdigest()[:48]
+                cached = cache.get(cache_key)
+                if isinstance(cached, dict):
+                    return cached
+            except Exception:
+                cache_key = None
         try:
             with httpx.Client(
                 timeout=float(os.getenv("KB_EXTRACTION_TIMEOUT", "600"))
@@ -1239,7 +1848,7 @@ def _llm_extract(
                         # Without a cap, completion length is unbounded and the
                         # request ends on the client timeout rather than on a
                         # finished answer.
-                        "max_tokens": LLM_EXTRACTION_MAX_TOKENS,
+                        "max_tokens": max_reply_tokens,
                         "chat_template_kwargs": {"enable_thinking": False},
                     },
                 )
@@ -1254,7 +1863,13 @@ def _llm_extract(
             # is untrustworthy even when it happens to parse.
             if choice.get("finish_reason") == "length":
                 raise ValueError("reply truncated at the token limit")
-            return json.loads(content)
+            parsed = json.loads(content)
+            if cache is not None and cache_key:
+                try:
+                    cache.set(cache_key, parsed, model=model)
+                except Exception:
+                    log.debug("LLM cache write skipped", exc_info=True)
+            return parsed
         except Exception as exc:  # network, timeout, malformed JSON
             log.warning("LLM extraction failed: %s: %s", type(exc).__name__, exc)
             return None
@@ -1273,11 +1888,39 @@ def _llm_extract(
         return None
 
     result = ExtractionResult(method="llm", ontology_version=ontology_version)
+    policy = (evidence_policy or EVIDENCE_POLICY or "verify").strip().lower()
+    if policy not in {"off", "verify", "require"}:
+        policy = "verify"
+    source_text = text[:excerpt_chars]
+
+    def hold(kind: str, name: str, entity_type: Optional[str], verdict: Dict[str, Any], candidate: Dict[str, Any]) -> None:
+        result.rejected.append(
+            {
+                "kind": kind,
+                "name": name,
+                "entity_type": entity_type,
+                "reason": verdict.get("reason") or "rejected by evidence verification",
+                "code": verdict.get("code") or "validation_failed",
+                "candidate": dict(candidate),
+            }
+        )
+
     for entity in payload.get("entities") or []:
         type_name = index.type_name(str(entity.get("entity_type") or ""))
         name = _trim_name(str(entity.get("name") or ""))
-        if type_name and _plausible_name(name):
-            result.entities.append({"name": name, "entity_type": type_name, "confidence": 0.8})
+        if not (type_name and _plausible_name(name)):
+            continue
+        quote = entity.get("evidence") or entity.get("quote")
+        verdict = evidence_lib.verify_evidence(
+            quote, source_text, kind="entity", names=(name,), policy=policy
+        )
+        candidate = {"name": name, "entity_type": type_name, "confidence": 0.8}
+        candidate.update(evidence_lib.fact_evidence_fields(verdict, quote, chunk_index=chunk_index))
+        candidate["origin"] = "llm"
+        if verdict.get("code"):
+            hold("entity", name, type_name, verdict, candidate)
+            continue
+        result.entities.append(candidate)
     for triple in payload.get("triples") or []:
         subject_type = index.type_name(str(triple.get("subject_type") or ""))
         object_type = index.type_name(str(triple.get("object_type") or ""))
@@ -1291,16 +1934,29 @@ def _llm_extract(
         obj = _trim_name(str(triple.get("object") or ""))
         if not (subject_type and object_type and _plausible_name(subject) and _plausible_name(obj)):
             continue
-        result.triples.append(
-            {
-                "subject": subject,
-                "subject_type": subject_type,
-                "predicate": predicate,
-                "object": obj,
-                "object_type": object_type,
-                "confidence": min(0.95, max(0.3, float(triple.get("confidence") or 0.7))),
-            }
+        quote = triple.get("evidence") or triple.get("quote")
+        verdict = evidence_lib.verify_evidence(
+            quote,
+            source_text,
+            kind="relation",
+            source_name=subject,
+            target_name=obj,
+            policy=policy,
         )
+        candidate = {
+            "subject": subject,
+            "subject_type": subject_type,
+            "predicate": predicate,
+            "object": obj,
+            "object_type": object_type,
+            "confidence": min(0.95, max(0.3, float(triple.get("confidence") or 0.7))),
+        }
+        candidate.update(evidence_lib.fact_evidence_fields(verdict, quote, chunk_index=chunk_index))
+        candidate["origin"] = "llm"
+        if verdict.get("code"):
+            hold("triple", f"{subject} → {obj}", subject_type, verdict, candidate)
+            continue
+        result.triples.append(candidate)
     for fact in payload.get("properties") or []:
         entity_type = index.type_name(str(fact.get("entity_type") or ""))
         prop_name = str(fact.get("property") or "")
@@ -1320,19 +1976,33 @@ def _llm_extract(
         if not (_plausible_name(entity_name) and value):
             continue
         prop_doc = index.props_by_type[entity_type][prop_name]
-        result.properties.append(
-            {
-                "entity": entity_name,
-                "entity_type": entity_type,
-                "property": prop_name,
-                "value": value,
-                "datatype": _datatype_for(value, prop_doc.get("datatype")),
-                "fact_date": _normalise_fact_date(
-                    fact.get("fact_date") or fact.get("date")
-                ),
-                "confidence": min(0.95, max(0.3, float(fact.get("confidence") or 0.7))),
-            }
+        quote = fact.get("evidence") or fact.get("quote")
+        verdict = evidence_lib.verify_evidence(
+            quote, source_text, kind="property", names=(entity_name,), policy=policy
         )
+        candidate = {
+            "entity": entity_name,
+            "entity_type": entity_type,
+            "property": prop_name,
+            "value": value,
+            "datatype": _datatype_for(value, prop_doc.get("datatype")),
+            "fact_date": _normalise_fact_date(
+                fact.get("fact_date") or fact.get("date")
+            ),
+            "confidence": min(0.95, max(0.3, float(fact.get("confidence") or 0.7))),
+        }
+        valid_from = _normalise_fact_date(fact.get("valid_from"))
+        valid_until = _normalise_fact_date(fact.get("valid_until"))
+        if valid_from:
+            candidate["valid_from"] = valid_from
+        if valid_until:
+            candidate["valid_until"] = valid_until
+        candidate.update(evidence_lib.fact_evidence_fields(verdict, quote, chunk_index=chunk_index))
+        candidate["origin"] = "llm"
+        if verdict.get("code"):
+            hold("property", f"{entity_name}.{prop_name}", entity_type, verdict, candidate)
+            continue
+        result.properties.append(candidate)
 
     result.entities = _dedupe(result.entities, ("name", "entity_type"))
     result.properties = _dedupe(result.properties, ("entity", "property", "value"))
@@ -1366,24 +2036,70 @@ def _llm_extract_document(
     index: OntologyIndex,
     document_title: str,
     ontology_version: int,
+    *,
+    params: Optional[Dict[str, Any]] = None,
+    on_progress: Optional[Callable[[str, int, int], None]] = None,
+    cache: Optional[Any] = None,
 ) -> Optional[ExtractionResult]:
     """Read a whole document, a chunk at a time, under a stated budget.
 
     Returns ``None`` only when no chunk produced anything, so the caller can
     tell "the model is unreachable" from "the document yielded nothing". A
     partial read returns what it read and says so in ``coverage``.
+
+    ``params`` are the resolved per-document parameters (defaults from the
+    deployment settings, overridden by the document's own settings). Coverage
+    records every chunk that was attempted with what it yielded, so the
+    extraction efficiency of one run can be read without the server logs.
     """
-    specs = chunking.chunk_text(text, max_tokens=LLM_CHUNK_TOKENS)
+    p = resolve_params(params)
+
+    def report(stage: str, done: int, total: int) -> None:
+        if on_progress is not None:
+            on_progress(stage, done, total)
+
+    cache_hits_start = int(getattr(cache, "hits", 0) or 0) if cache is not None else 0
+    specs = chunking.chunk_text(text, max_tokens=int(p["llm_chunk_tokens"]))
     if not specs:
+        report("reading document with the model", 0, 1)
         # No structure to chunk: fall back to the bounded excerpt, which is what
         # this pass did before chunking and is still better than nothing.
-        return _llm_extract(text, index, document_title, ontology_version)
+        fallback = _llm_extract(
+            text,
+            index,
+            document_title,
+            ontology_version,
+            entity_budget=int(p["entity_budget"]),
+            triple_budget=int(p["triple_budget"]),
+            property_budget=int(p["property_budget"]),
+            chars_limit=int(p["llm_chars"]),
+            reply_tokens=int(p["max_tokens"]),
+            evidence_policy=p.get("evidence_policy"),
+            cache=cache,
+        )
+        report("reading document with the model", 1, 1)
+        return fallback
 
     total_chars = sum(len(spec.text) for spec in specs)
     if len(specs) == 1:
         # One chunk is the old behaviour exactly, including its budgets: no
         # reason to shrink a request that the budget already fits.
-        single = _llm_extract(specs[0].text, index, document_title, ontology_version)
+        report("reading document with the model", 0, 1)
+        single = _llm_extract(
+            specs[0].text,
+            index,
+            document_title,
+            ontology_version,
+            entity_budget=int(p["entity_budget"]),
+            triple_budget=int(p["triple_budget"]),
+            property_budget=int(p["property_budget"]),
+            chars_limit=int(p["llm_chars"]),
+            reply_tokens=int(p["max_tokens"]),
+            chunk_index=0,
+            evidence_policy=p.get("evidence_policy"),
+            cache=cache,
+        )
+        report("reading document with the model", 1, 1)
         if single is not None:
             single.coverage = {
                 "chunks": 1,
@@ -1392,13 +2108,28 @@ def _llm_extract_document(
                 "chars_read": len(specs[0].text),
                 "coverage": 1.0,
                 "truncated": False,
+                "llm_cache_hits": int(getattr(cache, "hits", 0) or 0) - cache_hits_start
+                if cache is not None
+                else 0,
+                "chunk_records": [
+                    {
+                        "chunk_index": 0,
+                        "position": 1,
+                        "heading": (getattr(specs[0], "heading", "") or ""),
+                        "chars": len(specs[0].text),
+                        "status": "ok",
+                        "entities": len(single.entities),
+                        "triples": len(single.triples),
+                        "properties": len(single.properties),
+                    }
+                ],
             }
         return single
 
     ranked = sorted(
         range(len(specs)), key=lambda i: _chunk_priority(specs[i].text), reverse=True
     )
-    limit = max(1, LLM_MAX_CHUNKS)
+    limit = max(1, int(p["llm_max_chunks"]))
     # A fact has a number in it far more often than not, and a document's budget
     # is the scarce resource. When there are more numeric spans than the budget
     # allows, the budget goes to them; when there are fewer, the remaining slots
@@ -1409,22 +2140,47 @@ def _llm_extract_document(
     else:
         remaining = [i for i in ranked if i not in set(numeric)]
         chosen = sorted(numeric + remaining[: limit - len(numeric)])
-    deadline = time.monotonic() + max(10.0, LLM_DOC_BUDGET_SECONDS)
+    deadline = time.monotonic() + max(10.0, float(p["llm_budget_seconds"]))
 
     merged: Optional[ExtractionResult] = None
     read = 0
     stopped_for_time = False
+    chunk_records: List[Dict[str, Any]] = []
+    report(
+        f"reading {len(chosen)} of {len(specs)} chunk(s) with the model",
+        0,
+        len(chosen),
+    )
     for position, index_of_chunk in enumerate(chosen):
         if time.monotonic() >= deadline:
             stopped_for_time = True
-            break
         spec = specs[index_of_chunk]
+        heading = (getattr(spec, "heading", "") or "").strip()
+        report(
+            f"model read: chunk {position + 1} of {len(chosen)}"
+            + (f" — {heading}" if heading else ""),
+            position,
+            len(chosen),
+        )
+        if stopped_for_time:
+            chunk_records.append(
+                {
+                    "chunk_index": index_of_chunk,
+                    "position": position + 1,
+                    "heading": heading,
+                    "chars": len(spec.text),
+                    "status": "skipped_time",
+                    "entities": 0,
+                    "triples": 0,
+                    "properties": 0,
+                }
+            )
+            break
         label = f"{document_title} [part {position + 1}/{len(chosen)}]"
         # A section that overflows into several chunks carries its heading only
         # in the first. The model is told which section a continuation chunk
         # belongs to; the chunk text itself is left untouched so its embedding
         # does not repeat a heading on every chunk.
-        heading = (getattr(spec, "heading", "") or "").strip()
         if heading and not spec.text.lstrip().startswith(heading):
             label = f"{document_title} · {heading} [part {position + 1}/{len(chosen)}]"
         part = _llm_extract(
@@ -1432,9 +2188,33 @@ def _llm_extract_document(
             index,
             label,
             ontology_version,
-            entity_budget=LLM_CHUNK_ENTITY_BUDGET,
-            triple_budget=LLM_CHUNK_TRIPLE_BUDGET,
-            property_budget=LLM_CHUNK_PROPERTY_BUDGET,
+            entity_budget=int(p["chunk_entities"]),
+            triple_budget=int(p["chunk_triples"]),
+            property_budget=int(p["chunk_properties"]),
+            # The excerpt limit is for the single-chunk fallback; a chunk must
+            # arrive whole so what the model sees is what the chunker produced.
+            chars_limit=len(spec.text),
+            reply_tokens=int(p["max_tokens"]),
+            chunk_index=index_of_chunk,
+            evidence_policy=p.get("evidence_policy"),
+            cache=cache,
+        )
+        chunk_records.append(
+            {
+                "chunk_index": index_of_chunk,
+                "position": position + 1,
+                "heading": heading,
+                "chars": len(spec.text),
+                "status": "ok" if part is not None else "failed",
+                "entities": len(part.entities) if part else 0,
+                "triples": len(part.triples) if part else 0,
+                "properties": len(part.properties) if part else 0,
+            }
+        )
+        report(
+            f"model read: chunk {position + 1} of {len(chosen)} done",
+            position + 1,
+            len(chosen),
         )
         if part is None:
             # A transport failure on one chunk does not invalidate the others;
@@ -1459,6 +2239,12 @@ def _llm_extract_document(
         # number, so "coverage 0.03" can be told from "coverage 0.03 and every
         # numeric span was read".
         "numeric_spans": len(numeric),
+        "llm_cache_hits": int(getattr(cache, "hits", 0) or 0) - cache_hits_start
+        if cache is not None
+        else 0,
+        # Per-chunk yield for this run: the record a curator reads to see which
+        # chunks produced facts and which were read without finding any.
+        "chunk_records": chunk_records[:500],
     }
     if len(chosen) < len(specs):
         merged.degraded = (
@@ -1478,7 +2264,11 @@ def _gazetteer_enabled() -> bool:
 
 
 def _discover_names(
-    text: str, index: OntologyIndex, ontology_version: int
+    text: str,
+    index: OntologyIndex,
+    ontology_version: int,
+    *,
+    enabled: Optional[bool] = None,
 ) -> ExtractionResult:
     """Names the text contains, from the vocabulary the deployment ships.
 
@@ -1490,7 +2280,8 @@ def _discover_names(
     them in the mentioned tier rather than as assertions.
     """
     result = ExtractionResult(method="gazetteer", ontology_version=ontology_version)
-    if not _gazetteer_enabled() or not text:
+    use_gazetteer = _gazetteer_enabled() if enabled is None else bool(enabled)
+    if not use_gazetteer or not text:
         return result
     for item in gazetteer_discovery.discover(
         text, available_types=index.types.keys()
@@ -1503,7 +2294,11 @@ def _discover_names(
 # Public entry point
 # ----------------------------------------------------------------------
 def extraction_mode() -> str:
-    return (os.getenv("KB_EXTRACTION_MODE") or "rules").strip().lower()
+    # ``auto`` by default: rules first, and the model only when the rules pass
+    # produced no fact. ``rules`` alone records gazetteer entity mentions and no
+    # triple or property from a prose document — an instance left on the old
+    # default showed "0 triples extracted" for every PDF, which read as broken.
+    return (os.getenv("KB_EXTRACTION_MODE") or "auto").strip().lower()
 
 
 def extract_document(
@@ -1513,22 +2308,40 @@ def extract_document(
     document_title: str = "",
     ontology_version: int = 0,
     mode: Optional[str] = None,
+    params: Optional[Dict[str, Any]] = None,
+    on_progress: Optional[Callable[[str, int, int], None]] = None,
+    llm_cache: Optional[Any] = None,
 ) -> ExtractionResult:
     """Extract ontology-bound facts from one document's text.
 
-    ``mode``: ``rules`` (default), ``llm``, or ``auto`` (rules; if they produced
-    nothing, try the LLM). The returned result always carries the rules facts,
-    with ``method`` saying what actually produced them.
+    ``mode``: ``auto`` (rules; if they produced no fact, try the LLM), ``llm``,
+    or ``rules``. ``params`` are optional per-document overrides of the
+    extraction parameters (see ``DOCUMENT_PARAM_SPECS``); unspecified keys use
+    the deployment defaults. The returned result carries the effective
+    parameters and says in ``method`` what actually produced the facts.
     """
-    mode = (mode or extraction_mode()).lower()
+    resolved = resolve_params(params)
+    mode = (mode or resolved["mode"] or extraction_mode()).lower()
+
+    def report(stage: str, done: int, total: int) -> None:
+        if on_progress is not None:
+            on_progress(stage, done, total)
+
+    report("extracting facts", 0, 100)
+    if mode not in {"auto", "rules", "llm"}:
+        mode = extraction_mode()
     language = detect_language(text)
     supported = language_supported(language)
 
     def finish(result: ExtractionResult) -> ExtractionResult:
+        report("validating extracted facts", 0, 1)
         result.language = language
         result.language_supported = supported
-        if _gazetteer_enabled():
-            mentioned = _discover_names(text, index, ontology_version)
+        result.params = dict(resolved)
+        if resolved["gazetteer"]:
+            mentioned = _discover_names(
+                text, index, ontology_version, enabled=True
+            )
             if mentioned.entities:
                 result.entities = _merge_declarations(
                     list(result.entities) + mentioned.entities, index
@@ -1545,24 +2358,42 @@ def extract_document(
             )
         )
 
-    rules = _extract_lines(text, index, document_title, ontology_version)
+    report("applying deterministic extraction rules", 0, 100)
+    rules = _extract_lines(
+        text,
+        index,
+        document_title,
+        ontology_version,
+        prose_relations=resolved["prose_relations"],
+        max_chars=int(resolved["max_chars"]),
+    )
+    # A sub-step of extraction must not report itself as complete (1 of 1),
+    # because the outer reporter scales the whole extraction phase by
+    # done/total and the model pass has not started yet.
+    report("applying deterministic extraction rules", 1, 100)
 
-    # A converted record file (IATI activities, feeds, any record-oriented XML)
-    # is a nested bullet outline, not prose: the table and heading passes above
-    # find nothing in it. The outline reader turns it into typed facts.
-    from app.services.kb import iati as iati_lib
+    # A converted record file (any record-oriented XML) is a nested bullet
+    # outline, not prose: the table and heading passes above find nothing in it.
+    # The generic outline reader matches the outline against whatever ontology
+    # this knowledge base has selected.
+    from app.services.kb import xml_outline as outline_lib
 
-    if iati_lib.looks_like_iati(text):
-        iati = iati_lib.extract_iati(
+    if outline_lib.looks_like_outline(text, index):
+        report("reading structured XML outline against the ontology", 0, 100)
+        outline = outline_lib.extract_outline(
             text, index, document_title=document_title, ontology_version=ontology_version
         )
-        rules = _merge_iati(rules, iati)
+        rules = _merge_outline(rules, outline)
+        report("reading structured XML outline against the ontology", 1, 100)
 
     if mode == "rules":
         return finish(_merge_with_entities(rules, index, ontology_version))
 
     if mode == "llm":
-        llm = _llm_extract_document(text, index, document_title, ontology_version)
+        llm = _llm_extract_document(
+            text, index, document_title, ontology_version,
+            params=resolved, on_progress=on_progress, cache=llm_cache,
+        )
         if llm is None:
             rules.degraded = "llm unavailable; rules used"
             rules.method = "rules"
@@ -1570,11 +2401,12 @@ def extract_document(
         combined = _combine(rules, llm)
         combined.coverage = llm.coverage
         combined.degraded = llm.degraded
-        # An IATI record file's facts come from the outline reader, which is
-        # deterministic and complete; the model pass adds nothing there, so the
-        # method keeps naming the reader that produced the structure.
-        if rules.method == "rules+iati":
-            combined.method = "rules+iati+llm"
+        # A structured XML record file's facts come from the outline reader,
+        # which is deterministic and complete; the model pass adds nothing
+        # there, so the method keeps naming the reader that produced the
+        # structure.
+        if rules.method in {"rules+xml", "rules+iati"}:
+            combined.method = "rules+xml+llm"
         elif llm.coverage.get("chunks", 0) > 1:
             combined.method = "rules+llm+chunked"
         return finish(_merge_with_entities(combined, index, ontology_version))
@@ -1585,9 +2417,12 @@ def extract_document(
     # property value at all — and because a declared name made the result
     # non-empty, the model was never consulted on the prose. That is what left
     # the graph with nothing to compare and therefore no contradictions.
-    if rules.properties or len(rules.triples) >= RULES_MIN_TRIPLES:
+    if rules.properties or len(rules.triples) >= resolved["rules_min_triples"]:
         return finish(_merge_with_entities(rules, index, ontology_version))
-    llm = _llm_extract_document(text, index, document_title, ontology_version)
+    llm = _llm_extract_document(
+        text, index, document_title, ontology_version,
+        params=resolved, on_progress=on_progress, cache=llm_cache,
+    )
     if llm is None:
         return finish(_merge_with_entities(rules, index, ontology_version))
     combined = _combine(rules, llm)
@@ -1598,7 +2433,7 @@ def extract_document(
     return finish(_merge_with_entities(combined, index, ontology_version))
 
 
-def _merge_iati(rules: ExtractionResult, iati: ExtractionResult) -> ExtractionResult:
+def _merge_outline(rules: ExtractionResult, outline: ExtractionResult) -> ExtractionResult:
     """Combine the outline facts with whatever the prose passes found.
 
     ``method`` names both, because a reader of the extraction record is entitled
@@ -1606,18 +2441,20 @@ def _merge_iati(rules: ExtractionResult, iati: ExtractionResult) -> ExtractionRe
     table. The reasons a fact was not kept stay on the result.
     """
     combined = ExtractionResult(
-        triples=rules.triples + iati.triples,
-        properties=rules.properties + iati.properties,
-        entities=rules.entities + iati.entities,
-        unmapped=rules.unmapped + iati.unmapped,
-        method="rules+iati",
-        degraded=rules.degraded or iati.degraded,
-        ontology_version=max(rules.ontology_version, iati.ontology_version),
+        triples=rules.triples + outline.triples,
+        properties=rules.properties + outline.properties,
+        entities=rules.entities + outline.entities,
+        unmapped=rules.unmapped + outline.unmapped,
+        rejected=rules.rejected + outline.rejected,
+        method="rules+xml",
+        degraded=rules.degraded or outline.degraded,
+        ontology_version=max(rules.ontology_version, outline.ontology_version),
     )
     combined.triples = _dedupe(combined.triples, ("subject", "predicate", "object"))
     combined.properties = _dedupe(combined.properties, ("entity", "property", "value"))
     combined.entities = _dedupe(combined.entities, ("name", "entity_type"))
     combined.unmapped = _dedupe(combined.unmapped, ("kind", "label"))
+    combined.rejected = _dedupe_rejected(combined.rejected)
     return combined
 
 
@@ -1627,6 +2464,7 @@ def _combine(rules: ExtractionResult, llm: ExtractionResult) -> ExtractionResult
         properties=rules.properties + llm.properties,
         entities=rules.entities + llm.entities,
         unmapped=rules.unmapped + llm.unmapped,
+        rejected=rules.rejected + llm.rejected,
         method="rules+llm",
         degraded=None,
         ontology_version=max(rules.ontology_version, llm.ontology_version),
@@ -1635,7 +2473,29 @@ def _combine(rules: ExtractionResult, llm: ExtractionResult) -> ExtractionResult
     combined.properties = _dedupe(combined.properties, ("entity", "property", "value"))
     combined.entities = _dedupe(combined.entities, ("name", "entity_type"))
     combined.unmapped = _dedupe(combined.unmapped, ("kind", "label"))
+    combined.rejected = _dedupe_rejected(combined.rejected)
     return combined
+
+
+def _dedupe_rejected(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    seen = set()
+    out: List[Dict[str, Any]] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            out.append({"reason": str(item), "code": "validation_failed"})
+            continue
+        key = (
+            item.get("kind"),
+            item.get("name"),
+            item.get("entity_type"),
+            item.get("reason"),
+            item.get("code"),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
 
 
 def _merge_with_entities(

@@ -6,7 +6,7 @@ of them and can switch later; the smaller one is the default.
 | File | Preset | Size | Use |
 |---|---|---|---|
 | `core-knowledge-ontology.ttl` | `core` **(default)** | 24 classes, 12 relations | Any knowledge base. General purpose. |
-| `unhcr-knowledge-ontology.ttl` | `unhcr` | 83 classes, 137 relations | A deployment that is UNHCR, and the demo instance. |
+| `unhcr-knowledge-ontology.ttl` | `unhcr` | 123 classes, 165 relations | A deployment that is UNHCR, and the demo instance. |
 
 ## The core starter ontology
 
@@ -64,7 +64,106 @@ two would produce one neither describes. Documents and entities already extracte
 are kept; a type the new vocabulary does not declare becomes an unmapped signal.
 
 Omitted, the preset is the one the instance was created with — "re-apply preset"
-on a core instance does not install the UNHCR taxonomy.
+on a core instance does not install the UNHCR taxonomy. On an instance whose
+ontology was uploaded, omitting the preset is refused rather than silently
+replacing it with core; name `core` or `unhcr` explicitly to replace it.
+
+### Blank and uploaded ontologies
+
+A knowledge base can be created blank (`ontology_preset: "empty"`) or from a
+Turtle `.ttl` file (`ontology_ttl`, or the UI's *Upload my own ontology*
+option). `POST /api/v1/kb/ontology/validate` checks a file before anything is
+created and returns `valid`, `errors`, `warnings`, `stats` and a summary.
+Validation parses the Turtle (default `:` prefix or one declared prefix for the
+ontology, `a` or `rdf:type`), requires at least one `owl:Class` declaration, and
+rejects duplicate class names, relationships whose `rdfs:range` is not a
+declared class, RDF/XML or JSON uploads, and unbalanced quotes. Warnings cover
+missing descriptions, unknown parents/domains and relationships without a
+range. A valid uploaded ontology gets default card templates for its concrete
+types (at most 24).
+
+`POST /api/v1/kb/instances/{id}/ontology/import-ttl` runs the same validation
+and publishes the file as a new ontology version, which is how a blank instance
+acquires its vocabulary later. Card templates are not generated automatically
+for an uploaded ontology: pass `generate_templates: true` to the import (or to
+instance creation) to generate a default template for each card-worthy type, or
+create templates from the Card templates panel — including with the guided AI
+assistant, which drafts a template from a brief and shows its reasoning.
+
+### Exporting as Turtle
+
+`GET /api/v1/kb/instances/{id}/ontology/export.ttl` downloads the published
+ontology as a Turtle file (`text/turtle`, `Content-Disposition: attachment`).
+It serialises the same subset the reader understands — `owl:Ontology`,
+`owl:Class`, datatype and object properties with domain/range and SKOS concept
+schemes — so an exported file can be edited and re-imported, or uploaded into
+another knowledge base. The Ontology panel's **Export Turtle (.ttl)** button
+calls the same endpoint. Export reflects the published version; unsaved editor
+changes must be published first.
+
+### Constraints
+
+The parser understands the declaration-level constraints a knowledge base can
+enforce deterministically:
+
+- `owl:disjointWith :OtherClass` — two classes cannot be the same entity;
+  symmetrised during extraction, so a relationship expecting one and receiving
+  its disjoint sibling is rejected with code `disjoint_types`.
+- `owl:IrreflexiveProperty` / `owl:AsymmetricProperty` (or `:irreflexive "true"`)
+  on a relationship — an entity cannot relate to itself; self-loop triples are
+  rejected with `irreflexive_relation`.
+- `:required "true"` on a datatype property — surfaced as a missing-required
+  check in ingestion advice rather than a hard rejection.
+- `:allowedValues "A, B, C"` (or `:enum`) and `:pattern "regex"` on a datatype
+  property — a value outside the set/pattern is rejected with
+  `value_not_allowed` / `value_pattern_mismatch`.
+- `owl:hasKey` / `:keys` — identity keys (see below).
+
+All of these round-trip through Turtle export/import (`:required`,
+`:allowedValues`, `:pattern`, `owl:disjointWith`, `owl:IrreflexiveProperty`,
+`owl:AsymmetricProperty`).
+
+### Identity keys (`owl:hasKey`)
+
+A class can declare what makes two records the same thing across documents:
+
+```turtle
+:IATIActivity a owl:Class ;
+  owl:hasKey ( :hasIATIIdentifier ) .
+```
+
+`:keys "property1, property2"` is accepted as an editor-friendly spelling of
+the same declaration. When all key values of an entity are known from the
+document's property facts, entity resolution matches an existing node on the
+key even if the display name differs (the other name is kept as an alias in the
+entity provenance), and a new node gets a deterministic id derived from
+`(entity_type, key values)` instead of a random one. An incomplete key falls
+back to name resolution. Classes inherit their ancestors' keys. The HKO keys
+`IATIActivity` on `hasIATIIdentifier`, `Organisation` on `orgRef` and `Country`
+on `iso3`; `:xmlBinding` continues to describe where the values come from in an
+XML outline.
+
+### XML outline bindings
+
+The ontology can tell the generic XML outline reader where a term lives in a
+converted XML document with the optional annotation property `:xmlBinding`.
+On a class it lists the element tags that instantiate the class (for example
+`:IndicatorObservation :xmlBinding "baseline || target || actual || period"`);
+on a property it is a small path relative to the class's element
+(`activity-date[type=1,2]/@iso-date`, `value/@currency`,
+`period-start/@iso-date || @iso-date`). Where no annotation is present the
+reader falls back to normalized name matching between element tags, attributes
+and ontology names. A term bound this way is preserved by ontology export and
+import, and no IATI-specific code lives in the application.
+
+The HKO also declares the N-ary measurement links used by the reader:
+`:hasObservation` / `:observationOf` connect an `:Indicator` to its
+`:IndicatorObservation` records, `:hasIndicatorObservation` /
+`:indicatorObservationOf` connect those observations to their `:IATIActivity`,
+and `:hasDisaggregation` connects an observation to a
+`:DisaggregationDimension`. Each indicator name is accepted by a type-specific
+validation rule because measurement definitions are statements, not short
+entity names.
 
 ---
 

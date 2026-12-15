@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { kbDelete, kbGet, kbPatch, kbPost, statusTone, formatDate } from "../kbApi";
 import PageHistory from "./PageHistory";
 import PageDiscussion from "./PageDiscussion";
+import CardGraphNodes, { type CardGraphNode } from "./CardGraphNodes";
+import SectionLinksEditor, { type ResolvedSectionLink } from "./SectionLinksEditor";
 import type { KBInstance } from "../WorkspacePage";
 
 interface EvidenceItem {
@@ -24,6 +26,8 @@ interface PageSection {
   /** narrative = generated prose; evidence = deterministic fallback; gap = no evidence. */
   mode?: "narrative" | "evidence" | "gap" | string;
   citations?: string[];
+  // Explicit bindings to graph nodes/properties, resolved with display names.
+  links?: ResolvedSectionLink[];
   evidence?: EvidenceItem[];
   generated_at?: string | null;
   narrative_error?: string | null;
@@ -33,6 +37,10 @@ interface PageSection {
 interface Page {
   id: string;
   entity_id: string | null;
+  // Additional graph nodes the card is built on, beyond the primary entity_id.
+  linked_entity_ids?: string[];
+  graph_nodes?: CardGraphNode[];
+  primary_node?: { id: string; name: string; entity_type: string } | null;
   template_id: string | null;
   card_code: string | null;
   entity_type: string;
@@ -325,6 +333,15 @@ export default function WikiPanel({
     if (!page) return;
     const data = await kbGet<Page>(`/instances/${instance.id}/pages/${page.id}`);
     setPage(data);
+    await load({ silent: true });
+    await onChanged();
+  };
+
+  // Apply a page payload returned by a link/graph-node mutation: the server
+  // resolved links and nodes, so replace state without a second round-trip.
+  const applyPageUpdate = async (next: Page, message?: string) => {
+    setPage(next);
+    if (message) setNotice(message);
     await load({ silent: true });
     await onChanged();
   };
@@ -904,6 +921,13 @@ export default function WikiPanel({
                       <p className="ds-card__description">
                         {page.card_code} · {page.entity_type} · version {page.version} · ontology v{page.ontology_version}
                       </p>
+                      <CardGraphNodes
+                        instance={instance}
+                        pageId={page.id}
+                        nodes={page.graph_nodes || []}
+                        linkedIds={page.linked_entity_ids || []}
+                        onChanged={(next, message) => applyPageUpdate(next, message)}
+                      />
                     </div>
                     <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-1)", alignItems: "flex-end" }}>
                       <span className={`ds-badge ${statusTone(page.status)}`}>{page.status}</span>
@@ -1059,11 +1083,31 @@ export default function WikiPanel({
                             Cancel
                           </button>
                         </div>
+                        <SectionLinksEditor
+                          instance={instance}
+                          pageId={page.id}
+                          sectionKey={key}
+                          links={section.links || []}
+                          nodes={page.graph_nodes || []}
+                          onChanged={(next, message) => applyPageUpdate(next, message)}
+                          onRegenerate={() => regenerateSection(key)}
+                        />
                       </div>
                     ) : (
                       <div className="kb-prose" style={{ marginTop: "var(--space-2)" }}>
                         {section.content}
                       </div>
+                    )}
+                    {(section.links || []).length > 0 && editing?.key !== key && (
+                      <p className="ds-field__hint" style={{ marginTop: "var(--space-1)", display: "flex", gap: "var(--space-1)", flexWrap: "wrap", alignItems: "center" }}>
+                        <span>Graph links:</span>
+                        {(section.links || []).map((link, index) => (
+                          <span key={`${link.entity_id}-${link.property || "node"}-${index}`} className={`ds-badge ${link.exists === false ? "ds-badge--danger" : ""}`}>
+                            {link.exists === false ? `missing node` : link.entity_name || link.entity_id}
+                            {link.property ? ` · ${link.property}` : " · whole node"}
+                          </span>
+                        ))}
+                      </p>
                     )}
                     {section.stale_facts?.length ? (
                       <p className="ds-field__hint" style={{ color: "var(--color-warning)" }}>

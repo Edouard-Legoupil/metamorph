@@ -60,6 +60,22 @@ export async function kbOpenOriginal(path: string, filename?: string | null): Pr
   window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
+/**
+ * Read a chosen file as text.
+ *
+ * `Blob.text()` is the modern path; the FileReader fallback keeps older
+ * browsers and the jsdom test environment working without a shim.
+ */
+export function readFileText(file: File): Promise<string> {
+  if (typeof file.text === "function") return file.text();
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => reject(reader.error ?? new Error("Could not read the file"));
+    reader.readAsText(file);
+  });
+}
+
 export async function kbPost<T = any>(path: string, body?: any): Promise<T> {
   return parse<T>(
     await apiFetch(`${KB_BASE}${path}`, {
@@ -83,6 +99,40 @@ export async function kbPatch<T = any>(path: string, body: any): Promise<T> {
 
 export async function kbDelete<T = any>(path: string): Promise<T> {
   return parse<T>(await apiFetch(`${KB_BASE}${path}`, { method: "DELETE" }));
+}
+
+/**
+ * Download a file from the KB API and hand it to the browser.
+ *
+ * Same authenticated-fetch pattern as `kbOpenOriginal`, but always saved as a
+ * file: the server's Content-Disposition filename wins when present, and the
+ * caller's fallback is used otherwise.
+ */
+export async function kbDownload(path: string, fallbackFilename?: string): Promise<string> {
+  const resp = await apiFetch(`${KB_BASE}${path}`);
+  if (!resp.ok) {
+    let detail = `Download failed (${resp.status})`;
+    try {
+      const body = await resp.json();
+      detail = typeof body?.detail === "string" ? body.detail : detail;
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new Error(detail);
+  }
+  const blob = await resp.blob();
+  const disposition = resp.headers.get("content-disposition") || "";
+  const match = /filename="?([^";]+)"?/i.exec(disposition);
+  const filename = match ? match[1] : fallbackFilename || "download";
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  return filename;
 }
 
 /**

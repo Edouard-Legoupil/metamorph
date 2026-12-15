@@ -223,7 +223,7 @@ def test_core_card_types_all_exist_in_the_core_ontology():
 def test_the_unhcr_ontology_still_parses_unchanged():
     """The parameterisation must not alter the existing artefact's reading."""
     unhcr = onto.load_authored_ontology()
-    assert unhcr["name"] == "UNHCR Knowledge Ontology"
+    assert unhcr["name"] == "UNHCR Knowledge Ontology (HKO)"
     assert unhcr["source"] == "https://proposalgen.unhcr.org/ontology/hko"
     assert unhcr["namespace"] == "https://proposalgen.unhcr.org/ontology/hko#"
     assert unhcr["stats"]["entity_types"] >= 80

@@ -4,8 +4,7 @@ These pin the *failure* contract, not the happy path: every outbound dependency
 is optional at runtime, and the system must degrade in a way the caller can see
 rather than raising from deep inside a request.
 
-Replaces a file that asserted `app.services.ingestion_manager.docling`,
-`mineru` and a Neo4j client — none of which exist in this deployment any more.
+Every outbound dependency is optional at runtime.
 """
 
 from __future__ import annotations
@@ -86,29 +85,3 @@ def test_crawler_dependencies_all_flow_through_the_guard():
 def test_metadata_endpoint_is_never_reachable():
     with pytest.raises(net_guard.BlockedDestination):
         net_guard.check_url("http://169.254.169.254/latest/meta-data/", allowed_cidrs=[])
-
-
-# ----------------------------------------------------------------------
-# Storage: local provider round-trips a file
-# ----------------------------------------------------------------------
-def test_local_storage_returns_a_file_url_and_moves_nothing(tmp_path):
-    """The local provider is a pointer, not a copy.
-
-    The pipeline has already written the file onto the container volume; copying
-    it again would double disk use for no benefit, and moving it would break the
-    caller's path. The contract is therefore "return a resolvable file:// URL".
-    """
-    from app.services.ingestion import storage
-
-    original = tmp_path / "doc-1.pdf"
-    original.write_bytes(b"%PDF-1.4 fake")
-    location = storage.store_document(str(original))
-    assert location.startswith("file://")
-    assert location.endswith("doc-1.pdf")
-    assert original.exists()
-
-
-def test_local_storage_is_the_default_provider():
-    from app.services.ingestion import storage
-
-    assert storage.STORAGE_PROVIDER in {"local", "s3"}

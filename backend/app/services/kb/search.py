@@ -125,50 +125,111 @@ def _lexical(db: Session, instance_id: str, query: str, limit: int) -> List[Hit]
             )
         )
 
-    # Documents: title + full text, with an OR over terms so a multi-word
-    # question is not required to match contiguously (the bug the legacy ILIKE
-    # path had).
-    doc_hits: List[Hit] = []
-    conditions = []
-    for term in terms:
-        pattern = f"%{term}%"
-        conditions.append(KBRegistryDocument.title.ilike(pattern))
-        conditions.append(KBRegistryDocument.content_text.ilike(pattern))
-    documents = (
-        db.query(KBRegistryDocument)
-        .filter(
-            KBRegistryDocument.instance_id == instance_id,
-            KBRegistryDocument.status.in_(["validated", "ingested", "stale"]),
-            or_(*conditions),
-        )
-        .order_by(KBRegistryDocument.ingested_at.desc())
-        .limit(max(limit * 4, 40))
-        .all()
-    )
-    for document in documents:
-        haystack = f"{document.title or ''} {document.content_text or ''}".lower()
+    # Documents: full-text over kb_chunks (tsvector GIN, one row per matching
+    # chunk) and a trigram-backed title match. The old query scanned all
+    # 100 MB of content_text with ILIKE per term; a single term measured 586 ms
+    # on the large KB. Chunks are the unit the embedding arm already ranks, so
+    # the two arms now agree on granularity as well as by rank.
+    doc_hits: Dict[str, Hit] = {}
+    tsq = " | ".join(terms)
+    try:
+        chunk_rows = db.execute(
+            text(
+                """
+                SELECT c.document_id, c.chunk_index, c.content,
+                       ts_rank_cd(c.content_tsv, to_tsquery('simple', :tsq)) AS rank,
+                       d.title, d.canonical_url, d.status, d.publication_date
+                FROM kb_chunks c
+                JOIN kb_registry_documents d ON d.id = c.document_id
+                WHERE c.instance_id = :iid
+                  AND d.instance_id = :iid
+                  AND d.status IN ('validated', 'ingested', 'stale')
+                  AND c.content_tsv @@ to_tsquery('simple', :tsq)
+                ORDER BY rank DESC
+                LIMIT :chunk_limit
+                """
+            ),
+            {"iid": instance_id, "tsq": tsq, "chunk_limit": max(limit * 8, 80)},
+        ).mappings().all()
+    except Exception:
+        # A database not yet migrated (no content_tsv) or a non-PostgreSQL test
+        # session: fall back to the bounded ILIKE scan below.
+        chunk_rows = []
+    for row in chunk_rows:
+        document_id = row["document_id"]
+        if document_id in doc_hits:
+            continue
+        content = row["content"] or ""
+        haystack = f"{row['title'] or ''} {content}".lower()
         matched = sum(1 for term in terms if term in haystack)
-        doc_hits.append(
-            Hit(
-                key=f"document:{document.id}",
-                kind="document",
-                payload={
-                    "kind": "document",
-                    "document_id": document.id,
-                    "title": document.title,
-                    "url": document.canonical_url,
-                    "snippet": _excerpt(haystack, terms),
-                    "status": document.status,
-                    "published_at": document.publication_date.isoformat()
-                    if document.publication_date
-                    else None,
-                },
-                lexical_score=matched / len(terms),
+        if not matched:
+            continue
+        doc_hits[document_id] = Hit(
+            key=f"document:{document_id}",
+            kind="document",
+            payload={
+                "kind": "document",
+                "document_id": document_id,
+                "title": row["title"],
+                "url": row["canonical_url"],
+                "snippet": _excerpt(content, terms),
+                "status": row["status"],
+                "published_at": row["publication_date"].isoformat()
+                if row["publication_date"]
+                else None,
+                "chunk_index": row["chunk_index"],
+            },
+            lexical_score=matched / len(terms) + min(float(row["rank"] or 0), 1.0) * 0.01,
+        )
+        if len(doc_hits) >= max(limit * 4, 40):
+            break
+
+    # Title matches (trigram GIN when pg_trgm is installed, ILIKE otherwise).
+    try:
+        title_conditions = [KBRegistryDocument.title.ilike(f"%{term}%") for term in terms]
+        title_docs = (
+            db.query(KBRegistryDocument)
+            .filter(
+                KBRegistryDocument.instance_id == instance_id,
+                KBRegistryDocument.status.in_(["validated", "ingested", "stale"]),
+                or_(*title_conditions),
             )
+            .order_by(KBRegistryDocument.ingested_at.desc())
+            .limit(max(limit * 4, 40))
+            .all()
+        )
+    except Exception:
+        title_docs = []
+    for document in title_docs:
+        if document.id in doc_hits:
+            hit = doc_hits[document.id]
+            hit.lexical_score = max(hit.lexical_score, sum(
+                1 for term in terms if term in (document.title or "").lower()
+            ) / len(terms))
+            continue
+        haystack = f"{document.title or ''} {document.snippet or ''}".lower()
+        matched = sum(1 for term in terms if term in haystack)
+        if not matched:
+            continue
+        doc_hits[document.id] = Hit(
+            key=f"document:{document.id}",
+            kind="document",
+            payload={
+                "kind": "document",
+                "document_id": document.id,
+                "title": document.title,
+                "url": document.canonical_url,
+                "snippet": _excerpt(haystack, terms),
+                "status": document.status,
+                "published_at": document.publication_date.isoformat()
+                if document.publication_date
+                else None,
+            },
+            lexical_score=matched / len(terms),
         )
 
     combined = sorted(
-        card_hits + doc_hits, key=lambda hit: hit.lexical_score, reverse=True
+        card_hits + list(doc_hits.values()), key=lambda hit: hit.lexical_score, reverse=True
     )[:limit]
     for position, hit in enumerate(combined, start=1):
         hit.lexical_rank = position
@@ -244,21 +305,39 @@ def _semantic(
         return [], "embedding server unavailable"
 
     literal = "[" + ",".join(repr(float(v)) for v in vector) + "]"
+    from app.services.kb import vectors
+
+    vectors.configure_session(db)
+    dims = vectors.dimensions()
     try:
         rows = db.execute(
             text(
-                """
+                f"""
                 SELECT document_id, metadata,
-                       1 - (embedding <=> CAST(:q AS vector)) AS similarity
+                       1 - (embedding::halfvec({dims}) <=> CAST(:q AS halfvec({dims}))) AS similarity
                 FROM document_embeddings
-                ORDER BY embedding <=> CAST(:q AS vector)
+                ORDER BY embedding::halfvec({dims}) <=> CAST(:q AS halfvec({dims}))
                 LIMIT :limit
                 """
             ),
             {"q": literal, "limit": max(limit * 3, 30)},
         ).fetchall()
     except Exception as exc:  # table missing on a partially provisioned database
-        return [], f"vector index unavailable: {str(exc)[:120]}"
+        try:
+            rows = db.execute(
+                text(
+                    """
+                    SELECT document_id, metadata,
+                           1 - (embedding <=> CAST(:q AS vector)) AS similarity
+                    FROM document_embeddings
+                    ORDER BY embedding <=> CAST(:q AS vector)
+                    LIMIT :limit
+                    """
+                ),
+                {"q": literal, "limit": max(limit * 3, 30)},
+            ).fetchall()
+        except Exception:
+            return [], f"vector index unavailable: {str(exc)[:120]}"
 
     hits: List[Hit] = []
     seen = set()

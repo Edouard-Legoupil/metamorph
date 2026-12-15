@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { kbGet, kbPost, kbPut, statusTone } from "../kbApi";
+import { kbDownload, kbGet, kbPost, kbPut, readFileText, statusTone } from "../kbApi";
 import DesignAssistantPanel from "./DesignAssistantPanel";
 import {
   Dialog,
@@ -105,6 +105,7 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
   const [dirty, setDirty] = useState(false);
   const [unmapped, setUnmapped] = useState<Unmapped[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
 
@@ -218,6 +219,8 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
     const label =
       chosen === "unhcr"
         ? "the authored UNHCR Knowledge Ontology (80+ types) and its six card templates"
+        : chosen === "empty"
+        ? "a blank ontology (no entity types and no card templates)"
         : "the Core starter ontology and its generated card templates";
     if (
       !window.confirm(
@@ -233,6 +236,75 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
       await kbPost(`/instances/${instance.id}/ontology/preset`, { preset: chosen });
       await load();
       await onChanged();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const exportTtl = async () => {
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const version = data?.ontology?.version ?? 0;
+      const filename = await kbDownload(
+        `/instances/${instance.id}/ontology/export.ttl`,
+        `${instance.slug || instance.id}-ontology-v${version}.ttl`
+      );
+      setNotice(`Exported ontology v${version} as ${filename}.`);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const importTtl = async (file: File | undefined) => {
+    if (!file) return;
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const text = await readFileText(file);
+      const report = await kbPost<{
+        valid: boolean;
+        errors: string[];
+        warnings: string[];
+        stats: { entity_types?: number; relationships?: number; datatype_properties?: number };
+        summary?: { name?: string | null };
+        template_types?: string[];
+      }>("/ontology/validate", { ttl: text, filename: file.name });
+      if (!report.valid) {
+        setError(
+          `The uploaded ontology is not valid: ${report.errors.join(" ")}`
+        );
+        return;
+      }
+      const name = report.summary?.name || file.name;
+      if (
+        !window.confirm(
+          `Replace the current ontology with “${name}” (${report.stats.entity_types ?? 0} entity types, ` +
+            `${report.stats.relationships ?? 0} relationships)?\n\n` +
+            "This publishes a new version. Card templates are not generated automatically — " +
+            "create them in Card templates afterwards (guided with AI or as defaults)."
+        )
+      )
+        return;
+      const result = await kbPost<{ templates?: number; template_types?: string[] }>(
+        `/instances/${instance.id}/ontology/import-ttl`,
+        { ttl: text, filename: file.name }
+      );
+      await load();
+      await onChanged();
+      const candidates = result.template_types?.length ?? 0;
+      setNotice(
+        `Imported “${name}” from ${file.name}. No card templates were generated` +
+          (candidates
+            ? ` — create them in Card templates when ready (${candidates} concrete type(s) can carry a template).`
+            : ".")
+      );
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -320,6 +392,12 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
           <p className="ds-alert__body">{error}</p>
         </div>
       )}
+      {notice && (
+        <div className="ds-alert ds-alert--success" role="status">
+          <i className="fa-solid fa-circle-check" aria-hidden="true" />
+          <p className="ds-alert__body" style={{ margin: 0 }}>{notice}</p>
+        </div>
+      )}
 
       <div className="ds-card">
         <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-3)", justifyContent: "space-between" }}>
@@ -331,15 +409,28 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
             </p>
           </div>
           <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className="ds-btn ds-btn--secondary ds-btn--sm"
-              onClick={() => applyPreset(data?.preset || "core")}
-              disabled={busy}
-              title="Replace this ontology with the preset the instance started from"
-            >
-              Re-apply {data?.preset === "unhcr" ? "UNHCR" : "Core"} preset
-            </button>
+            {(data?.preset === "core" || data?.preset === "unhcr") && (
+              <button
+                type="button"
+                className="ds-btn ds-btn--secondary ds-btn--sm"
+                onClick={() => applyPreset(data?.preset || "core")}
+                disabled={busy}
+                title="Replace this ontology with the preset the instance started from"
+              >
+                Re-apply {data?.preset === "unhcr" ? "UNHCR" : "Core"} preset
+              </button>
+            )}
+            {data?.preset !== "core" && (
+              <button
+                type="button"
+                className="ds-btn ds-btn--ghost ds-btn--sm"
+                onClick={() => applyPreset("core")}
+                disabled={busy}
+                title="Replace this ontology with the Core starter ontology"
+              >
+                Use Core ontology
+              </button>
+            )}
             {data?.preset !== "unhcr" && (
               <button
                 type="button"
@@ -351,6 +442,35 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
                 Use UNHCR ontology
               </button>
             )}
+            <input
+              id="ontology-ttl-input"
+              type="file"
+              accept=".ttl,.turtle,text/turtle"
+              style={{ display: "none" }}
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                importTtl(file);
+              }}
+            />
+            <button
+              type="button"
+              className="ds-btn ds-btn--secondary ds-btn--sm"
+              onClick={() => document.getElementById("ontology-ttl-input")?.click()}
+              disabled={busy}
+              title="Validate a Turtle (.ttl) ontology and publish it as a new version"
+            >
+              Import Turtle (.ttl)
+            </button>
+            <button
+              type="button"
+              className="ds-btn ds-btn--secondary ds-btn--sm"
+              onClick={exportTtl}
+              disabled={busy}
+              title="Download this knowledge base's published ontology as a Turtle (.ttl) file"
+            >
+              <i className="fa-solid fa-download" aria-hidden="true" /> Export Turtle (.ttl)
+            </button>
             <button type="button" className="ds-btn ds-btn--primary ds-btn--sm" onClick={save} disabled={!dirty || busy}>
               {busy ? "Publishing…" : "Publish new version"}
             </button>

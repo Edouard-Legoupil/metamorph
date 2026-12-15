@@ -18,8 +18,7 @@ the model disagree, the model is right — and that is a bug in this page.
 | `kb_instances` | The registry: name, slug, database name, MCP port, ontology version, auto-accept threshold |
 | `kb_instance_members` | Which user has which role on which instance |
 | `app_users`, `app_user_sessions`, `app_auth_events` | Local accounts, sessions, auth audit |
-| `app_settings`, `notification_settings`, `teams`, `team_members` | Application settings |
-| `websites`, `topics`, `website_topics`, `knowledge_cards`, `validation_cards`, `kg_entities`, `kg_relationships`, `wiki_blocks`, `search_index`, … | The **legacy** single-tenant schema. Still read by the legacy endpoints and by `mcp/wiki`. Empty on a deployment that only uses `/kb`. |
+| `app_settings` | The documented catalogue of every setting: key, default `value`, `description`, `category`, type/scope/secret/restart metadata in `json_value`, and the administrator's `override_value` + `updated_by`. Seeded by migration `0025_settings_catalog` and re-synced on every boot from `backend/app/core/settings_catalog.py`; override columns added by `0026_app_settings_overrides` |
 
 **Instance database** (`kb_<slug>`) — everything about one knowledge base. The
 tables are listed in §3. It is created when the instance is provisioned and
@@ -63,7 +62,8 @@ gets copied between environments cannot afford naive timestamps.
 
 | Table | Holds | Notes |
 |---|---|---|
-| `kb_ontology_versions` | An immutable ontology snapshot per version | Editing publishes a new version; nothing rewrites an old one |
+| `kb_ontology_versions` | An immutable ontology snapshot per version (`document` jsonb) | Editing publishes a new version; nothing rewrites an old one |
+| `kb_ontology_terms` | Queryable projection of a version: entity types with `parent`/`ancestors`, properties, relationships and concept schemes | Rebuilt when the version is published (migration `0032`, backfilled at boot) |
 | `kb_card_templates` | A template per entity type: sections, and the `eligibility` contract a card must satisfy | Versioned; risky edits must be acknowledged |
 | `kb_instance_settings` | Search and governance settings, one JSON document per instance | Instance-local, so two knowledge bases can search differently |
 | `kb_model_providers` | A configured endpoint per kind (`llm`, `embedding`, `rerank`) | Stores an environment-variable *name*, never a key |
@@ -74,7 +74,7 @@ gets copied between environments cannot afford naive timestamps.
 |---|---|
 | `kb_reference_sites` | A declared source: URL, crawl posture, scope, document hosts, Cloudflare credentials (secret never returned) |
 | `kb_discovery_runs` | One crawl: outcome, counts per reason, report |
-| `kb_registry_documents` | One document: title, URL, content type, `content_hash`, `content_text`, status, extraction state, `crawl_metadata` |
+| `kb_registry_documents` | One document: title, URL, content type, `content_hash`, `content_text`, status, extraction state, per-document `extraction_params`, `crawl_metadata` |
 | `kb_document_sources` | One row per (document, source) — which sources included it |
 | `kb_document_versions` | A content snapshot per version, with a change summary |
 
@@ -103,7 +103,7 @@ in the search index and in a card's evidence. A corpus of 3,500 rows of which
 
 | Table | Holds |
 |---|---|
-| `kb_chunks` | A chunk: text, index, `section_type`, `section_type_source` (`default`, `rules`, `llm`, `human`) |
+| `kb_chunks` | A chunk: text, index, `section_type`, `section_type_source` (`default`, `rules`, `llm`, `human`), generated `content_tsv` (GIN full-text index) |
 | `kb_chunk_corrections` | A human's section-label correction, keyed so it survives re-ingestion |
 | `document_embeddings` | pgvector rows, keyed `"{instance}:{document}:{chunk_index}"`, dimension from `VECTOR_DIMENSIONS` |
 
@@ -116,9 +116,10 @@ read from configuration at boot.
 
 | Table | Holds |
 |---|---|
-| `kb_entities` | A node: `entity_type`, `name`, `properties`, `provenance`, `confidence`, `status` |
+| `kb_entities` | A node: `entity_type`, `name`, `properties` (history jsonb), `provenance` jsonb, `confidence`, `status` |
 | `kb_relationships` | A directed, typed edge between two entities |
 | `kb_entity_mentions` | Where an entity is actually named: document, chunk, occurrence count, snippet |
+| `kb_facts` | One row per (entity, property, value, source document, validity date) — the indexed, temporal form of the entity property history; indexes on entity/property, property/value, source and a trigram on values |
 
 Two unique constraints do the work that a graph database would otherwise do:
 `uq_kb_entity_name` on `(instance_id, entity_type, name)` prevents the same thing
@@ -206,7 +207,7 @@ Two properties are load-bearing:
 - **Concurrent runs are serialised** by an advisory lock with a bounded wait, so a
   second boot waits and then reports *who* holds it rather than hanging forever.
 
-The ledger currently ends at **0022** (`kb_unmapped_signal_type_context`).
+The ledger currently ends at **0036** (`kb_fact_validity_and_llm_cache`, instance scope; the latest control step is `0027 drop_legacy_tables`). Instance additions since 0024: `0029` search/graph indexes (pg_trgm, chunk tsvector, duplicate-index cleanup), `0031` halfvec HNSW vector index, `0032` ontology terms projection, `0033` JSONB columns and case-insensitive entity-name index, `0034` per-fact contradiction arbitration (`arbitration`, `arbitration_suggestion_id`, `arbitrated_at`, `arbitrated_by` + index on `kb_facts`), `0035` evidence provenance on facts (`evidence_text`, `evidence_status`, `evidence_method`, `evidence_chunk` + index on `evidence_status`), `0036` fact validity intervals (`valid_from`, `valid_until` on `kb_facts`) and the chunk-level model cache table (`kb_llm_cache`, keyed by the prompt hash) — run `python -m app.db.migrate list` for the authoritative list.
 
 ---
 
@@ -224,13 +225,57 @@ longer exist — which is why the backup script names them.
 
 ---
 
+## 5.1 Settings catalogue and overrides
+
+`app_settings` is not only a settings store: it is the database's documentation
+of every knob the deployment and its knowledge bases read, and the place the
+administration screen stores overrides. One row per setting, upserted from
+`backend/app/core/settings_catalog.py` by the control migration
+`0025_settings_catalog` and re-synced on each boot (documentation columns only):
+
+- `key` — the environment variable name (or `instance.search.*` /
+  `instance.governance.*` for per-instance settings kept in
+  `kb_instance_settings`).
+- `value` — the documented default (secret settings keep this NULL). Never the
+  administrator's value.
+- `override_value` — the value set from `/admin/settings`; NULL means no
+  override. `updated_by` records who saved it.
+- `description` — what the setting does, its trade-off and its unit.
+- `category` — `extraction`, `discovery`, `uploads`, `models`, `security`, …
+- `json_value` — `{"type", "default", "scope", "source", "editable", "secret",
+  "restart_required", "choices", "min", "max"}`.
+
+Effective precedence is **admin override > environment > catalog default**
+(resolved by `backend/app/core/runtime_settings.py`). Live settings are copied to
+the worker's `os.environ` on save and picked up by every worker within a couple
+of seconds (request middleware, scheduler tick, job start); module constants
+register a refresher. Settings marked `restart_required` (engine, middleware
+chains, logging, pool sizes, pgvector columns) are persisted and injected by
+`runtime_settings.bootstrap` at the next start — `pending_restart` reports the
+gap. Secrets are stored write-only and never returned.
+
+```sql
+SELECT key, category, value, override_value, description
+FROM app_settings
+ORDER BY category, key;
+```
+
+The same catalogue is available over HTTP as `GET /api/v1/system/settings`
+(effective value, source, override, restart state) and updated with
+`PATCH /api/v1/system/settings` or `PUT /api/v1/system/settings/{key}`. A unit
+test fails if the backend reads an environment variable that has no catalogue
+entry.
+
+---
+
 ## 6. What this schema does not have
 
 Listing these saves a reader from designing against a table that was removed:
 
-- **No `kg_entities` / `kg_relationships` in the instance schema.** Those names
-  belong to the legacy control-DB graph. The knowledge-base graph is `kb_entities`
-  / `kb_relationships`.
+- **No `kg_entities` / `kg_relationships` / `websites` / `knowledge_cards`.**
+  Those belonged to the retired single-tenant schema; migration
+  `0027_drop_legacy_tables` drops the empty legacy tables from the control
+  database. The knowledge-base graph is `kb_entities` / `kb_relationships`.
 - **No claims/evidence-span tables.** The intended `knowledge.claims` model in an
   earlier design was not adopted; a fact is a property history on an entity, and a
   claim's support is the passage on the card, verified at generation time.

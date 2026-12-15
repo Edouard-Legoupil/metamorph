@@ -129,21 +129,6 @@ def test_cloudflare_headers_only_when_configured():
     assert empty == {}
 
 
-def test_both_crawlers_send_the_same_cloudflare_credential():
-    """One mechanism, two callers: the legacy website crawler must present the
-    service token exactly as the knowledge-base discovery path does."""
-    from app.services.website_crawler.crawler import CloudflareConfig, WebsiteCrawler
-
-    discovery_headers, _note = discovery.cloudflare_headers("id", "secret", None)
-    crawler = WebsiteCrawler(
-        base_url="https://example.org",
-        cloudflare=CloudflareConfig(
-            enabled=True, cf_access_client_id="id", cf_access_client_secret="secret"
-        ),
-    )
-    assert crawler._cloudflare_request_headers() == discovery_headers
-
-
 # ----------------------------------------------------------------------
 # PDF.js viewer pages
 # ----------------------------------------------------------------------

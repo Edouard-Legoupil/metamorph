@@ -140,6 +140,75 @@ def _create_control_tables(*table_names: str) -> Callable[[Engine], None]:
     return apply
 
 
+def _seed_settings_catalog(engine: Engine) -> None:
+    """Document every setting in the control database's ``app_settings`` table.
+
+    ``app.core.settings_catalog`` is the source of truth: each row carries the
+    key, default, type/scope/secret metadata, description and category. The
+    seeder upserts by key, so applying this step to a database that already has
+    partial rows heals them instead of duplicating or failing.
+    """
+    from app.core.settings_catalog import seed_app_settings
+
+    seed_app_settings(engine)
+
+
+# Tables that belonged to the retired single-tenant pipeline. The code that read
+# them is gone; this migration removes the empty ones so the control database
+# only carries the schema the application still uses.
+LEGACY_TABLES = (
+    "website_topics",
+    "discovered_files",
+    "scrape_sessions",
+    "ingestion_jobs",
+    "websites",
+    "topics",
+    "crawler_settings",
+    "notification_settings",
+    "team_members",
+    "teams",
+    "users",
+    "wiki_blocks",
+    "block_provenance",
+    "validation_cards",
+    "discussion_comments",
+    "discussion_threads",
+    "search_index",
+    "knowledge_cards",
+    "knowledge_card_embeddings",
+    "kg_relationships",
+    "kg_entities",
+    # The legacy vector store also created document_embeddings in the control
+    # database. Knowledge bases now own that table per instance database.
+    "document_embeddings",
+)
+
+
+def _drop_legacy_tables(engine: Engine) -> None:
+    """Drop the retired single-tenant tables when they hold no rows.
+
+    A table with rows is left in place and logged: removing code is not a reason
+    to destroy data that may still be wanted for an export. Empty tables are
+    dropped with CASCADE; running this on a database that never had them is a
+    no-op.
+    """
+    with engine.begin() as conn:
+        for table in LEGACY_TABLES:
+            exists = conn.execute(
+                text("SELECT to_regclass(:t)"), {"t": f"public.{table}"}
+            ).scalar()
+            if exists is None:
+                continue
+            count = conn.execute(text(f'SELECT count(*) FROM "{table}"')).scalar() or 0
+            if count:
+                log.warning(
+                    "Legacy table %s still holds %s row(s); left in place", table, count
+                )
+                continue
+            conn.execute(text(f'DROP TABLE IF EXISTS "{table}" CASCADE'))
+            log.info("Dropped legacy table %s", table)
+
+
 def _baseline(engine: Engine) -> None:
     """Install the baseline schema.
 
@@ -159,11 +228,7 @@ def _baseline(engine: Engine) -> None:
     # module's tables -- which surfaces as a runtime "relation does not exist"
     # at the first query, not at startup.
     import app.models.sql.auth  # noqa: F401  (registers app_users, sessions, members)
-    import app.models.sql.knowledge_card  # noqa: F401
-    import app.models.sql.knowledge_graph  # noqa: F401
-    import app.models.sql.settings  # noqa: F401
-    import app.models.sql.user  # noqa: F401
-    import app.models.sql.website  # noqa: F401
+    import app.models.sql.settings  # noqa: F401  (registers app_settings)
 
     Base.metadata.create_all(bind=engine)
 
@@ -604,6 +669,282 @@ MIGRATIONS: List[Migration] = [
             "ON kb_entity_mentions (entity_id, document_id)",
         ),
     ),
+    Migration(
+        version="0024",
+        name="kb_card_graph_nodes",
+        scope="instance",
+        statements=(
+            # A card can be built on one or more graph nodes. The primary node
+            # stays in entity_id; additional linked nodes live here, and each
+            # section carries its own links (node + property) inside its JSON.
+            "ALTER TABLE kb_wiki_pages ADD COLUMN IF NOT EXISTS linked_entity_ids JSON NOT NULL DEFAULT '[]'",
+        ),
+    ),
+    Migration(
+        version="0025",
+        name="settings_catalog",
+        scope="control",
+        # Settings are deployment-level (environment variables) or per-instance
+        # (kb_instance_settings). Documenting them in the control database's
+        # app_settings table makes the catalogue queryable next to the registry
+        # instead of living only in source comments.
+        apply=_seed_settings_catalog,
+    ),
+    Migration(
+        version="0026",
+        name="app_settings_overrides",
+        scope="control",
+        statements=(
+            # The administration screen writes an override here; `value` stays
+            # the documented default so the catalogue can always show both.
+            "ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS override_value TEXT",
+            "ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS updated_by VARCHAR(120)",
+        ),
+    ),
+    Migration(
+        version="0027",
+        name="drop_legacy_tables",
+        scope="control",
+        apply=_drop_legacy_tables,
+    ),
+    Migration(
+        version="0028",
+        name="kb_document_extraction_params",
+        scope="instance",
+        statements=(
+            # Per-document extraction overrides: a curator can tune one hard
+            # document without changing the global extraction settings.
+            "ALTER TABLE kb_registry_documents "
+            "ADD COLUMN IF NOT EXISTS extraction_params JSON NOT NULL DEFAULT '{}'",
+        ),
+    ),
+    Migration(
+        version="0029",
+        name="kb_search_and_graph_indexes",
+        scope="instance",
+        statements=(
+            # Trigram + full-text indexes and duplicate-index cleanup. Every
+            # instance owns its own database, so instance_id is a constant in
+            # every query; the composite indexes on it were never needed as
+            # standalone leading columns.
+            "CREATE EXTENSION IF NOT EXISTS pg_trgm",
+            "DROP INDEX IF EXISTS ix_kb_entities_instance_id",
+            "DROP INDEX IF EXISTS ix_kb_entities_entity_type",
+            "DROP INDEX IF EXISTS ix_kb_entities_name",
+            "DROP INDEX IF EXISTS ix_kb_relationships_instance_id",
+            "DROP INDEX IF EXISTS ix_kb_relationships_subject_id",
+            "DROP INDEX IF EXISTS ix_kb_entity_mentions_instance_id",
+            "DROP INDEX IF EXISTS ix_kb_entity_mentions_entity_id",
+            "DROP INDEX IF EXISTS ix_kb_entity_mentions_document_id",
+            "DROP INDEX IF EXISTS ix_kb_chunks_instance_id",
+            "DROP INDEX IF EXISTS ix_kb_chunks_document_id",
+            "DROP INDEX IF EXISTS ix_kb_registry_documents_instance_id",
+            "DROP INDEX IF EXISTS ix_kb_registry_documents_status",
+            "DROP INDEX IF EXISTS ix_kb_registry_documents_content_hash",
+            # Case-insensitive identity lookup and fuzzy name search.
+            "CREATE INDEX IF NOT EXISTS ix_kb_entities_name_lower ON kb_entities (lower(name))",
+            "CREATE INDEX IF NOT EXISTS ix_kb_entities_name_trgm "
+            "ON kb_entities USING gin (name gin_trgm_ops)",
+            "CREATE INDEX IF NOT EXISTS ix_kb_registry_documents_title_trgm "
+            "ON kb_registry_documents USING gin (title gin_trgm_ops)",
+            # Full-text index on chunk text for the lexical search arm.
+            "ALTER TABLE kb_chunks ADD COLUMN IF NOT EXISTS content_tsv tsvector "
+            "GENERATED ALWAYS AS (to_tsvector('simple', coalesce(content, ''))) STORED",
+            "CREATE INDEX IF NOT EXISTS ix_kb_chunks_content_tsv ON kb_chunks USING gin (content_tsv)",
+            # The section-type index was created single-column by the model
+            # before the composite migration; make it composite.
+            "DROP INDEX IF EXISTS ix_kb_chunks_section_type",
+            "CREATE INDEX IF NOT EXISTS ix_kb_chunks_section_type "
+            "ON kb_chunks (instance_id, section_type)",
+            "CREATE INDEX IF NOT EXISTS ix_kb_entity_type_name_cover "
+            "ON kb_entities (entity_type, name)",
+            # Normalised fact table (created here as well as by the model so an
+            # existing instance database gains it without a locking callable
+            # step). Backfilled by provisioning after this migration commits.
+            """
+            CREATE TABLE IF NOT EXISTS kb_facts (
+                id VARCHAR(64) PRIMARY KEY,
+                instance_id VARCHAR(64) NOT NULL REFERENCES kb_instances(id) ON DELETE CASCADE,
+                entity_id VARCHAR(64) NOT NULL REFERENCES kb_entities(id) ON DELETE CASCADE,
+                entity_type VARCHAR(120) NOT NULL,
+                property VARCHAR(200) NOT NULL,
+                value_text TEXT NOT NULL DEFAULT '',
+                value_numeric DOUBLE PRECISION,
+                datatype VARCHAR(40) NOT NULL DEFAULT 'string',
+                fact_date VARCHAR(40) NOT NULL DEFAULT '',
+                source_document_id VARCHAR(64) NOT NULL DEFAULT '',
+                source_title VARCHAR(500),
+                source_url VARCHAR(1000),
+                confidence DOUBLE PRECISION,
+                stale BOOLEAN NOT NULL DEFAULT FALSE,
+                orphaned BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+                updated_at TIMESTAMP WITH TIME ZONE,
+                CONSTRAINT uq_kb_fact_source UNIQUE
+                    (entity_id, property, value_text, source_document_id, fact_date)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS ix_kb_facts_entity_id ON kb_facts (entity_id)",
+            "CREATE INDEX IF NOT EXISTS ix_kb_facts_entity_type ON kb_facts (entity_type)",
+            "CREATE INDEX IF NOT EXISTS ix_kb_fact_entity_property ON kb_facts (entity_id, property)",
+            "CREATE INDEX IF NOT EXISTS ix_kb_fact_property_value ON kb_facts (property, value_text)",
+            "CREATE INDEX IF NOT EXISTS ix_kb_fact_document ON kb_facts (source_document_id)",
+            "CREATE INDEX IF NOT EXISTS ix_kb_fact_status ON kb_facts (stale, orphaned)",
+            "CREATE INDEX IF NOT EXISTS ix_kb_facts_value_trgm "
+            "ON kb_facts USING gin (value_text gin_trgm_ops)",
+        ),
+    ),
+    Migration(
+        version="0031",
+        name="kb_vector_halfvec_index",
+        scope="instance",
+        statements=(
+            # Replace the full-precision cosine HNSW index with a halfvec
+            # expression (half the index/storage) and drop the unused L2 index.
+            # The dimension is read from the column itself; a fresh database has
+            # no table yet and skips (vectors.ensure_schema creates it).
+            """
+            DO $$
+            DECLARE dims integer;
+            BEGIN
+                IF to_regclass('document_embeddings') IS NULL THEN
+                    RETURN;
+                END IF;
+                SELECT atttypmod INTO dims
+                FROM pg_attribute
+                WHERE attrelid = 'document_embeddings'::regclass
+                  AND attname = 'embedding'
+                  AND NOT attisdropped;
+                IF dims IS NULL OR dims < 1 THEN
+                    RETURN;
+                END IF;
+                -- A parallel index build allocates a dynamic shared-memory
+                -- segment of maintenance_work_mem; on a container whose /dev/shm
+                -- is 64 MB that fails with DiskFull. Build in-process instead.
+                SET LOCAL max_parallel_maintenance_workers = 0;
+                SET LOCAL maintenance_work_mem = '16MB';
+                EXECUTE 'DROP INDEX IF EXISTS idx_kb_document_embeddings_hnsw';
+                EXECUTE 'DROP INDEX IF EXISTS idx_kb_document_embeddings_hnsw_cosine';
+                EXECUTE format(
+                    'CREATE INDEX IF NOT EXISTS idx_kb_document_embeddings_hnsw_halfvec '
+                    'ON document_embeddings USING hnsw '
+                    '((embedding::halfvec(%s)) halfvec_cosine_ops)',
+                    dims
+                );
+            END $$;
+            """,
+        ),
+    ),
+    Migration(
+        version="0032",
+        name="kb_ontology_terms",
+        scope="instance",
+        statements=(
+            # Queryable projection of each ontology version: class hierarchy
+            # (parent + ancestor list), properties and relationships as rows.
+            """
+            CREATE TABLE IF NOT EXISTS kb_ontology_terms (
+                id VARCHAR(64) PRIMARY KEY,
+                instance_id VARCHAR(64) NOT NULL REFERENCES kb_instances(id) ON DELETE CASCADE,
+                ontology_version INTEGER NOT NULL,
+                kind VARCHAR(30) NOT NULL,
+                name VARCHAR(200) NOT NULL,
+                label VARCHAR(300),
+                parent VARCHAR(120),
+                ancestors JSON NOT NULL DEFAULT '[]'::json,
+                payload JSON NOT NULL DEFAULT '{}'::json,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+                CONSTRAINT uq_kb_ontology_term UNIQUE (instance_id, ontology_version, kind, name)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS ix_kb_ontology_term_version "
+            "ON kb_ontology_terms (instance_id, ontology_version, kind)",
+            "CREATE INDEX IF NOT EXISTS ix_kb_ontology_term_name "
+            "ON kb_ontology_terms (instance_id, name)",
+        ),
+    ),    Migration(
+        version="0033",
+        name="kb_jsonb_and_entity_lower_name",
+        scope="instance",
+        statements=(
+            # Standardise the hot JSON columns on jsonb (binary storage and
+            # future GIN indexing). The row tables (kb_facts) are the queryable
+            # form of facts; these columns remain the document-shaped views.
+            "ALTER TABLE kb_entities ALTER COLUMN properties TYPE JSONB USING properties::jsonb",
+            "ALTER TABLE kb_entities ALTER COLUMN provenance TYPE JSONB USING provenance::jsonb",
+            "ALTER TABLE kb_relationships ALTER COLUMN provenance TYPE JSONB USING provenance::jsonb",
+            "ALTER TABLE kb_registry_documents ALTER COLUMN crawl_metadata TYPE JSONB USING crawl_metadata::jsonb",
+            "ALTER TABLE kb_ontology_versions ALTER COLUMN document TYPE JSONB USING document::jsonb",
+            "ALTER TABLE kb_suggestions ALTER COLUMN payload TYPE JSONB USING payload::jsonb",
+            # Case-insensitive identity guard per entity type, created only when
+            # existing data has no case-variant duplicates.
+            """
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM kb_entities
+                    GROUP BY entity_type, lower(name)
+                    HAVING count(*) > 1
+                ) THEN
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_entity_type_lower_name
+                    ON kb_entities (entity_type, lower(name));
+                END IF;
+            END $$;
+            """,
+        ),
+    ),
+    Migration(
+        version="0034",
+        name="kb_fact_arbitration",
+        scope="instance",
+        statements=(
+            # Contradiction curation recorded on the fact rows themselves:
+            # 'chosen' for the value the curator kept, 'rejected' for the others.
+            "ALTER TABLE kb_facts ADD COLUMN IF NOT EXISTS arbitration VARCHAR(20)",
+            "ALTER TABLE kb_facts ADD COLUMN IF NOT EXISTS arbitration_suggestion_id VARCHAR(64)",
+            "ALTER TABLE kb_facts ADD COLUMN IF NOT EXISTS arbitrated_at TIMESTAMP WITH TIME ZONE",
+            "ALTER TABLE kb_facts ADD COLUMN IF NOT EXISTS arbitrated_by VARCHAR(120)",
+            "CREATE INDEX IF NOT EXISTS ix_kb_facts_arbitration ON kb_facts (arbitration)",
+        ),
+    ),
+    Migration(
+        version="0035",
+        name="kb_fact_evidence",
+        scope="instance",
+        statements=(
+            # Evidence provenance: the verbatim quote from the source chunk that
+            # the model cited for this fact, and the verification outcome.
+            "ALTER TABLE kb_facts ADD COLUMN IF NOT EXISTS evidence_text TEXT",
+            "ALTER TABLE kb_facts ADD COLUMN IF NOT EXISTS evidence_status VARCHAR(20)",
+            "ALTER TABLE kb_facts ADD COLUMN IF NOT EXISTS evidence_method VARCHAR(20)",
+            "ALTER TABLE kb_facts ADD COLUMN IF NOT EXISTS evidence_chunk INTEGER",
+            "CREATE INDEX IF NOT EXISTS ix_kb_facts_evidence_status ON kb_facts (evidence_status)",
+        ),
+    ),
+    Migration(
+        version="0036",
+        name="kb_fact_validity_and_llm_cache",
+        scope="instance",
+        statements=(
+            # Validity intervals on property facts: valid_from/valid_until allow
+            # a disagreement to be checked for overlap, so values valid in
+            # disjoint periods are a change over time rather than a conflict.
+            "ALTER TABLE kb_facts ADD COLUMN IF NOT EXISTS valid_from VARCHAR(40)",
+            "ALTER TABLE kb_facts ADD COLUMN IF NOT EXISTS valid_until VARCHAR(40)",
+            # Chunk-level LLM extraction result cache keyed by the prompt hash.
+            """
+            CREATE TABLE IF NOT EXISTS kb_llm_cache (
+                id VARCHAR(64) NOT NULL PRIMARY KEY,
+                instance_id VARCHAR(64) NOT NULL,
+                model VARCHAR(120),
+                response JSON NOT NULL,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS ix_kb_llm_cache_instance_id ON kb_llm_cache (instance_id)",
+        ),
+    ),
+
 ]
 
 

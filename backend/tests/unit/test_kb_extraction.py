@@ -737,3 +737,72 @@ def test_a_continuation_chunk_is_sent_with_its_section_heading(ontology, stub_ll
     assert any("## Country: Kenya" in p for p in titled[1:]), (
         "a continuation chunk must be labelled with its section heading"
     )
+
+
+# ----------------------------------------------------------------------
+# Per-document extraction parameters
+# ----------------------------------------------------------------------
+def test_document_params_validation_and_specs():
+    from app.services.kb import extraction
+
+    assert extraction.normalise_document_params(
+        {"llm_max_chunks": "12", "gazetteer": "off", "mode": "LLM", "llm_budget_seconds": "30"}
+    ) == {
+        "llm_max_chunks": 12,
+        "gazetteer": False,
+        "mode": "llm",
+        "llm_budget_seconds": 30.0,
+    }
+    assert extraction.normalise_document_params({"llm_max_chunks": ""}) == {}
+    for bad in (
+        {"llm_max_chunks": 0},
+        {"llm_max_chunks": "abc"},
+        {"mode": "nonsense"},
+        {"gazetteer": "maybe"},
+        {"not_a_parameter": 1},
+    ):
+        with pytest.raises(ValueError):
+            extraction.normalise_document_params(bad)
+
+    specs = {spec["key"]: spec for spec in extraction.param_specs()}
+    assert specs["llm_max_chunks"]["default"] == extraction.LLM_MAX_CHUNKS
+    assert specs["mode"]["choices"] == ["auto", "rules", "llm"]
+    assert specs["gazetteer"]["type"] == "bool"
+
+
+def test_document_params_override_chunk_budget_and_are_recorded(ontology, stub_llm):
+    from app.services.kb import extraction
+
+    stub_llm.replies = [
+        '{"entities":[],"triples":[],"properties":[{"entity":"Kenya",'
+        '"entity_type":"Country","property":"population","value":"1000"}]}'
+    ]
+    text = _numbered_document(6)
+    result = extract_document(
+        text,
+        ontology,
+        document_title="regions",
+        mode="llm",
+        params={"llm_max_chunks": 1, "gazetteer": False},
+    )
+    assert len(stub_llm.requests) == 1, "the per-document chunk cap must bind"
+    assert result.coverage["chunks_read"] == 1
+    assert result.params["llm_max_chunks"] == 1
+    assert result.params["gazetteer"] is False
+    assert not any(entity.get("basis") == "gazetteer" for entity in result.entities)
+    records = result.coverage["chunk_records"]
+    assert len(records) == 1
+    assert records[0]["status"] == "ok"
+    assert records[0]["properties"] == 1
+    assert result.as_dict()["params"]["llm_max_chunks"] == 1
+
+
+def test_chunk_records_cover_every_attempted_chunk(ontology, stub_llm):
+    stub_llm.replies = ['{"entities":[],"triples":[],"properties":[]}']
+    result = extract_document(
+        _numbered_document(6), ontology, document_title="regions", mode="llm", params={"llm_max_chunks": 2}
+    )
+    records = result.coverage["chunk_records"]
+    assert len(records) == 2
+    assert {record["status"] for record in records} <= {"ok", "failed"}
+    assert all("chunk_index" in record and "chars" in record for record in records)

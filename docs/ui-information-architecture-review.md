@@ -206,20 +206,16 @@ Tabs are deep-linkable (`?tab=suggestions`), and counts come from the instance.
 
 ### Administration (`/admin`)
 
-- Users → `/admin/users`
-- Teams → `/admin/teams`
-- Taxonomy → `/admin/taxonomy`
+- Settings → `/admin/settings`
 - System status → `/admin/system`
 - About → `/about`
 
 ### Redirects (old links keep working)
 
-`/wiki`, `/wiki/:topicId` → `/cards`; `/users` → `/admin/users`; `/teams` →
-`/admin/teams`; `/topics` → `/admin/taxonomy`; `/settings` → `/admin/system`.
-`/websites`, `/websites/:id/files`, `/scraping`, `/ingestion`,
-`/ingestion/progress/:id` and `/admin/legacy/*` → `/kb`: the screens they named
-no longer exist, and the capability they offered now lives inside a knowledge
-base (Configure → Reference sites; Manage → Candidate review).
+`/wiki`, `/wiki/:topicId` → `/cards`; `/settings` → `/admin/settings`; every
+other unmatched path → `/kb`. The legacy pipeline and admin screens no longer
+exist, and the capability they offered now lives inside a knowledge base
+(Configure → Reference sites; Manage → Candidate review).
 
 ---
 
@@ -301,14 +297,9 @@ lost. Kept because the admin screens still use them: `components/icons.tsx`,
 
 - **Translate the body copy**, or scope the language switch to the chrome and say
   so. Half-translated UI is worse than a clear boundary.
-- **Backend surface for the retired pipeline still exists.** `websites`,
-  `discovered_files`, `scrape_sessions`, `ingestion_jobs` and their endpoints
-  (`/api/v1/websites`, `/api/v1/scraping`, `/api/v1/ingestion`) are now
-  unreachable from the UI. Removing them is a data-and-API change, not a screen
-  change, and was held back deliberately; the tables are empty on this
-  deployment except for rows a legacy import may have left.
-- **The utility bridge can go once the admin screens are migrated** to the
-  `ds-*` contract. Until then it is what keeps them legible.
+- **Legacy surfaces removed.** The retired pipeline's backend endpoints,
+  services, models and settings (and the legacy users/teams/topics admin
+  screens) have been deleted, together with the utility bridge they needed.
 - **Discussion threads** need real user identity before they can be re-enabled;
   the current stub user would make attribution meaningless.
 - **Dynamic (non-`ds-`) utilities** should be removed from the legacy screens as

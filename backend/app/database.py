@@ -79,14 +79,6 @@ def init_db():
     
     Creates all tables defined in the models.
     """
-    # Knowledge-card models were missing from these imports, so their tables were
-    # never created even when init_db ran. /api/v1/cards and /api/v1/blocks query
-    # them and answered 500 on a table that did not exist.
-    from app.models.sql import knowledge_card  # noqa: F401  (registers its models)
-    # Knowledge-graph tables (kg_entities / kg_relationships). Registered here so
-    # create_all provisions them with the rest of the schema -- the graph is now
-    # PostgreSQL, and a missing table would surface as a 500 on every graph call.
-    from app.models.sql import knowledge_graph  # noqa: F401  (registers its models)
     # Knowledge Base Builder: the control database holds only the instance
     # registry. Each instance owns a separate database (provisioned on creation)
     # that carries the rest of the kb_* tables.
@@ -108,13 +100,26 @@ def init_db():
 
     # kb_instances lives in the control database; everything else lives in the
     # instance's own database. The helper also adds the provisioning columns to
-    # a pre-existing table and moves legacy single-database instances into
+    # a pre-existing table and moves pre-split single-database instances into
     # dedicated databases.
     kb_provisioning.ensure_control_schema()
     kb_provisioning.migrate_legacy()
     # Columns added to the models after an instance database was provisioned,
     # plus any pending migration for every instance database.
     kb_provisioning.upgrade_all_instances()
+
+    # Keep the documented settings catalogue in step with the code (descriptions,
+    # types, editability) — without touching any administrator override — and
+    # load those overrides into this process. Doing it here means a database
+    # reachable only after startup still gets its hot overrides applied.
+    try:
+        from app.core import runtime_settings
+        from app.core.settings_catalog import seed_app_settings
+
+        seed_app_settings(engine)
+        runtime_settings.refresh(force=True)
+    except Exception as exc:  # noqa: BLE001 - documentation must not block boot
+        print(f"Settings catalogue sync skipped: {exc}")
     print("Database schema is current.")
 
 

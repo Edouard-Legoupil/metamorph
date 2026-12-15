@@ -7,7 +7,7 @@ is empty.
 
 ## Topology
 
-Six systemd **user** units, each a Podman container:
+Five systemd **user** units, each a Podman container:
 
 | Unit | Container | Serves |
 |---|---|---|
@@ -15,7 +15,6 @@ Six systemd **user** units, each a Podman container:
 | `metamorph-redis.service` | `metamorph-redis` | Job broker on `127.0.0.1:6379` |
 | `metamorph-worker-model.service` | `metamorph-worker-model` | Celery, queue `kb-model`, concurrency 1 |
 | `metamorph-worker-io.service` | `metamorph-worker-io` | Celery, queue `kb-io`, concurrency 2 |
-| `metamorph-wiki-mcp.service` | `metamorph-wiki-mcp` | Legacy wiki MCP on `127.0.0.1:8480/mcp` |
 | `metamorph-kb-mcp@<slug>.service` | `metamorph-kb-mcp-<slug>` | One knowledge base's MCP, on its own port |
 
 Plus `metamorph-kb-mcp-sync.path`, which watches `instances/*.env` and reconciles
@@ -352,10 +351,14 @@ by restarting, or inspect `kb_jobs` in that instance's database.
 ### Ingestion is slow or runs out of memory
 
 `KB_EXTRACTION_MODE=rules` avoids model calls entirely. For large PDFs, OCR is
-bounded by `KB_OCR_MAX_PAGES`. `KB_EXTRACTION_MAX_CHARS` caps what is sent to a
-model, and the LLM pass reads only `KB_EXTRACTION_LLM_CHARS` with a
-`KB_EXTRACTION_MAX_TOKENS` reply cap — it needs the request to finish more than
-it needs the whole document.
+bounded by `KB_OCR_MAX_PAGES`. `KB_EXTRACTION_MAX_CHARS` caps the text the
+pipeline reads. The LLM pass reads a document chunk by chunk: by default up to
+`KB_EXTRACTION_LLM_MAX_CHUNKS=40` chunks (~18,000 tokens / ~72,000 characters)
+under a `KB_EXTRACTION_LLM_BUDGET_SECONDS=1200` wall-clock ceiling (~13s per
+chunk measured), with a `KB_EXTRACTION_MAX_TOKENS=2400` reply cap per call.
+Short documents fall back to the bounded `KB_EXTRACTION_LLM_CHARS=8000` excerpt.
+Coverage read is recorded in the document's extraction metadata; lower the cap
+if a single model worker cannot absorb the time per document.
 
 ### The registry holds things that are not documents
 
@@ -423,8 +426,10 @@ help, in order of cost:
    entities and 11 triples from a 10k-character security update where rules found
    none.
 
-   The LLM pass reads `KB_EXTRACTION_LLM_CHARS` and replies within
-   `KB_EXTRACTION_MAX_TOKENS`. Both are capped, and the prompt states a budget
+   The LLM pass reads chunks up to `KB_EXTRACTION_LLM_MAX_CHUNKS` within
+   `KB_EXTRACTION_LLM_BUDGET_SECONDS` (short documents use the bounded
+   `KB_EXTRACTION_LLM_CHARS` excerpt) and replies within
+   `KB_EXTRACTION_MAX_TOKENS`. All are capped, and the prompt states a budget
    (`KB_EXTRACTION_ENTITY_BUDGET` etc.) because a reply cut off by the limit is
    an unparseable reply: measured, 7 of 12 documents came back truncated mid
    JSON and were silently discarded. A truncated reply is now detected from
@@ -439,6 +444,34 @@ help, in order of cost:
    It reports entities, properties and triples per document and projects the
    wall-clock cost. Measured on this deployment: ~60 seconds per document, 45
    triples from a 10-document sample, and about 30 hours for 1,851 documents.
+
+### Changing a setting without editing a file
+
+Knowledge-base and platform settings are editable from **Administration →
+Settings** (`/admin/settings`). Every catalogue entry is listed with its
+description, default, effective value and source. Saving writes an override into
+the control database (`app_settings.override_value`) — precedence is override >
+environment > default:
+
+* **Live settings** (extraction, discovery, uploads, model endpoints, cards,
+  contradictions, auth policy, …) apply to every worker within a couple of
+  seconds; clearing the override restores the environment value or default.
+* **Restart-required settings** (database URL, CORS, trusted proxies, rate
+  limiting, logging, frontend build dir, job/worker pools, pgvector index
+  columns, search scheduler tick) are persisted and applied on the next start —
+  the screen labels them and shows `pending restart` until the service is
+  restarted.
+* **Secrets** are write-only: the API never returns a stored value; leave the
+  field blank to keep it, type a value to replace it, or reset the override to
+  fall back to the environment.
+* **Per-knowledge-base settings** (search weights, mode, rerank, governance
+  `verify_citations`) are edited in the same screen by selecting a knowledge
+  base; they are stored in that instance's `kb_instance_settings` row.
+
+The catalogue lives in `backend/app/core/settings_catalog.py` and is seeded into
+`app_settings` (migration `0025_settings_catalog`; override columns in
+`0026_app_settings_overrides`). A unit test fails if a new environment variable
+is read without a catalogue entry.
 
 ### The model server is OOM-killed under load
 
@@ -562,10 +595,9 @@ one second — two worker broadcasts issued concurrently — and a warm one abou
 ```bash
 curl -fsS http://127.0.0.1:8000/health
 curl -fsS http://127.0.0.1:8000/config.js        # runtime config the SPA reads
-curl -fsS http://127.0.0.1:8480/mcp -o /dev/null -w '%{http_code}\n'
 podman exec metamorph-redis redis-cli ping        # PONG
 systemctl --user is-active metamorph.service metamorph-redis.service \
-  metamorph-worker-model.service metamorph-worker-io.service metamorph-wiki-mcp.service
+  metamorph-worker-model.service metamorph-worker-io.service
 ```
 
 A worker's own view, when a job is not moving:
@@ -603,8 +635,6 @@ separate images and do not pick up backend changes:
 
 ```bash
 podman build -f mcp/kb/Containerfile -t localhost/metamorph-kb-mcp:latest mcp/kb
-podman build -f mcp/wiki/Containerfile -t localhost/metamorph-wiki-mcp:latest mcp/wiki
-systemctl --user restart metamorph-wiki-mcp.service
 systemctl --user restart 'metamorph-kb-mcp@*'   # or list them explicitly
 ```
 

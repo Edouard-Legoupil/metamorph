@@ -43,10 +43,6 @@ EnvironmentFile=/home/edouard/parcimonie/metamorph/.env
 Exec=gunicorn app.main:app --bind 127.0.0.1:8000 --worker-class uvicorn.workers.UvicornWorker --workers 2 --timeout 1800
 Volume=/home/edouard/parcimonie/metamorph/originals:/app/originals:Z
 Volume=/home/edouard/parcimonie/metamorph/uploads:/app/uploads:Z
-# The master source registry. The image carries a copy; this mount makes an edit
-# to the file visible without a rebuild, and is why the reader re-resolves its
-# path on every call instead of caching one from import.
-Volume=/home/edouard/parcimonie/metamorph/registry:/app/registry:ro,Z
 # One spec file per knowledge base. The app writes it; a host path unit starts
 # or stops the matching metamorph-kb-mcp@<slug> unit. The directory is the only
 # channel between the application and the per-instance MCP servers.

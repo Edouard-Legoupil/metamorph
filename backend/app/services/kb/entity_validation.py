@@ -315,9 +315,59 @@ def _is_generic(name: str) -> bool:
 # ----------------------------------------------------------------------
 # Type-specific validators
 # ----------------------------------------------------------------------
+def _validate_generated_record(name: str, kind: str, max_chars: int, max_tokens: int) -> Optional[str]:
+    """A generated record node name (observation, dimension): bounded, readable."""
+    text = (name or "").strip()
+    if not text:
+        return f"empty {kind} name"
+    if len(text) > max_chars:
+        return f"{kind} name is longer than {max_chars} characters"
+    if len(tokens(text)) > max_tokens:
+        return f"{kind} name has too many words"
+    if not re.search(r"[A-Za-z]", text):
+        return f"{kind} name needs words"
+    if has_unbalanced_brackets(text):
+        return "unbalanced brackets"
+    return None
+
+
+def _validate_indicator_observation(name: str) -> Optional[str]:
+    return _validate_generated_record(name, "indicator observation", 180, 20)
+
+
+def _validate_disaggregation_dimension(name: str) -> Optional[str]:
+    return _validate_generated_record(name, "disaggregation dimension", 160, 20)
+
+
 def _validate_person(name: str) -> Optional[str]:
     if not _looks_like_person(name):
         return "not a person name"
+    return None
+
+
+def _validate_indicator(name: str) -> Optional[str]:
+    """An indicator is a measurement definition, not a short entity name.
+
+    Result-framework indicators are written as statements ("04.1.2 Number of
+    people who received legal assistance"), often longer than six words and
+    containing relative clauses. The generic name guards (six-token ceiling,
+    no leading number, not clause-like) are right for actors and places and
+    wrong here: they rejected 2,600+ indicator records from one IATI export,
+    leaving none of the standard indicators in the graph. This rule keeps the
+    universal safety checks (non-empty, bounded, balanced, not a bare date or
+    measurement) and lets the definition through.
+    """
+    text = (name or "").strip()
+    if not text:
+        return "empty indicator name"
+    if len(text) > 300:
+        return "indicator name is longer than 300 characters"
+    if len(tokens(text)) > 40:
+        return "indicator name has too many words"
+    if not re.search(r"[A-Za-z]", text):
+        return "an indicator name needs words"
+    if has_unbalanced_brackets(text):
+        return "unbalanced brackets"
     return None
 
 
@@ -517,6 +567,18 @@ def validate_name(
     text = (name or "").strip()
     if not text:
         return NameVerdict(False, "empty name")
+    # Indicator definitions are statements, so they are validated before the
+    # generic name-shape guards (word count, leading digits, clause shape).
+    entity_key = normalise(entity_type or "")
+    if entity_key == "indicator":
+        reason = _validate_indicator(text)
+        return NameVerdict(reason is None, reason or "")
+    if entity_key == "indicatorobservation":
+        reason = _validate_indicator_observation(text)
+        return NameVerdict(reason is None, reason or "")
+    if entity_key == "disaggregationdimension":
+        reason = _validate_disaggregation_dimension(text)
+        return NameVerdict(reason is None, reason or "")
     if len(text) > 120:
         return NameVerdict(False, "name is longer than 120 characters")
     # ``_trim_name`` already bounds a captured name to six words; anything

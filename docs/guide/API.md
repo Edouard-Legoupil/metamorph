@@ -64,7 +64,7 @@ another knowledge base is a 404, not a cross-instance read.
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/instances` | List, with counts |
-| POST | `/instances` | Create (provisions database + MCP port). Body: `name`, `description`, `seed_demo`, `ontology_preset` (`core` default, `unhcr`) |
+| POST | `/instances` | Create (provisions database + MCP port). Body: `name`, `description`, `seed_demo`, `ontology_preset` (`core` default, `unhcr`, `empty` for a blank knowledge base), `ontology_ttl` (Turtle text to start from; validated first), `generate_templates` (for `ontology_ttl`: generate a default card template per card-worthy type; default `false`) |
 | POST | `/instances/{id}/duplicate` | Copy the ontology, card templates and sources into a new knowledge base (no documents, cards or embeddings) |
 | GET | `/instances/{id}/storage` | Disk used by this knowledge base's database, with counts |
 | POST | `/instances/seed-demo` | Create the demo instance |
@@ -74,9 +74,16 @@ another knowledge base is a 404, not a cross-instance read.
 
 ### Discovery and documents
 
+Documents can carry **per-document extraction parameters** (`mode`, chunk
+counts, budgets, `gazetteer`, `prose_relations`, …). The defaults are the
+deployment settings; only overridden keys are stored on the document. The
+document detail (`GET …/documents/{id}`) returns the extraction record and the
+tunable parameter specs so a curator can inspect the recorded triples and
+re-extract just that document after tuning.
+
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/ontology/presets` | The starting vocabularies (`core`, `unhcr`) with their size |
+| GET | `/ontology/presets` | The starting vocabularies (`core`, `unhcr`, `empty`) with their size |
 | GET/POST | `/instances/{id}/sites` | Reference sites |
 | PATCH/DELETE | `/instances/{id}/sites/{site_id}` | Edit or remove a site |
 | POST | `/instances/{id}/sites/{site_id}/discover` | Start a background discovery run |
@@ -91,15 +98,25 @@ another knowledge base is a 404, not a cross-instance read.
 | PATCH | `…/documents/{document_id}/content` | Correct the source text (new version) |
 | GET | `…/documents/{document_id}/versions` | Version history |
 | GET | `…/documents/{document_id}/sources` | Every source that included this document |
-| GET/DELETE | `…/pages/{page_id}` | Read a card / delete it (`?remember=true` keeps it from being proposed again) |
+| GET | `…/pages/{page_id}` | Read a card / delete it (`?remember=true` keeps it from being proposed again). The response carries `graph_nodes` (primary + linked nodes) and each section's resolved `links` |
+| GET/PUT | `…/pages/{page_id}/graph-nodes` | Read or set the additional graph nodes the card is built on (`{"entity_ids": [...]}`); the primary node is kept |
 | POST | `…/pages/bulk-delete` | Delete a set of cards: `{"page_ids": [...], "remember": true, "reason": "..."}` |
 | POST | `…/cards/regenerate-all` | Rewrite every card's sections as one job (`?background=true`, `?include_approved=true` to void approvals) |
 | GET/PUT | `…/pages/{page_id}/sections` | List every section of one card (see below) |
 | GET | `…/pages/{page_id}/sections/{section_key}` | One section, with its card for context |
 | PUT | `…/pages/{page_id}/sections/{section_key}` | Replace one section's prose |
+| PUT | `…/pages/{page_id}/sections/{section_key}/links` | Bind a section to graph nodes and properties: `{"links": [{"entity_id": "kbe_…", "property": "population"}]}` (`property: null` links the whole node) |
 | GET | `…/documents/{document_id}/chunks` | Chunks with section labels |
 | PATCH | `…/documents/{document_id}/chunks/{chunk_id}/section` | Human section correction |
-| POST | `…/documents/{document_id}/ingest` | Ingest (chunk, embed, extract) |
+| POST | `…/documents/{document_id}/ingest` | Ingest (chunk, embed, extract) and re-index synchronously (script/API form) |
+| POST | `…/documents/{document_id}/extract` | Re-extract graph facts synchronously (with optional `{"params": {...}, "reindex": true}` body; `?force=true` to re-run) |
+| POST | `…/documents/{document_id}/reingest` | Background job: force re-chunk, re-embed, re-extract and re-index one document. Optional body `{"params": {...}, "save_params": true, "reindex": true}`; returns `job_id` to poll |
+| POST | `…/documents/{document_id}/reextract` | Background job: re-extract from stored text and re-index one document; same body. Progress stages include each model-read chunk and graph-indexing phase; `detail.advice` carries the ingestion recommendations |
+| GET | `…/documents/{document_id}/ingestion-advice` | Deterministic ingestion report for the document: checks, recommendations (with ready-to-apply per-document `params`), and what to look at |
+| POST | `…/documents/{document_id}/rejected/restore` | Undo extraction rejection(s): `{"index": 0}` or `{"indices": [0, 2]}` (positions in the extraction's `rejected` list). The candidate(s) are indexed into the graph and recorded as restored overrides so future extractions keep them; returns the restored identity/identities. Older extraction records with entity rejections can be restored from name/type; triples and properties need one re-extraction first so the candidate payload is stored |
+| GET | `…/documents/{document_id}/extraction` | The detailed extraction record: effective parameters + overrides, coverage and per-chunk yields, triples, properties, entities, rejected candidates, unmapped signals, extraction history, graph registration |
+| GET/PUT | `…/documents/{document_id}/extraction-params` | Read/save per-document extraction overrides (`{"params": {...}}`; empty object clears). The defaults come from `GET /extraction/params` |
+| GET | `/extraction/params` | The tunable extraction parameters with current deployment defaults and validation rules |
 | POST | `…/documents/{document_id}/recrawl` | Re-fetch from source |
 
 ### Uploading instead of crawling
@@ -146,6 +163,29 @@ generation order when the template has changed), each with:
 mode and provenance are produced by the generator, and letting a caller set them
 would let an edited section claim a source it does not have.
 
+### Cards built on graph nodes
+
+A card is anchored to its primary graph node (`entity_id`) and can be built on
+additional nodes (`linked_entity_ids`, set through `PUT …/graph-nodes`). Each
+section can be bound to any graph node and, optionally, one property of it:
+
+```json
+PUT …/pages/{id}/sections/population/links
+{"links": [{"entity_id": "kbe_kakuma", "property": "populationFigure"},
+           {"entity_id": "kbe_kenya", "property": null}]}
+```
+
+A property link reads that property on that node; a whole-node link
+(`property: null`) reads all recorded properties of the node plus its direct
+graph relationships. When a section has links, both narrative generation and
+the deterministic fallback render from **exactly** those links (and the section
+keeps them across regeneration). With no links the section keeps the automatic
+keyword/neighbourhood selection. An unknown node or an undeclared property is
+refused with 400 — a property name is accepted when the ontology declares it for
+the node's type or the node already records it. Linking a node automatically
+adds it to the card's linked nodes. Deleting a node leaves its link visible with
+`exists: false`.
+
 ### Long operations run as jobs
 
 Uploading an archive and running the pipeline both take longer than a request can
@@ -157,6 +197,16 @@ That is exactly how a 5 GB upload failed: 756 seconds on the wire, then
 Both are therefore jobs. `kb_jobs` is the progress record, persisted rather than
 held in memory because the deployment runs more than one worker — a job submitted
 to worker A is polled from worker B, and a restart must not erase the answer.
+
+Single-document re-ingest and re-extract run as `document` jobs too
+(`POST …/documents/{id}/reingest` and `…/reextract`). Their `done`/`total` is a
+0–100 progress scale across all stages (chunking, each embedded chunk, each
+model-read chunk, graph indexing) and the final `detail` contains the extraction
+summary plus `advice` — the same object `GET …/ingestion-advice` returns and the
+document detail modal renders: checks with status, prioritised recommendations
+(with `params` ready to apply as per-document overrides), and a `what_to_look_at`
+list pointing at the coverage line, rejected candidates, unmapped signals, and
+the extracted Markdown.
 
 `GET …/jobs/{id}` returns:
 
@@ -257,8 +307,8 @@ deltas, and only runs a significance test when the sample supports one.
 | Group | Paths |
 |---|---|
 | Design review | `POST /assistant/review` — `{kind: "ontology"\|"template", document}` returns mechanical findings plus optional model commentary |
-| Ontology | `GET/PUT /ontology`, `POST /ontology/preset` (`{"preset": "core"}` or `"unhcr"`; omitted = the instance's own), `GET /ontology/population`, `GET /ontology/unmapped` |
-| Templates | `GET/POST /templates`, `PATCH /templates/{id}`, `POST /templates/validate`, `POST /templates/generate-defaults` |
+| Ontology | `GET/PUT /ontology`, `GET /ontology/export.ttl` (download the published ontology as Turtle), `POST /ontology/preset` (`{"preset": "core"}` or `"unhcr"`; omitted = the instance's own), `POST /ontology/validate` (check a Turtle `.ttl` and return errors/warnings/summary), `POST /ontology/import-ttl` (validate and publish a `.ttl` as a new version), `GET /ontology/population`, `GET /ontology/unmapped` |
+| Templates | `GET/POST /templates`, `PATCH /templates/{id}`, `POST /templates/validate`, `POST /templates/draft` (model proposes a template for `{entity_type, brief, previous?, feedback?}` and returns its reasoning plus a compliance report; saves nothing), `POST /templates/generate-defaults`, `GET /templates/export.yaml` (all templates as one YAML file), `GET /templates/{id}/export.yaml` (one definition as YAML), `POST /templates/import` (`{"yaml": "…", "filename": "…", "dry_run": true|false}`) |
 | Pages (cards) | `GET/POST /pages`, `PATCH /pages/{id}`, `DELETE /pages/{id}`, `POST /pages/bulk-delete`, `POST /pages/{id}/approve`, `…/regenerate`, `POST /cards/regenerate-all`, `…/lock`, `…/revisions`, `…/comments` |
 | Suggestions | `GET /suggestions`, `POST /suggestions/generate`, `…/{id}/accept`, `…/dismiss`, `…/revert`; `POST /suggestions/auto-accept` never creates cards |
 | Search | `GET /search`, `GET/PUT /settings/search` |
@@ -275,20 +325,13 @@ deltas, and only runs a significance test when the sample supports one.
 | Group | Paths | Purpose |
 |---|---|---|
 | `auth` | 9 | Session, password, OAuth discovery |
-| `cards` | 22 | The legacy card surface, now bridged to the wiki |
-| `knowledge-graph` | 14 | Entities and relationships over PostgreSQL |
-| `search` | 6 | Legacy top-level search |
-| `analytics` | 11 | Usage and coverage metrics |
-| `vector` | 9 | Embedding store, coverage, reindex |
-| `alerts` | 6 | Delta alerts |
-| `agentic` | 6 | Content assembled for an agent consumer |
-| `topics`, `website-topics`, `websites` | 4 / 4 / 20 | Legacy single-tenant surfaces, kept for compatibility; the UI routes to `/kb` |
-| `users`, `teams`, `team-members` | 3 / 2 / 2 | Administration |
-| `sources`, `templates`, `trust`, `curation`, `blocks` | 4 / 2 / 2 / 1 / 4 | Supporting surfaces |
+| `system` | 4 | Deployment status (`/api/v1/system/info`); the documented settings catalogue (`GET /api/v1/system/settings`); setting updates (`PATCH /api/v1/system/settings` with `{"values": {"KEY": value-or-null}}`, `PUT /api/v1/system/settings/{key}` with `{"value": …}`). Overrides are stored in `app_settings.override_value`; secrets are write-only. Instance settings use the existing `/kb/instances/{id}/settings/search|governance` endpoints |
 
-The legacy website/scraping endpoints still work but are no longer the intended
-path; declaring a source inside a knowledge base is. See
-[the UI architecture review](../ui-information-architecture-review.md).
+The retired single-tenant surfaces (websites, topics, legacy cards, legacy graph,
+vector store, analytics, alerts, agentic content, sources, trust, curation,
+templates, blocks, users/teams, ingestion, scraping) are no longer mounted.
+Declaring a source, discovering candidates, ingesting and curating happen inside a
+knowledge base under `/api/v1/kb`.
 
 ---
 
@@ -337,15 +380,6 @@ assuming it: `FUNDAMENTAL`/`RELEVANT` are worth an expert's attention, an
 unverified quote is a lead and not a fact, and an empty result means nothing
 scored above the band — widen it or ingest more, rather than reading the empty
 answer as certainty.
-
-**`mcp/wiki` — 7 tools** — `wiki_search`, `wiki_list_cards`, `wiki_get_card`,
-`wiki_get_block`, `wiki_graph`, `wiki_sources`, `wiki_stats`.
-
-`mcp/wiki` is **legacy**: it reads `knowledge_cards` in the control database, which
-the knowledge-base builder does not write. On a deployment that only uses `/kb` it
-returns nothing, by construction. The surface is kept because the single-tenant
-endpoints still read that schema; do not build against it. The knowledge-base
-server (`mcp/kb`, per instance) is the supported one.
 
 A tool that cannot answer returns `{"error": ...}` with the allowed values named,
 rather than raising: a raising tool breaks the agent's turn, a structured error

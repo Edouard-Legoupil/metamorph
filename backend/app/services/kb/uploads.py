@@ -42,6 +42,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core import runtime_settings
 from app.models.sql.kb import KBInstance, KBReferenceSite, KBRegistryDocument
 from app.services.kb import discovery
 from app.services.kb import service
@@ -131,6 +132,18 @@ MAX_UPLOAD_BYTES = int(
 MAX_MEMBER_BYTES = int(os.getenv("KB_UPLOAD_MAX_MEMBER_BYTES", str(2 * 1024 * 1024 * 1024)))
 # One request may carry several files; their combined size is capped too.
 MAX_REQUEST_BYTES = MAX_TOTAL_BYTES
+
+
+def _refresh_settings() -> None:
+    global MAX_MEMBERS, MAX_TOTAL_BYTES, MAX_UPLOAD_BYTES, MAX_MEMBER_BYTES, MAX_REQUEST_BYTES
+    MAX_MEMBERS = runtime_settings.get_int("KB_UPLOAD_MAX_MEMBERS", 5000)
+    MAX_TOTAL_BYTES = runtime_settings.get_int("KB_UPLOAD_MAX_TOTAL_BYTES", 8 * 1024 ** 3)
+    MAX_UPLOAD_BYTES = runtime_settings.get_int("KB_UPLOAD_MAX_FILE_BYTES", 8 * 1024 ** 3)
+    MAX_MEMBER_BYTES = runtime_settings.get_int("KB_UPLOAD_MAX_MEMBER_BYTES", 2 * 1024 ** 3)
+    MAX_REQUEST_BYTES = MAX_TOTAL_BYTES
+
+
+runtime_settings.register(_refresh_settings)
 
 
 def limits() -> Dict[str, Any]:

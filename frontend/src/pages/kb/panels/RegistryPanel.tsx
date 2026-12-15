@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useState } from "react";
-import Markdown from "markdown-to-jsx";
 import { kbDelete, kbGet, kbPatch, kbPost, kbOpenOriginal, kbUploadWithProgress, statusTone, shortHash, formatDate } from "../kbApi";
 import { initialDirection, sortRows, typeLabel, type SortKey } from "../candidates";
 import type { KBInstance } from "../WorkspacePage";
+import DocumentDetailModal from "./DocumentDetailModal";
 
 interface Site {
   id: string;
@@ -141,19 +141,6 @@ const STATUS_FILTERS = ["all", "candidate", "validated", "ingested", "rejected",
  */
 const LONG_RUN = { intervalMs: 3000, timeoutMs: 12 * 60 * 60 * 1000 };
 
-interface MetadataField {
-  key: string;
-  label: string;
-  value: unknown;
-  group: "inherited" | "created";
-  /** A value that is already a URL and should render as a link. */
-  link?: string | null;
-  /** Render in a monospace face — hashes and identifiers. */
-  mono?: boolean;
-  /** A short explanation of what the field means or where it came from. */
-  detail?: unknown;
-}
-
 export default function RegistryPanel({
   instance,
   onChanged,
@@ -207,30 +194,9 @@ export default function RegistryPanel({
     dir: "desc",
   });
   const [reason, setReason] = useState("");
-  const [openDoc, setOpenDoc] = useState<string | null>(null);
-  const [openContent, setOpenContent] = useState<Record<string, Document & { content_text?: string }>>({});
-  // Metadata for the open document: what was received and what the pipeline
-  // derived, fetched with the content rather than assembled from the list row,
-  // which carries only the summary fields.
-  const [openMeta, setOpenMeta] = useState<
-    Record<
-      string,
-      {
-        inherited: MetadataField[];
-        created: MetadataField[];
-        sources: Array<{
-          site_id: string | null;
-          site_name: string | null;
-          url: string | null;
-          first_seen_at?: string | null;
-          last_seen_at?: string | null;
-          reference_kind?: string | null;
-        }>;
-        site: string | null;
-        graph: { entities_in_graph: number; entity_types: string[] };
-      }
-    >
-  >({});
+  // Document ingestion details open in a modal; the modal fetches the full
+  // detail (extraction record, triples, parameters) for this id.
+  const [detailDocId, setDetailDocId] = useState<string | null>(null);
   const [siteForm, setSiteForm] = useState({
     name: "", url: "", discovery_mode: "one_shot", schedule: "", patterns: "", scope_depth: 2,
     document_hosts: "",
@@ -244,7 +210,6 @@ export default function RegistryPanel({
     crawl_profile: "polite",
     cf_access_client_id: "", cf_access_client_secret: "", cf_token_url: "",
   });
-  const [editingContent, setEditingContent] = useState<{ docId: string; text: string; title: string } | null>(null);
   const [runs, setRuns] = useState<DiscoveryRun[]>([]);
   const [openRunLog, setOpenRunLog] = useState<string | null>(null);
   const [lastCandidates, setLastCandidates] = useState<number | null>(null);
@@ -797,25 +762,6 @@ export default function RegistryPanel({
     setEditingSite(null);
   };
 
-  const saveContent = async () => {
-    if (!editingContent) return;
-    const { docId, text, title } = editingContent;
-    await run(
-      () =>
-        kbPatch(`/instances/${instance.id}/documents/${docId}/content`, {
-          content_text: text,
-          title: title || undefined,
-        }),
-      "Source text saved as a new version. It must be re-ingested for the change to reach the graph."
-    );
-    setEditingContent(null);
-    setOpenContent((prev) => {
-      const next = { ...prev };
-      delete next[docId];
-      return next;
-    });
-  };
-
   const decide = async (doc: Document, decision: "validated" | "rejected" | "candidate") => {
     const why = decision === "rejected" ? window.prompt("Reason for rejection (kept in the registry history):", reason) : null;
     if (decision === "rejected" && why === null) return;
@@ -842,41 +788,6 @@ export default function RegistryPanel({
       `${selected.length} document(s) marked ${decision}.`
     );
     setSelected([]);
-  };
-
-  const toggleDoc = async (doc: Document) => {
-    if (openDoc === doc.id) {
-      setOpenDoc(null);
-      return;
-    }
-    setOpenDoc(doc.id);
-    if (!openContent[doc.id]) {
-      try {
-        const data = await kbGet<{
-          document: Document & { content_text?: string };
-          metadata: {
-            inherited: MetadataField[];
-            created: MetadataField[];
-            sources: Array<{
-              site_id: string | null;
-              site_name: string | null;
-              url: string | null;
-              first_seen_at?: string | null;
-              last_seen_at?: string | null;
-              reference_kind?: string | null;
-            }>;
-            site: string | null;
-            graph: { entities_in_graph: number; entity_types: string[] };
-          };
-        }>(`/instances/${instance.id}/documents/${doc.id}`);
-        setOpenContent((prev) => ({ ...prev, [doc.id]: data.document }));
-        if (data.metadata) {
-          setOpenMeta((prev) => ({ ...prev, [doc.id]: data.metadata }));
-        }
-      } catch (err: any) {
-        setError(err.message);
-      }
-    }
   };
 
   if (loading) return <div className="ds-skeleton" style={{ height: "10rem" }} />;
@@ -1924,8 +1835,7 @@ export default function RegistryPanel({
               </thead>
               <tbody>
                 {filtered.map((doc) => (
-                  <React.Fragment key={doc.id}>
-                    <tr>
+                  <tr key={doc.id}>
                       {view === "candidates" && (
                         <td>
                           {doc.status === "candidate" ? (
@@ -2017,8 +1927,8 @@ export default function RegistryPanel({
                       <td data-label="Published">{formatDate(doc.publication_date)}</td>
                       <td data-label="Actions">
                         <div style={{ display: "flex", gap: "var(--space-1)", flexWrap: "wrap" }}>
-                          <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => toggleDoc(doc)}>
-                            {openDoc === doc.id ? "Hide" : "Preview"}
+                          <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => setDetailDocId(doc.id)}>
+                            <i className="fa-solid fa-circle-info" aria-hidden="true" /> Details
                           </button>
                           {doc.status !== "validated" && doc.status !== "ingested" && (
                             <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => decide(doc, "validated")} disabled={busy}>
@@ -2038,246 +1948,6 @@ export default function RegistryPanel({
                         </div>
                       </td>
                     </tr>
-                    {openDoc === doc.id && (
-                      <tr>
-                        <td colSpan={view === "candidates" ? 7 : 6}>
-                          <div style={{ padding: "var(--space-2)" }}>
-                            <p style={{ marginTop: 0 }}>{doc.snippet || "No snippet."}</p>
-                            {doc.status === "rejected" && doc.rejection_reason && (
-                              <p className="ds-field__hint">Rejection reason: {doc.rejection_reason}</p>
-                            )}
-
-                            {/* Every metadata field held for this document,
-                                grouped by what we received and what we derived.
-                                Both were already stored; neither was shown. */}
-                            {openMeta[doc.id] && (
-                              <div style={{ marginTop: "var(--space-3)" }}>
-                                {(
-                                  [
-                                    ["inherited", "Inherited from the source"],
-                                    ["created", "Created by the pipeline"],
-                                  ] as Array<["inherited" | "created", string]>
-                                ).map(([group, heading]) => {
-                                  const fields = openMeta[doc.id][group] || [];
-                                  if (fields.length === 0) return null;
-                                  return (
-                                    <section key={group} style={{ marginBottom: "var(--space-3)" }}>
-                                      <h4 style={{ margin: "0 0 var(--space-1)", fontSize: "var(--text-caption)" }}>
-                                        {heading}
-                                      </h4>
-                                      <dl className="ds-meta">
-                                        {fields.map((field) => (
-                                          <React.Fragment key={field.key}>
-                                            <dt title={typeof field.detail === "string" ? field.detail : undefined}>
-                                              {field.label}
-                                            </dt>
-                                            <dd>
-                                              {field.value === null || field.value === undefined || field.value === "" ? (
-                                                <span className="ds-field__hint">not recorded</span>
-                                              ) : field.link ? (
-                                                <a href={field.link} target="_blank" rel="noreferrer">
-                                                  {String(field.value)}
-                                                </a>
-                                              ) : typeof field.value === "boolean" ? (
-                                                <span className={`ds-badge ${field.value ? "ds-badge--success" : "ds-badge--warning"}`}>
-                                                  {field.value ? "yes" : "no"}
-                                                </span>
-                                              ) : field.mono ? (
-                                                <code title={String(field.value)}>{String(field.value).slice(0, 24)}…</code>
-                                              ) : (
-                                                String(field.value)
-                                              )}
-                                              {typeof field.detail === "string" && (
-                                                <div className="ds-field__hint">{field.detail}</div>
-                                              )}
-                                            </dd>
-                                          </React.Fragment>
-                                        ))}
-                                      </dl>
-                                    </section>
-                                  );
-                                })}
-
-                                {openMeta[doc.id].graph.entities_in_graph > 0 && (
-                                  <p className="ds-field__hint" style={{ marginBottom: "var(--space-2)" }}>
-                                    <i className="fa-solid fa-diagram-project" aria-hidden="true" />{" "}
-                                    {openMeta[doc.id].graph.entities_in_graph} entity(s) in the graph come from this
-                                    document
-                                    {openMeta[doc.id].graph.entity_types.length > 0
-                                      ? ` (${openMeta[doc.id].graph.entity_types.slice(0, 8).join(", ")}` +
-                                        (openMeta[doc.id].graph.entity_types.length > 8 ? ", …)" : ")")
-                                      : ""}
-                                  </p>
-                                )}
-
-                                {(openMeta[doc.id].sources || []).length > 0 && (
-                                  <p className="ds-field__hint" style={{ marginBottom: 0 }}>
-                                    <strong>Reference(s):</strong>{" "}
-                                    {openMeta[doc.id].sources.map((src, index) => (
-                                      <span key={`${src.site_id ?? "none"}-${index}`}>
-                                        {index > 0 && " · "}
-                                        {src.site_name || "no source"}
-                                        {src.reference_kind ? ` (${src.reference_kind})` : ""}
-                                        {src.url && src.url !== doc.canonical_url ? ` — ${src.url}` : ""}
-                                      </span>
-                                    ))}
-                                  </p>
-                                )}
-                              </div>
-                            )}
-
-                            {doc.crawl_metadata?.diff && (
-                              <details style={{ marginTop: "var(--space-2)" }}>
-                                <summary style={{ cursor: "pointer" }}>Diff against the previous version</summary>
-                                <pre style={{ whiteSpace: "pre-wrap", fontSize: "var(--text-caption)" }}>{doc.crawl_metadata.diff}</pre>
-                              </details>
-                            )}
-                            {(() => {
-                              const opened = openContent[doc.id];
-                              if (!opened?.content_text || editingContent?.docId === doc.id) return null;
-                              const parser = opened.crawl_metadata?.parser_used;
-                              return (
-                                <details style={{ marginTop: "var(--space-2)" }}>
-                                  <summary style={{ cursor: "pointer" }}>
-                                    Extracted content{" "}
-                                    <span className="ds-field__hint">
-                                      Markdown, {opened.content_text.length.toLocaleString()} characters
-                                      {parser ? ` · converted by ${parser}` : ""}
-                                    </span>
-                                  </summary>
-                                  {/* Rendered, not a <pre>: the converter recovered
-                                      headings, lists and tables, and showing the
-                                      raw source put the reader back in front of
-                                      the wall of text this replaced. */}
-                                  <div className="ds-markdown" style={{ marginTop: "var(--space-2)" }}>
-                                    <Markdown>{opened.content_text}</Markdown>
-                                  </div>
-                                </details>
-                              );
-                            })()}
-
-                            <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap", marginTop: "var(--space-2)" }}>
-                              {editingContent?.docId === doc.id ? (
-                                <>
-                                  <button type="button" className="ds-btn ds-btn--primary ds-btn--sm" onClick={saveContent} disabled={busy}>
-                                    {busy ? "Saving…" : "Save as new version"}
-                                  </button>
-                                  <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => setEditingContent(null)}>
-                                    Cancel
-                                  </button>
-                                </>
-                              ) : (
-                                <>
-                                  {doc.original && doc.original.url && (
-                                    <button
-                                      type="button"
-                                      className="ds-btn ds-btn--primary ds-btn--sm"
-                                      onClick={() => {
-                                        if (doc.original?.kind === "website") {
-                                          window.open(doc.original.url!, "_blank", "noopener");
-                                          return;
-                                        }
-                                        run(
-                                          () =>
-                                            kbOpenOriginal(
-                                              `/instances/${instance.id}/documents/${doc.id}/original`,
-                                              doc.original?.filename
-                                            ),
-                                          undefined
-                                        );
-                                      }}
-                                      disabled={doc.original.kind === "upload" && !doc.original.available}
-                                    >
-                                      <i
-                                        className={`fa-solid ${
-                                          doc.original.kind === "website"
-                                            ? "fa-arrow-up-right-from-square"
-                                            : "fa-file-arrow-down"
-                                        }`}
-                                        aria-hidden="true"
-                                      />{" "}
-                                      {doc.original.kind === "website" ? "Open the original page" : "Open the original file"}
-                                    </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    className="ds-btn ds-btn--secondary ds-btn--sm"
-                                    onClick={() =>
-                                      setEditingContent({
-                                        docId: doc.id,
-                                        title: doc.title,
-                                        text: openContent[doc.id]?.content_text || doc.snippet || "",
-                                      })
-                                    }
-                                  >
-                                    <i className="fa-solid fa-pen" aria-hidden="true" /> Edit source text
-                                  </button>
-                                  {(doc.status === "validated" || doc.status === "ingested" || doc.status === "stale") && (
-                                    <button
-                                      type="button"
-                                      className="ds-btn ds-btn--brand ds-btn--sm"
-                                      disabled={busy}
-                                      onClick={() =>
-                                        run(
-                                          () => kbPost(`/instances/${instance.id}/documents/${doc.id}/ingest`, {}),
-                                          "Document re-ingested and re-indexed."
-                                        )
-                                      }
-                                    >
-                                      Re-ingest &amp; re-index
-                                    </button>
-                                  )}
-                                </>
-                              )}
-                            </div>
-
-                            {editingContent?.docId === doc.id && (
-                              <div style={{ marginTop: "var(--space-2)" }}>
-                                <p className="ds-field__hint" style={{ marginTop: 0 }}>
-                                  Editing the text is editing the source of every fact derived from this document.
-                                  Saving creates version {doc.version + 1} and replaces the stored chunks.{" "}
-                                  {doc.status === "rejected" || doc.status === "failed" ? (
-                                    <>
-                                      Because this document was <strong>{doc.status}</strong>, saving re-opens it as{" "}
-                                      <strong>candidate</strong>: it returns to the review queue instead of going
-                                      straight to ingestion.
-                                    </>
-                                  ) : (
-                                    <>
-                                      It stays <strong>validated</strong>, so the next ingest re-reads it.
-                                    </>
-                                  )}
-                                </p>
-                                {doc.status === "rejected" && doc.rejection_reason && (
-                                  <p className="ds-field__hint" style={{ marginTop: 0 }}>
-                                    Previous rejection reason (kept as history): {doc.rejection_reason}
-                                  </p>
-                                )}
-                                <div className="ds-field">
-                                  <label htmlFor={`doc-title-${doc.id}`}>Title</label>
-                                  <input
-                                    id={`doc-title-${doc.id}`}
-                                    value={editingContent.title}
-                                    onChange={(e) => setEditingContent({ ...editingContent, title: e.target.value })}
-                                  />
-                                </div>
-                                <div className="ds-field">
-                                  <label htmlFor={`doc-body-${doc.id}`}>Source text</label>
-                                  <textarea
-                                    id={`doc-body-${doc.id}`}
-                                    rows={16}
-                                    value={editingContent.text}
-                                    onChange={(e) => setEditingContent({ ...editingContent, text: e.target.value })}
-                                    style={{ width: "100%", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" }}
-                                  />
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    )}
-                  </React.Fragment>
                 ))}
               </tbody>
             </table>
@@ -2340,6 +2010,17 @@ export default function RegistryPanel({
           </div>
         )}
       </section>
+      )}
+
+      {detailDocId && (
+        <DocumentDetailModal
+          instance={instance}
+          documentId={detailDocId}
+          onClose={() => setDetailDocId(null)}
+          onChanged={async () => {
+            await load();
+          }}
+        />
       )}
     </div>
   );

@@ -40,6 +40,7 @@ from urllib.parse import urldefrag, urljoin, urlparse
 
 import httpx
 
+from app.core import runtime_settings
 from app.services import document_access, net_guard
 from app.services.kb import fetch_policy
 
@@ -85,6 +86,35 @@ MAX_TEXT_CHARS = int(os.getenv("KB_DISCOVERY_MAX_TEXT_CHARS", "200000"))
 # with ``markdown.XML_MAX_CHARS``: the converter reports what it dropped, and
 # this ceiling must not drop more afterwards.
 MAX_STRUCTURED_CHARS = int(os.getenv("KB_DISCOVERY_MAX_STRUCTURED_CHARS", "12000000"))
+
+
+def _refresh_settings() -> None:
+    """Recompute discovery limits when the administration screen changes them."""
+    global PAGE_TIMEOUT, MAX_LINKS, MAX_FETCHES, WORKERS, BASE_INTERVAL
+    global RATE_LIMIT_RETRIES, MAX_RETRY_WAIT, MAX_INTERVAL, TIME_BUDGET, MAX_DEPTH
+    global MAX_SITEMAPS, MAX_SITEMAP_URLS, RESPECT_ROBOTS, OCR_MAX_PAGES, OCR_DPI
+    global MAX_TEXT_CHARS, MAX_STRUCTURED_CHARS
+    PAGE_TIMEOUT = runtime_settings.get_float("KB_DISCOVERY_PAGE_TIMEOUT", 8.0)
+    MAX_LINKS = runtime_settings.get_int("KB_DISCOVERY_MAX_LINKS", 400)
+    MAX_FETCHES = runtime_settings.get_int("KB_DISCOVERY_MAX_FETCHES", 150)
+    WORKERS = runtime_settings.get_int("KB_DISCOVERY_WORKERS", 4)
+    BASE_INTERVAL = runtime_settings.get_float("KB_DISCOVERY_MIN_INTERVAL", 0.15)
+    RATE_LIMIT_RETRIES = runtime_settings.get_int("KB_DISCOVERY_RATE_LIMIT_RETRIES", 1)
+    MAX_RETRY_WAIT = runtime_settings.get_float("KB_DISCOVERY_MAX_RETRY_WAIT", 20.0)
+    MAX_INTERVAL = runtime_settings.get_float("KB_DISCOVERY_MAX_INTERVAL", 1.5)
+    TIME_BUDGET = runtime_settings.get_float("KB_DISCOVERY_TIME_BUDGET", 120.0)
+    MAX_DEPTH = runtime_settings.get_int("KB_DISCOVERY_MAX_DEPTH", 2)
+    MAX_SITEMAPS = runtime_settings.get_int("KB_DISCOVERY_MAX_SITEMAPS", 5)
+    MAX_SITEMAP_URLS = runtime_settings.get_int("KB_DISCOVERY_MAX_SITEMAP_URLS", 200)
+    RESPECT_ROBOTS = runtime_settings.get_bool("KB_DISCOVERY_RESPECT_ROBOTS", True)
+    OCR_MAX_PAGES = runtime_settings.get_int("KB_OCR_MAX_PAGES", 15)
+    OCR_DPI = runtime_settings.get_int("KB_OCR_DPI", 200)
+    MAX_TEXT_CHARS = runtime_settings.get_int("KB_DISCOVERY_MAX_TEXT_CHARS", 200000)
+    MAX_STRUCTURED_CHARS = runtime_settings.get_int("KB_DISCOVERY_MAX_STRUCTURED_CHARS", 12000000)
+
+
+runtime_settings.register(_refresh_settings)
+
 STRUCTURED_PARSERS = {"xml"}
 
 DOCUMENT_EXTENSIONS = (
@@ -139,10 +169,10 @@ def cloudflare_headers(
 ) -> Tuple[Dict[str, str], Optional[str]]:
     """Headers for a protected site, and a note describing what was used.
 
-    The mechanism lives in ``services/document_access.py`` so the legacy website
-    crawler and this path cannot drift: a service token is presented as
-    ``CF-Access-Client-Id`` / ``CF-Access-Client-Secret``, and a bearer is minted
-    only when the operator configured a token URL for their own Access domain.
+    The mechanism lives in ``services/document_access.py``: a service token is
+    presented as ``CF-Access-Client-Id`` / ``CF-Access-Client-Secret``, and a
+    bearer is minted only when the operator configured a token URL for their own
+    Access domain.
     """
     def post(url: str, data: Any = None, headers: Any = None):
         return net_guard.GuardedClient(
@@ -196,7 +226,7 @@ def ocr_available() -> bool:
     return bool(shutil.which("tesseract") and shutil.which("pdftoppm"))
 
 
-def ocr_pdf(content: bytes, max_pages: int = OCR_MAX_PAGES) -> Tuple[str, Optional[str]]:
+def ocr_pdf(content: bytes, max_pages: Optional[int] = None) -> Tuple[str, Optional[str]]:
     """Text from a scanned PDF by rendering pages and running OCR.
 
     Scanned documents have no text layer, so ``PdfReader.extract_text`` returns
@@ -208,6 +238,9 @@ def ocr_pdf(content: bytes, max_pages: int = OCR_MAX_PAGES) -> Tuple[str, Option
     scan is minutes of CPU for a document a curator has not yet accepted, and the
     first pages are enough to judge relevance.
     """
+    if max_pages is None:
+        max_pages = OCR_MAX_PAGES
+
     if not ocr_available():
         return "", "OCR unavailable (tesseract/poppler not installed)"
 
@@ -734,7 +767,7 @@ def extract_targets(
         # A PDF.js viewer page is a shell around a document: collect the document,
         # not the shell. Fetching the viewer yields its toolbar and no report text,
         # which is indistinguishable from a document with no content. The
-        # resolution is shared with the legacy crawler.
+        # resolution is shared with document_access.
         absolute = document_access.resolve_document_url(absolute)
         # The page's own words for this link. "Download the 2024 evaluation" is
         # what the site calls the document; the filename is an implementation

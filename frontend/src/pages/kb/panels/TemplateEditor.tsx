@@ -1,5 +1,7 @@
 import React, { useState } from "react";
 import DesignAssistantPanel from "./DesignAssistantPanel";
+import { GraphSourcePicker, OntologyFieldsPicker } from "./OntologyPickers";
+import type { OntologyEntityType, OntologyRelationship } from "./OntologyPickers";
 import { kbPatch, kbPost } from "../kbApi";
 import type { KBInstance } from "../WorkspacePage";
 
@@ -75,12 +77,18 @@ export default function TemplateEditor({
   instance,
   template,
   types,
+  entityTypes,
+  ontologyRelationships,
   onSaved,
   onCancel,
 }: {
   instance: KBInstance;
   template: Template;
   types: Array<{ name: string; label: string }>;
+  // The current ontology's entity types (with properties and relationships) and
+  // declared relationships, used by the section pickers.
+  entityTypes?: OntologyEntityType[];
+  ontologyRelationships?: OntologyRelationship[];
   onSaved: (message: string) => Promise<void> | void;
   onCancel: () => void;
 }) {
@@ -95,6 +103,13 @@ export default function TemplateEditor({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [openSection, setOpenSection] = useState<number | null>(0);
+  // Full type definitions for the pickers. When the caller only passes
+  // name/label (older call sites), the pickers still list the type names and the
+  // current values remain editable through the chips.
+  const pickerTypes: OntologyEntityType[] =
+    entityTypes && entityTypes.length > 0
+      ? entityTypes
+      : types.map((type) => ({ name: type.name, label: type.label, properties: [], relationships: [] }));
 
   const check = async (next?: {
     name?: string;
@@ -417,36 +432,35 @@ export default function TemplateEditor({
 
                   <div className="ds-field">
                     <label>
-                      Graph sources <span className="ds-field__hint">comma separated, e.g. “LegalFramework nodes, Policy nodes”</span>
+                      Graph sources{" "}
+                      <span className="ds-field__hint">
+                        pick one or more ontology types, or add a custom source
+                      </span>
                     </label>
-                    <input
-                      value={(section.graph_sources || []).join(", ")}
-                      onChange={(event) =>
-                        updateSection(index, {
-                          graph_sources: event.target.value
-                            .split(",")
-                            .map((value) => value.trim())
-                            .filter(Boolean),
-                        })
+                    <GraphSourcePicker
+                      entityTypes={pickerTypes}
+                      value={(section.graph_sources || []).map((source) => String(source))}
+                      onChange={(graph_sources) =>
+                        updateSection(index, { graph_sources })
                       }
+                      idPrefix={`${template.card_code || template.id}-${index}`}
                     />
                   </div>
 
                   <div className="ds-field">
                     <label>
                       Ontology fields{" "}
-                      <span className="ds-field__hint">optional, strict: each must be a property or relationship of {entityType}</span>
+                      <span className="ds-field__hint">
+                        optional, strict: each must be a property or relationship of {entityType}
+                      </span>
                     </label>
-                    <input
-                      value={(section.fields || []).map(fieldName).join(", ")}
-                      onChange={(event) =>
-                        updateSection(index, {
-                          fields: event.target.value
-                            .split(",")
-                            .map((value) => value.trim())
-                            .filter(Boolean),
-                        })
-                      }
+                    <OntologyFieldsPicker
+                      entityType={entityType}
+                      entityTypes={pickerTypes}
+                      relationships={ontologyRelationships}
+                      value={(section.fields || []).map(fieldName)}
+                      onChange={(fields) => updateSection(index, { fields })}
+                      idPrefix={`${template.card_code || template.id}-${index}`}
                     />
                   </div>
 

@@ -27,6 +27,7 @@ Design decisions the specification asked to settle
 
 from __future__ import annotations
 
+import copy
 import difflib
 import hashlib
 import json
@@ -38,7 +39,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from sqlalchemy import func, or_, text
+from sqlalchemy import func, insert, or_, text, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -61,18 +62,23 @@ from app.models.sql.kb import (
     KBSuggestion,
     KBUnmappedSignal,
     KBWikiPage,
+    new_id,
 )
+from app.core import runtime_settings
 from app.services import document_access
 from app.services.kb import (
     compliance,
     demo,
     discovery,
+    facts as facts_lib,
     fetch_policy,
     extraction as extraction_lib,
     narrative as narrative_service,
+    template_io,
     vectors,
 )
 from app.services.kb import ontology as ontology_lib
+from app.services.kb import ontology_terms as ontology_terms_lib
 
 log = logging.getLogger(__name__)
 
@@ -99,6 +105,14 @@ MULTIVALUED_MIN_CARRIERS = 5
 # flooding the queue; the suppressed counts are recorded so the operator can see
 # the difference between "nothing to review" and "review was capped".
 CONTRADICTION_SCAN_CAP = int(os.getenv("KB_CONTRADICTION_SCAN_CAP", "50"))
+
+
+def _refresh_settings() -> None:
+    global CONTRADICTION_SCAN_CAP
+    CONTRADICTION_SCAN_CAP = runtime_settings.get_int("KB_CONTRADICTION_SCAN_CAP", 50)
+
+
+runtime_settings.register(_refresh_settings)
 
 
 # ----------------------------------------------------------------------
@@ -180,6 +194,84 @@ def _normalise(value: str) -> str:
     return re.sub(r"\s+", " ", (value or "").strip().lower())
 
 
+# ----------------------------------------------------------------------
+# Ontology identity keys (owl:hasKey / :keys)
+# ----------------------------------------------------------------------
+def _stable_entity_id(entity_type: str, key_values: Dict[str, Any]) -> str:
+    """A deterministic entity id from (type, key values).
+
+    The same order/activity/organisation described in two documents gets the
+    same node id, so re-ingestion and cross-document merges do not depend on a
+    random id or on the display name being identical.
+    """
+    material = json.dumps(
+        [
+            str(entity_type or ""),
+            [[str(k), _normalise(str(v))] for k, v in sorted(key_values.items())],
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return "kbe_" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+
+
+def _key_signature(key_values: Dict[str, Any]) -> Tuple[Tuple[str, str], ...]:
+    return tuple(sorted((str(k), _normalise(str(v))) for k, v in (key_values or {}).items()))
+
+
+def _complete_key_values(keys: Sequence[str], key_values: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """Only the key values when every declared key is present and non-empty."""
+    if not keys or not key_values:
+        return {}
+    complete: Dict[str, str] = {}
+    for key in keys:
+        value = key_values.get(key)
+        text = "" if value is None else str(value).strip()
+        if not text:
+            return {}
+        complete[str(key)] = text
+    return complete
+
+
+def _entity_key_values(entity: KBEntity, keys: Sequence[str]) -> Dict[str, str]:
+    """Current identity-key values read from an entity's property history."""
+    if not keys:
+        return {}
+    prov_key = (entity.provenance or {}).get("key")
+    props = entity.properties or {}
+    out: Dict[str, str] = {}
+    for key in keys:
+        if isinstance(prov_key, dict) and str(prov_key.get(key) or "").strip():
+            out[str(key)] = str(prov_key.get(key)).strip()
+            continue
+        history = props.get(key)
+        values = history if isinstance(history, list) else ([history] if history is not None else [])
+        for fact in values:
+            if not isinstance(fact, dict):
+                continue
+            if _fact_rejected(fact) or fact.get("stale"):
+                continue
+            value = fact.get("value")
+            text = "" if value is None else str(value).strip()
+            if text:
+                out[str(key)] = text
+                break
+    return out
+
+
+def _record_alias(entity: KBEntity, alias: str) -> None:
+    """Remember an alternate name when two records merge on an identity key."""
+    text = (alias or "").strip()
+    if not text or _normalise(text) == _normalise(entity.name):
+        return
+    prov = dict(entity.provenance or {})
+    aliases = list(prov.get("aliases") or [])
+    if not any(_normalise(existing) == _normalise(text) for existing in aliases):
+        aliases.append(text)
+    prov["aliases"] = aliases
+    entity.provenance = prov
+
+
 def _audit(
     db: Session,
     instance_id: str,
@@ -227,11 +319,39 @@ def _ontology_types(document: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     return {t["name"]: t for t in document.get("entity_types", [])}
 
 
+def _materialize_ontology_terms(
+    db: Session,
+    instance_id: str,
+    version: int,
+    document: Optional[Dict[str, Any]],
+) -> None:
+    if instance_id and version:
+        ontology_terms_lib.materialize_ontology_terms(db, instance_id, version, document)
+
+
 def _type_properties(document: Dict[str, Any], entity_type: str) -> Dict[str, Dict[str, Any]]:
-    t = _ontology_types(document).get(entity_type)
+    """Every property valid for ``entity_type``, including inherited ones.
+
+    A property declared on a superclass (``populationFigure`` on
+    :GeographicEntity, ``orgRef`` on :Organisation) applies to every subclass.
+    Reading only the type's own list silently rejected those facts at index time
+    and recorded them as unmapped property signals.
+    """
+    types = _ontology_types(document)
+    t = types.get(entity_type)
     if not t:
         return {}
     props = {p["name"]: p for p in t.get("properties", [])}
+    parent = t.get("parent")
+    seen = {entity_type}
+    guard = 0
+    while parent and parent in types and parent not in seen and guard < 20:
+        seen.add(parent)
+        ancestor = types[parent]
+        for p in ancestor.get("properties", []):
+            props.setdefault(p["name"], p)
+        parent = ancestor.get("parent")
+        guard += 1
     for p in document.get("global_properties", []):
         props.setdefault(p["name"], p)
     return props
@@ -250,50 +370,95 @@ def bootstrap_ontology(
     instance: KBInstance,
     *,
     preset: Optional[str] = None,
+    ontology_ttl: Optional[str] = None,
+    generate_templates: Optional[bool] = None,
     actor: str = ACTOR_DEFAULT,
 ) -> None:
     """Create version 1 of a freshly provisioned instance's ontology.
 
-    Version 1 is a **preset**, never an empty document. An empty ontology is not
-    a neutral starting point: extraction can map nothing without declared types,
-    card templates have no entity type to attach to, and every document silently
-    produces zero facts — which reads as a broken system rather than an unset
-    one.
+    Three ways to start, and each is an explicit choice:
 
-    ``preset`` selects the starting vocabulary:
+    * a named ``preset``: ``core`` (default) — the general starter in
+      ``docs/ontology/core-knowledge-ontology.ttl``; ``unhcr`` — the 80+ class
+      UNHCR Knowledge Ontology with its six authored card templates;
+    * ``preset="empty"`` — a deliberately blank knowledge base: no entity
+      types and no card templates. It extracts nothing until an ontology is
+      uploaded or built in the editor, which is the point of choosing it;
+    * ``ontology_ttl`` — a curator's own Turtle ontology, validated by
+      ``ontology.validate_ttl`` before it is accepted. A file with errors is
+      refused rather than imported partially. Card templates are NOT generated
+      for it by default: ``generate_templates=True`` opts in explicitly, because
+      an uploaded ontology's types are the curator's own and generic templates
+      may not be what they want.
 
-    * ``core`` (default) — the general starter in
-      ``docs/ontology/core-knowledge-ontology.ttl``: 24 classes covering agents,
-      places, activities, information resources, policy and context. Small enough
-      to read, broad enough to extract.
-    * ``unhcr`` — the 80+ class UNHCR Knowledge Ontology and its six authored
-      card templates, for a deployment that is that organisation.
+    Card templates follow the ontology: the authored six come with ``unhcr``,
+    ``core`` generates one per card-worthy type, and an uploaded ontology gets
+    default templates for its concrete types. A type with no template is a card
+    the suggestion engine can never propose.
 
-    Card templates follow the preset: the authored six come with ``unhcr``, and
-    ``core`` generates one per card-worthy type from the ontology itself. A type
-    with no template is a card the suggestion engine can never propose.
-
-    If the artefacts are absent from the image (a stripped build), the fallback
-    stays honest: an empty ontology, recorded as such.
+    If the preset artefacts are absent from the image (a stripped build), the
+    fallback stays honest: an empty ontology, recorded as such.
     """
     if latest_ontology(db, instance.id) is not None:
         return
 
-    chosen = ontology_lib.normalise_preset(preset)
-    document: Dict[str, Any]
-    summary: str
-    try:
-        loaded = ontology_lib.load_preset(chosen)
-        document = {**loaded["ontology"], "preset": chosen}
-        summary = (
-            f"{document.get('name') or chosen} preset ({chosen}) seeded with the instance "
-            f"({document.get('source') or 'authored'})."
+    if ontology_ttl is not None:
+        report = ontology_lib.validate_ttl(ontology_ttl)
+        if not report["valid"]:
+            raise ValueError(
+                "The uploaded ontology is not valid: " + "; ".join(report["errors"][:5])
+            )
+        chosen = ontology_lib.PRESET_CUSTOM
+        document: Dict[str, Any] = {
+            **(report["document"] or {}),
+            "preset": chosen,
+        }
+        stats = document.get("stats") or {}
+        template_types = (
+            ontology_lib.card_types_for_document(document) if generate_templates else []
         )
-    except Exception as exc:  # missing/unparseable artefacts
-        log.warning("Ontology preset %r unavailable, starting empty: %s", chosen, exc)
-        document = {"entity_types": [], "relationships": [], "global_properties": []}
-        summary = f"Empty ontology created with the instance ({type(exc).__name__})."
-        loaded = {"templates": [], "card_types": []}
+        summary = (
+            f"Custom ontology “{document.get('name')}” uploaded with the instance "
+            f"({stats.get('entity_types', 0)} entity types, "
+            f"{stats.get('relationships', 0)} relationships)."
+        )
+        if template_types:
+            summary += f" {len(template_types)} default card template(s) requested."
+        else:
+            summary += (
+                " No card templates generated — create them in Card templates when ready."
+            )
+        loaded = {
+            "templates": [],
+            "card_types": template_types,
+        }
+    else:
+        chosen = ontology_lib.normalise_preset(preset)
+        document = {}
+        summary = ""
+        try:
+            loaded = ontology_lib.load_preset(chosen)
+            document = {**loaded["ontology"], "preset": chosen}
+            if chosen == ontology_lib.PRESET_EMPTY:
+                summary = (
+                    "Blank knowledge base: no ontology or card templates yet. "
+                    "Upload a Turtle ontology or add types in the Ontology panel."
+                )
+            else:
+                summary = (
+                    f"{document.get('name') or chosen} preset ({chosen}) seeded with the instance "
+                    f"({document.get('source') or 'authored'})."
+                )
+        except Exception as exc:  # missing/unparseable artefacts
+            log.warning("Ontology preset %r unavailable, starting empty: %s", chosen, exc)
+            document = {
+                "entity_types": [],
+                "relationships": [],
+                "global_properties": [],
+                "preset": chosen,
+            }
+            summary = f"Empty ontology created with the instance ({type(exc).__name__})."
+            loaded = {"templates": [], "card_types": []}
 
     db.add(
         KBOntologyVersion(
@@ -308,6 +473,7 @@ def bootstrap_ontology(
     instance.ontology_version = 1
     # Flush so the template generator below reads the version it is attaching to.
     db.flush()
+    _materialize_ontology_terms(db, instance.id, 1, document)
 
     created_templates = _seed_preset_templates(db, instance, document, loaded, version=1, actor=actor)
 
@@ -419,7 +585,10 @@ def instance_counts(db: Session, instance_id: str) -> Dict[str, Any]:
         .filter(KBEntity.instance_id == instance_id, KBEntity.status == "rejected")
         .count(),
         "relationships": db.query(KBRelationship)
-        .filter(KBRelationship.instance_id == instance_id)
+        .filter(
+            KBRelationship.instance_id == instance_id,
+            KBRelationship.status != "rejected",
+        )
         .count(),
         "pages": db.query(KBWikiPage)
         .filter(KBWikiPage.instance_id == instance_id)
@@ -457,6 +626,11 @@ def apply_preset(
     """
     if preset is None:
         preset = instance_preset(db, instance)
+        if preset not in ontology_lib.PRESETS:
+            raise ValueError(
+                "This instance uses an uploaded ontology; choose a preset (core or unhcr) "
+                "to replace it."
+            )
     chosen = ontology_lib.normalise_preset(preset)
     loaded = ontology_lib.load_preset(chosen)
     document = {**loaded["ontology"], "preset": chosen}
@@ -476,6 +650,7 @@ def apply_preset(
     db.add(row)
     instance.ontology_version = version
     db.flush()
+    _materialize_ontology_terms(db, instance.id, version, document)
 
     created = 0
     templates = loaded.get("templates") or []
@@ -550,6 +725,8 @@ def instance_preset(db: Session, instance: KBInstance) -> str:
     declared = document.get("preset")
     if declared in ontology_lib.PRESETS:
         return declared
+    if declared == ontology_lib.PRESET_CUSTOM:
+        return ontology_lib.PRESET_CUSTOM
 
     # Versions written before the preset was recorded carry no label. Identify
     # them by a type only the UNHCR ontology declares — "InterventionType" is the
@@ -830,6 +1007,8 @@ def save_ontology(
     )
     db.add(row)
     instance.ontology_version = version
+    db.flush()
+    _materialize_ontology_terms(db, instance.id, version, document)
 
     # Policy: pages whose entity type disappeared are marked stale; everything
     # else is kept as-is. This is the "keep" template policy with an explicit
@@ -868,6 +1047,96 @@ def save_ontology(
     db.commit()
     _mirror_version(instance)
     return row.as_dict()
+
+
+def export_ontology_ttl(
+    db: Session, instance: KBInstance
+) -> Dict[str, Any]:
+    """The instance's current ontology as a downloadable Turtle (.ttl) file.
+
+    Serialised from the published version's document, so what is exported is
+    what the system actually uses — not the draft in an editor. The result is
+    re-importable: it round-trips through the same validator the upload uses.
+    """
+    row = latest_ontology(db, instance.id)
+    document = (row.document if row else {}) or {}
+    version = row.version if row else 0
+    content = ontology_lib.to_turtle(
+        document,
+        header_comment=(
+            f"Metamorph ontology export — {instance.name}\n"
+            f"Ontology version {version} · exported {now().isoformat(timespec='seconds')}\n"
+            "Turtle (.ttl); re-importable into Metamorph."
+        ),
+    )
+    return {
+        "content": content,
+        "filename": f"{instance.slug}-ontology-v{version}.ttl",
+        "version": version,
+    }
+
+
+def import_ontology_ttl(
+    db: Session,
+    instance: KBInstance,
+    ttl_text: str,
+    *,
+    filename: Optional[str] = None,
+    change_summary: Optional[str] = None,
+    generate_templates: bool = False,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Validate an uploaded Turtle ontology and publish it as a new version.
+
+    The same validation the creation flow uses (`ontology.validate_ttl`): a
+    file with errors is refused rather than imported partially. Card templates
+    are not generated unless ``generate_templates`` is true: a type with no
+    template is a card the suggestion engine never proposes, but turning an
+    uploaded vocabulary into up to two dozen generic templates is a decision
+    the curator makes explicitly (at creation, here, or from Card templates).
+    """
+    report = ontology_lib.validate_ttl(ttl_text, filename=filename)
+    if not report["valid"]:
+        raise ValueError(
+            "The uploaded ontology is not valid: " + "; ".join(report["errors"][:5])
+        )
+    document = {**(report["document"] or {}), "preset": ontology_lib.PRESET_CUSTOM}
+    stats = document.get("stats") or {}
+    summary = change_summary or (
+        f"Custom ontology “{document.get('name')}” imported"
+        + (f" from {filename}" if filename else "")
+        + f" ({stats.get('entity_types', 0)} entity types, "
+        f"{stats.get('relationships', 0)} relationships)."
+    )
+    saved = save_ontology(
+        db, instance, document, change_summary=summary, actor=actor
+    )
+
+    created = 0
+    if generate_templates:
+        for entity_type in ontology_lib.card_types_for_document(document):
+            existing = (
+                db.query(KBCardTemplate)
+                .filter(
+                    KBCardTemplate.instance_id == instance.id,
+                    KBCardTemplate.entity_type == entity_type,
+                )
+                .first()
+            )
+            if existing:
+                continue
+            try:
+                ensure_default_template(db, instance, entity_type, actor=actor)
+                created += 1
+            except Exception as exc:  # one bad type must not abort the import
+                log.warning("No card template for %s: %s", entity_type, exc)
+    db.commit()
+    return {
+        "preset": ontology_lib.PRESET_CUSTOM,
+        "ontology_version": saved["version"],
+        "templates": created,
+        "template_types": ontology_lib.card_types_for_document(document),
+    }
 
 
 def ontology_population(db: Session, instance_id: str) -> Dict[str, Any]:
@@ -923,7 +1192,10 @@ def ontology_population(db: Session, instance_id: str) -> Dict[str, Any]:
 
     rel_rows = (
         db.query(KBRelationship.predicate, func.count())
-        .filter(KBRelationship.instance_id == instance_id)
+        .filter(
+            KBRelationship.instance_id == instance_id,
+            KBRelationship.status != "rejected",
+        )
         .group_by(KBRelationship.predicate)
         .all()
     )
@@ -1050,6 +1322,216 @@ def _cards_for_template(db: Session, instance_id: str, template_id: str) -> List
         }
         for row in rows
     ]
+
+
+def _template_file_slug(value: Optional[str], fallback: str = "template") -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", str(value or "").lower()).strip("-")
+    return slug[:80] or fallback
+
+
+def export_template_definition(
+    db: Session,
+    instance: KBInstance,
+    template_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """A card template, or all of an instance's templates, as YAML (.yaml).
+
+    YAML rather than JSON because a definition is mostly prose (section
+    instructions, curation notes) and the authored knowledge-card definition is
+    already YAML. The exported file is importable into another knowledge base
+    through ``import_template_definition``.
+    """
+    instance_slug = _template_file_slug(instance.slug or instance.id, "kb")
+    exported_at = now().isoformat(timespec="seconds")
+    if template_id:
+        row = db.get(KBCardTemplate, template_id)
+        if row is None or row.instance_id != instance.id:
+            raise KeyError("Template not found")
+        header = (
+            "Metamorph knowledge card definition (YAML)\n"
+            f"Source: {instance.name} · {row.card_code} · template v{row.version}\n"
+            f"Exported: {exported_at}\n"
+            "Importable as a card template on another knowledge base."
+        )
+        content = template_io.export_template(row.as_dict(), header=header)
+        filename = (
+            f"{instance_slug}-{_template_file_slug(row.card_code, 'card')}-template.yaml"
+        )
+        return {"content": content, "filename": filename, "count": 1}
+
+    rows = (
+        db.query(KBCardTemplate)
+        .filter(KBCardTemplate.instance_id == instance.id)
+        .order_by(KBCardTemplate.card_code)
+        .all()
+    )
+    header = (
+        "Metamorph knowledge card definitions (YAML)\n"
+        f"Source: {instance.name} · {len(rows)} template(s)\n"
+        f"Exported: {exported_at}"
+    )
+    content = template_io.export_templates_bundle(
+        [row.as_dict() for row in rows], header=header
+    )
+    return {
+        "content": content,
+        "filename": f"{instance_slug}-card-templates.yaml",
+        "count": len(rows),
+    }
+
+
+def import_template_definition(
+    db: Session,
+    instance: KBInstance,
+    yaml_text: str,
+    *,
+    filename: Optional[str] = None,
+    dry_run: bool = False,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Validate and (unless ``dry_run``) create card templates from YAML.
+
+    All-or-nothing: every definition is parsed and checked against the target
+    instance's ontology and compliance rules before any row is written, so a
+    file whose second template is invalid does not leave the first one behind.
+    ``dry_run=True`` returns the same report without creating anything — what
+    the UI uses to preview an import before the curator confirms.
+    """
+    try:
+        raw_templates = template_io.parse_template_definition(yaml_text)
+    except template_io.TemplateDefinitionError as exc:
+        if dry_run:
+            return {
+                "valid": False,
+                "errors": exc.errors,
+                "warnings": [],
+                "templates": [],
+                "created": [],
+                "created_count": 0,
+                "filename": filename,
+            }
+        raise ValueError("; ".join(exc.errors))
+
+    ontology = ontology_document(db, instance.id)
+    existing_codes = {
+        row.card_code
+        for row in db.query(KBCardTemplate)
+        .filter(KBCardTemplate.instance_id == instance.id)
+        .all()
+    }
+
+    previews: List[Dict[str, Any]] = []
+    all_errors: List[str] = []
+    all_warnings: List[str] = []
+    seen_codes: Dict[str, int] = {}
+
+    for index, raw in enumerate(raw_templates):
+        template = {
+            **raw,
+            "card_code": raw.get("card_code")
+            or f"T-{uuid.uuid4().hex[:4].upper()}",
+        }
+        compliance_report = validate_template(db, instance, template)
+        eligibility_errors, eligibility_warnings = template_io.validate_eligibility(
+            template, ontology
+        )
+        errors = list(compliance_report["errors"]) + list(eligibility_errors)
+        warnings = list(compliance_report["warnings"]) + list(eligibility_warnings)
+        code = template["card_code"]
+        if code in existing_codes:
+            warnings.append(
+                {
+                    "code": "duplicate-card-code",
+                    "message": (
+                        f"Card code “{code}” already exists in this knowledge base; "
+                        "the import creates a separate template with the same code."
+                    ),
+                    "section": "",
+                }
+            )
+        if code in seen_codes:
+            warnings.append(
+                {
+                    "code": "duplicate-card-code",
+                    "message": f"Card code “{code}” is also used by template {seen_codes[code] + 1} in this file.",
+                    "section": "",
+                }
+            )
+        else:
+            seen_codes[code] = index
+        label = template.get("name") or f"template {index + 1}"
+        previews.append(
+            {
+                "index": index,
+                "name": template.get("name") or "",
+                "entity_type": template.get("entity_type") or "",
+                "card_code": code,
+                "description": template.get("description") or "",
+                "sections": len(template.get("sections") or []),
+                "eligibility": template.get("eligibility") or {},
+                "template": template,
+                "compliance": {
+                    "valid": not errors,
+                    "errors": errors,
+                    "warnings": warnings,
+                },
+            }
+        )
+        all_errors.extend(f"{label}: {item['message']}" for item in errors)
+        all_warnings.extend(f"{label}: {item['message']}" for item in warnings)
+
+    valid = bool(previews) and not all_errors
+    result: Dict[str, Any] = {
+        "valid": valid,
+        "errors": all_errors,
+        "warnings": all_warnings,
+        "templates": previews,
+        "created": [],
+        "created_count": 0,
+        "filename": filename,
+    }
+    if dry_run:
+        return result
+    if not valid:
+        raise ValueError("; ".join(all_errors[:10]))
+
+    created: List[Dict[str, Any]] = []
+    for preview in previews:
+        template = preview["template"]
+        row = KBCardTemplate(
+            instance_id=instance.id,
+            entity_type=template["entity_type"],
+            card_code=template["card_code"],
+            name=template["name"],
+            description=template.get("description") or "",
+            sections=template.get("sections") or [],
+            eligibility=_normalise_eligibility(template.get("eligibility")),
+            ontology_version=instance.ontology_version,
+            version=1,
+            updated_by=actor,
+            is_default=False,
+        )
+        db.add(row)
+        db.flush()
+        _audit(
+            db,
+            instance.id,
+            "template_imported",
+            actor=actor,
+            target_type="template",
+            target_id=row.id,
+            detail={
+                "card_code": row.card_code,
+                "entity_type": row.entity_type,
+                "name": row.name,
+                "filename": filename,
+            },
+        )
+        created.append(row.as_dict())
+    db.commit()
+    result["created"] = created
+    result["created_count"] = len(created)
+    return result
 
 
 def validate_template(
@@ -1343,9 +1825,16 @@ def ensure_default_template(
 
 
 def generate_default_templates(db: Session, instance: KBInstance, *, actor: str) -> List[Dict[str, Any]]:
+    """Create one default template for each card-worthy type that lacks one.
+
+    Uses ``ontology.card_types_for_document`` — the concrete types with facts,
+    up to 24 — rather than every declared class: abstract grouping classes
+    (Agent, Place) carry no facts of their own, and a template about one would
+    only ever produce an empty card.
+    """
     document = ontology_document(db, instance.id)
     created = []
-    for entity_type in _ontology_types(document):
+    for entity_type in ontology_lib.card_types_for_document(document):
         before = (
             db.query(KBCardTemplate)
             .filter(
@@ -1356,7 +1845,10 @@ def generate_default_templates(db: Session, instance: KBInstance, *, actor: str)
         )
         if before:
             continue
-        created.append(ensure_default_template(db, instance, entity_type, actor=actor).as_dict())
+        try:
+            created.append(ensure_default_template(db, instance, entity_type, actor=actor).as_dict())
+        except Exception as exc:  # one bad type must not abort the batch
+            log.warning("No card template for %s: %s", entity_type, exc)
     db.commit()
     return created
 
@@ -1880,6 +2372,232 @@ def ingest_and_index_document(
     ingestion = ingest_document(db, instance, doc, actor=actor)
     indexing = index_document(db, instance, doc, actor=actor)
     return {"ingestion": ingestion, "indexing": indexing, "document": doc.as_dict()}
+
+
+class _DbLlmCache:
+    """Chunk-level model result cache backed by ``kb_llm_cache``.
+
+    The prompt is hashed by the extractor; this adapter reads/writes the row in
+    the instance database. Any failure degrades to a cache miss: caching is an
+    optimisation, never a reason an extraction fails.
+    """
+
+    def __init__(self, db: Session, instance_id: str) -> None:
+        self.db = db
+        self.instance_id = instance_id
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, key: str) -> Optional[Dict[str, Any]]:
+        from app.models.sql.kb import KBLlmCache
+
+        try:
+            row = self.db.get(KBLlmCache, key)
+        except Exception:
+            raise
+        if row is None or row.instance_id != self.instance_id:
+            self.misses += 1
+            return None
+        self.hits += 1
+        return row.response if isinstance(row.response, dict) else None
+
+    def set(self, key: str, payload: Dict[str, Any], *, model: Optional[str] = None) -> None:
+        from app.models.sql.kb import KBLlmCache
+
+        existing = self.db.get(KBLlmCache, key)
+        if existing is not None:
+            return
+        # A cache write must never break the extraction transaction: the insert
+        # runs inside its own savepoint, so a failure rolls back only the cache
+        # row and never the document/ingestion writes sharing the session.
+        savepoint = self.db.begin_nested()
+        try:
+            self.db.add(
+                KBLlmCache(
+                    id=key,
+                    instance_id=self.instance_id,
+                    model=(model or "")[:120] or None,
+                    response=payload,
+                )
+            )
+            self.db.flush()
+            savepoint.commit()
+        except Exception:
+            try:
+                savepoint.rollback()
+            except Exception:
+                pass
+            raise
+
+
+def process_document(
+    db: Session,
+    instance: KBInstance,
+    document_id: str,
+    *,
+    action: str = "ingest",
+    params: Optional[Dict[str, Any]] = None,
+    save_params: bool = False,
+    reindex: bool = True,
+    actor: str = ACTOR_DEFAULT,
+    on_progress: Optional[Callable[[str, int, int], None]] = None,
+) -> Dict[str, Any]:
+    """Re-ingest or re-extract one document, reporting each stage and the advice.
+
+    This is the single-document counterpart of ``run_pipeline``: the work is
+    long (chunking, embedding, extraction, graph indexing) so it runs as a job
+    and reports ``on_progress(stage, done, total)`` on a 0–100 scale across all
+    stages, never resetting the bar. At the end it returns the extraction
+    summary plus the curated advice produced by ``ingestion_advice``.
+
+    ``action`` is ``ingest`` (chunk + embed + extract + index) or ``extract``
+    (re-read the existing text + index). Both force a fresh extraction and
+    graph registration so a curator pressing the button always sees the state
+    that results from it, even when the content hash did not change.
+    """
+    if action not in {"ingest", "extract"}:
+        raise ValueError(f"Unsupported document action {action!r}")
+    doc = db.get(KBRegistryDocument, document_id)
+    if doc is None or doc.instance_id != instance.id:
+        raise KeyError("Document not found")
+
+    phases = (
+        [("ingest", 45), ("extract", 35), ("index", 15), ("advice", 5)]
+        if action == "ingest"
+        else [("extract", 55), ("index", 40), ("advice", 5)]
+    )
+    starts: Dict[str, Tuple[int, int]] = {}
+    cursor = 0
+    for key, weight in phases:
+        starts[key] = (cursor, weight)
+        cursor += weight
+
+    last_percent = [-1]
+    last_stage = [""]
+
+    def reporter(key: str) -> Callable[[str, int, int], None]:
+        def report(stage: str, done: int, total: int) -> None:
+            if on_progress is None:
+                return
+            start, weight = starts[key]
+            ratio = (float(done) / float(total)) if total else 1.0
+            ratio = max(0.0, min(1.0, ratio))
+            percent = int(round(start + weight * ratio))
+            # A sub-stage that reports its own 0 (validation, storing) must not
+            # pull the bar backwards after a later sub-stage already finished.
+            percent = max(last_percent[0], min(100, percent))
+            # Persist at most one update per integer percent: a large document
+            # embeds thousands of chunks, and one DB write per chunk to report
+            # every 1/8000th of the bar is pure overhead. A stage boundary
+            # (start or end of a step) is always shown even when the rounded
+            # percentage did not move.
+            boundary = stage != last_stage[0] and (not total or done in (0, total))
+            if percent == last_percent[0] and not boundary:
+                return
+            last_percent[0] = percent
+            last_stage[0] = stage
+            on_progress(stage, percent, 100)
+
+        return report
+
+    cleaned: Optional[Dict[str, Any]] = None
+    if params is not None:
+        cleaned = extraction_lib.normalise_document_params(params)
+        if save_params:
+            doc.extraction_params = cleaned
+            _audit(
+                db,
+                instance.id,
+                "document_extraction_params_updated",
+                actor=actor,
+                target_type="document",
+                target_id=doc.id,
+                detail={"overrides": cleaned},
+            )
+            db.flush()
+    active = cleaned if params is not None else None
+
+    ingestion: Optional[Dict[str, Any]] = None
+    if action == "ingest":
+        if doc.status not in {"validated", "ingested", "stale"}:
+            raise ValueError(
+                f"Document {doc.id} is {doc.status}; only validated/ingested documents can be re-ingested"
+            )
+        reporter("ingest")("starting document re-ingestion", 0, 1)
+        ingestion = ingest_document(
+            db,
+            instance,
+            doc,
+            actor=actor,
+            force=True,
+            extract=False,
+            on_progress=reporter("ingest"),
+        )
+
+    reporter("extract")("extracting facts", 0, 1)
+    extract_document_record(
+        db,
+        instance,
+        doc,
+        actor=actor,
+        force=True,
+        commit=True,
+        params=active,
+        on_progress=reporter("extract"),
+    )
+
+    indexing: Optional[Dict[str, Any]] = None
+    if reindex and doc.status == "ingested":
+        indexing = index_document(
+            db,
+            instance,
+            doc,
+            actor=actor,
+            force=True,
+            on_progress=reporter("index"),
+        )
+    else:
+        db.commit()
+
+    reporter("advice")("preparing ingestion recommendations", 0, 1)
+    detail = document_extraction_detail(doc, doc.crawl_metadata or {})
+    from app.services.kb import ingestion_advice
+
+    advice = ingestion_advice.build_document_advice(
+        doc,
+        detail,
+        param_specs=extraction_lib.param_specs(),
+        ontology=ontology_document(db, instance.id),
+    )
+    reporter("advice")("finished", 1, 1)
+
+    ingestion_summary: Optional[Dict[str, Any]] = None
+    if ingestion is not None:
+        ingestion_summary = {
+            key: ingestion.get(key)
+            for key in ("document_id", "status", "chunks", "embedded", "skipped", "reason", "error")
+            if key in ingestion
+        }
+
+    return {
+        "document_id": doc.id,
+        "action": action,
+        "ingestion": ingestion_summary,
+        "extraction": {
+            "state": detail.get("state"),
+            "version": detail.get("version"),
+            "method": detail.get("method"),
+            "stats": detail.get("stats") or {},
+            "coverage": detail.get("coverage") or {},
+            "indexed": detail.get("indexed"),
+            "degraded": detail.get("degraded"),
+            "error": detail.get("error"),
+        },
+        "indexing": indexing,
+        "advice": advice,
+        "extraction_params": doc.extraction_params or {},
+        "effective_params": detail.get("effective_params") or {},
+    }
 
 
 def record_document_source(
@@ -3023,9 +3741,22 @@ def document_detail(db: Session, instance_id: str, document_id: str) -> Dict[str
             )
         )
 
+    extraction_detail = document_extraction_detail(row, meta)
+    param_specs = extraction_lib.param_specs()
+    from app.services.kb import ingestion_advice
+
+    advice = ingestion_advice.build_document_advice(
+        row,
+        extraction_detail,
+        param_specs=param_specs,
+        ontology=latest_ontology(db, instance_id).document if latest_ontology(db, instance_id) else None,
+    )
     return {
         "document": row.as_dict(include_content=True),
         "original": document_original_link(instance_id, row),
+        "extraction": extraction_detail,
+        "extraction_param_specs": param_specs,
+        "advice": advice,
         "metadata": {
             "inherited": [item for item in fields if item["group"] == "inherited"],
             "created": [item for item in fields if item["group"] == "created"],
@@ -3036,6 +3767,56 @@ def document_detail(db: Session, instance_id: str, document_id: str) -> Dict[str
                 "entity_types": sorted({entity_type for _id, entity_type in graph_entities}),
             },
         },
+    }
+
+
+def document_extraction_detail(row: KBRegistryDocument, meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Everything the last extraction recorded for one document.
+
+    This is the record a curator reads to judge extraction efficiency: what was
+    tried (effective parameters and overrides), how much of the document was
+    read (coverage and per-chunk yields), what was kept (triples, properties,
+    entities), what was refused and why (rejected, unmapped), what reached the
+    graph (graph_registration), and how the last runs compared (history).
+    """
+    meta = meta if meta is not None else (row.crawl_metadata or {})
+    record = meta.get("extraction") or {}
+    rejected: List[Dict[str, Any]] = []
+    for item in record.get("rejected") or []:
+        if not isinstance(item, dict):
+            rejected.append({"reason": str(item), "restorable": False})
+            continue
+        entry = dict(item)
+        kind = str(entry.get("kind") or "").strip().lower()
+        has_candidate = isinstance(entry.get("candidate"), dict)
+        # An entity rejection can be restored from its name and type alone;
+        # a triple or property needs the stored candidate payload.
+        entry["restorable"] = has_candidate or (
+            kind == "entity" and bool(entry.get("name")) and bool(entry.get("entity_type"))
+        )
+        rejected.append(entry)
+    return {
+        "state": row.extraction_state,
+        "version": row.extraction_version,
+        "error": row.extraction_error,
+        "indexed": bool(meta.get("indexed")),
+        "method": record.get("method"),
+        "degraded": record.get("degraded"),
+        "language": record.get("language"),
+        "language_supported": record.get("language_supported", True),
+        "stats": record.get("stats") or {},
+        "coverage": record.get("coverage") or {},
+        "overrides": row.extraction_params or {},
+        "effective_params": record.get("params") or extraction_lib.resolve_params(
+            row.extraction_params or {}
+        ),
+        "triples": meta.get("triples") or record.get("triples") or [],
+        "properties": meta.get("properties") or record.get("properties") or [],
+        "entities": meta.get("entities") or record.get("entities") or [],
+        "rejected": rejected,
+        "unmapped": record.get("unmapped") or [],
+        "history": meta.get("extraction_history") or [],
+        "graph_registration": meta.get("graph_registration") or None,
     }
 
 
@@ -3358,6 +4139,8 @@ def extract_document_record(
     actor: str = ACTOR_DEFAULT,
     force: bool = False,
     commit: bool = True,
+    params: Optional[Dict[str, Any]] = None,
+    on_progress: Optional[Callable[[str, int, int], None]] = None,
 ) -> Dict[str, Any]:
     """Run extraction over one document and store the facts it produced.
 
@@ -3368,9 +4151,22 @@ def extract_document_record(
     be re-applied to the whole registry without ambiguity about what ran last.
 
     ``force`` re-extracts a document that is already marked extracted; the
-    normal path skips it. A failure is recorded on the document and re-raised so
-    the caller can report it without losing the audit trail.
+    normal path skips it. ``params`` are per-document extraction overrides for
+    this run (defaults to the document's stored ``extraction_params``). A
+    failure is recorded on the document and re-raised so the caller can report
+    it without losing the audit trail.
     """
+    def report(stage: str, done: int, total: int) -> None:
+        if on_progress is not None:
+            on_progress(stage, done, total)
+
+    try:
+        active_params = extraction_lib.normalise_document_params(
+            params if params is not None else (doc.extraction_params or {})
+        )
+    except ValueError as exc:
+        log.warning("Ignoring invalid extraction_params on %s: %s", doc.id, exc)
+        active_params = {}
     if doc.status not in {"validated", "ingested", "stale"} and not force:
         raise ValueError(
             f"Document {doc.id} is {doc.status}; validate it before extracting"
@@ -3417,6 +4213,13 @@ def extract_document_record(
 
     text = doc.content_text or doc.snippet or ""
     title = doc.title or doc.canonical_url or "document"
+    report("extracting facts", 0, 1)
+    llm_cache = None
+    try:
+        if runtime_settings.get_bool("KB_LLM_CHUNK_CACHE", True):
+            llm_cache = _DbLlmCache(db, instance.id)
+    except Exception:
+        llm_cache = None
     try:
         document = ontology_document(db, instance.id)
         result = extraction_lib.extract_document(
@@ -3424,14 +4227,30 @@ def extract_document_record(
             document,
             document_title=title,
             ontology_version=instance.ontology_version,
+            params=active_params,
+            on_progress=on_progress,
+            llm_cache=llm_cache,
         )
+        _apply_restored_rejections_to_result(result, doc.crawl_metadata or {})
     except Exception as exc:
         doc.extraction_state = "failed"
         doc.extraction_error = f"{type(exc).__name__}: {exc}"[:500]
+        failed_history = list((doc.crawl_metadata or {}).get("extraction_history") or [])
+        failed_history.append(
+            {
+                "version": doc.extraction_version,
+                "at": iso(now()),
+                "actor": actor,
+                "status": "failed",
+                "error": doc.extraction_error,
+                "overrides": active_params,
+            }
+        )
         doc.crawl_metadata = {
             **(doc.crawl_metadata or {}),
             "indexed": False,
             "extraction_error": doc.extraction_error,
+            "extraction_history": failed_history[-20:],
         }
         _audit(
             db,
@@ -3447,13 +4266,34 @@ def extract_document_record(
         raise
 
     payload = result.as_dict()
+    new_version = (doc.extraction_version or 0) + 1
+    coverage = dict(payload.get("coverage") or {})
+    history_entry = {
+        "version": new_version,
+        "at": iso(now()),
+        "actor": actor,
+        "status": "extracted",
+        "method": payload.get("method"),
+        "stats": payload.get("stats") or {},
+        # The per-chunk detail stays on the current `extraction` record; the
+        # history carries the summary so runs can be compared cheaply.
+        "coverage": {key: value for key, value in coverage.items() if key != "chunk_records"},
+        "degraded": payload.get("degraded"),
+        "overrides": active_params,
+        "effective_params": payload.get("params") or {},
+    }
+    previous_history = list((doc.crawl_metadata or {}).get("extraction_history") or [])
     doc.crawl_metadata = {
         **(doc.crawl_metadata or {}),
         "triples": payload["triples"],
         "properties": payload["properties"],
         "entities": payload["entities"],
         "extraction": payload,
+        "extraction_history": (previous_history + [history_entry])[-20:],
+        # Facts changed: the next index run must rebuild this document's graph
+        # registration instead of trusting an earlier run's marker.
         "indexed": False,
+        "graph_registration": None,
     }
     # A document in a language the deployment did not declare is flagged, not
     # failed: the facts found are still real, but an empty graph now has an
@@ -3469,7 +4309,7 @@ def extract_document_record(
         doc.crawl_metadata.pop("extraction_language_unsupported", None)
     doc.extraction_state = "extracted"
     doc.extraction_error = result.degraded
-    doc.extraction_version = (doc.extraction_version or 0) + 1
+    doc.extraction_version = new_version
 
     for signal in payload["unmapped"]:
         _record_unmapped(
@@ -3493,18 +4333,431 @@ def extract_document_record(
             "method": payload["method"],
             "degraded": payload.get("degraded"),
             "extraction_version": doc.extraction_version,
+            "overrides": active_params,
         },
     )
+    report("storing extraction record", 1, 1)
     if commit:
         db.commit()
-    return {"document_id": doc.id, "extraction": payload, "version": doc.extraction_version}
+    return {
+        "document_id": doc.id,
+        "extraction": payload,
+        "version": doc.extraction_version,
+        "extraction_params": active_params,
+    }
+
+
+def set_document_extraction_params(
+    db: Session,
+    instance: KBInstance,
+    doc: KBRegistryDocument,
+    params: Optional[Dict[str, Any]],
+    *,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Store (or clear) the per-document extraction overrides. Does not run extraction."""
+    cleaned = extraction_lib.normalise_document_params(params or {})
+    doc.extraction_params = cleaned
+    _audit(
+        db,
+        instance.id,
+        "document_extraction_params_updated",
+        actor=actor,
+        target_type="document",
+        target_id=doc.id,
+        detail={"overrides": cleaned},
+    )
+    db.commit()
+    return {
+        "document_id": doc.id,
+        "extraction_params": cleaned,
+        "effective_params": extraction_lib.resolve_params(cleaned),
+    }
+
+
+def reextract_document(
+    db: Session,
+    instance: KBInstance,
+    doc: KBRegistryDocument,
+    *,
+    actor: str = ACTOR_DEFAULT,
+    params: Optional[Dict[str, Any]] = None,
+    save_params: bool = False,
+    reindex: bool = True,
+    on_progress: Optional[Callable[[str, int, int], None]] = None,
+) -> Dict[str, Any]:
+    """Re-extract one document (optionally saving new parameters) and re-index it.
+
+    The curator's loop is: run with defaults, read the recorded facts, tune the
+    parameters if needed, re-run. Saving the parameters, extracting and writing
+    the new facts to the graph in one call is what makes that one action.
+    """
+    cleaned: Optional[Dict[str, Any]] = None
+    def report(stage: str, done: int, total: int) -> None:
+        if on_progress is not None:
+            on_progress(stage, done, total)
+
+    if params is not None:
+        cleaned = extraction_lib.normalise_document_params(params)
+        if save_params:
+            doc.extraction_params = cleaned
+    active = cleaned if cleaned is not None else None
+    extraction = extract_document_record(
+        db,
+        instance,
+        doc,
+        actor=actor,
+        force=True,
+        commit=False,
+        params=active,
+        on_progress=on_progress,
+    )
+    if save_params and cleaned is not None:
+        _audit(
+            db,
+            instance.id,
+            "document_extraction_params_updated",
+            actor=actor,
+            target_type="document",
+            target_id=doc.id,
+            detail={"overrides": cleaned},
+        )
+    indexing: Optional[Dict[str, Any]] = None
+    if reindex and doc.status == "ingested":
+        indexing = index_document(
+            db, instance, doc, actor=actor, force=True, on_progress=on_progress
+        )
+    else:
+        db.commit()
+    report("extraction complete", 1, 1)
+    return {
+        "document_id": doc.id,
+        "extraction": extraction.get("extraction"),
+        "version": extraction.get("version"),
+        "indexing": indexing,
+        "extraction_params": doc.extraction_params or {},
+        "effective_params": extraction_lib.resolve_params(doc.extraction_params or {}),
+    }
+
+
+def restore_rejected_candidates(
+    db: Session,
+    instance: KBInstance,
+    doc: KBRegistryDocument,
+    indices: Sequence[int],
+    *,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Restore several rejected candidates, in one call.
+
+    Positions are validated against the current list before any restore and
+    applied from the highest index down, so earlier positions remain valid as
+    items are removed.
+    """
+    current = list(((doc.crawl_metadata or {}).get("extraction") or {}).get("rejected") or [])
+    ordered: List[int] = []
+    for raw in indices:
+        try:
+            index = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Rejected candidate positions must be integers") from exc
+        if index < 0 or index >= len(current):
+            raise ValueError(
+                f"Rejected candidate position {index} is out of range (there are {len(current)})"
+            )
+        if index not in ordered:
+            ordered.append(index)
+    if not ordered:
+        raise ValueError("No rejected candidate positions were supplied")
+    restored: List[Dict[str, Any]] = []
+    for index in sorted(ordered, reverse=True):
+        restored.append(restore_rejected_candidate(db, instance, doc, index, actor=actor))
+    restored.reverse()
+    return {"restored": restored, "count": len(restored)}
+
+
+def restore_rejected_candidate(
+    db: Session,
+    instance: KBInstance,
+    doc: KBRegistryDocument,
+    index: int,
+    *,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Undo one extraction rejection and write the candidate into the graph.
+
+    Validation is a heuristic and sometimes wrong. A curator who disagrees sees
+    each rejection in the document modal; restoring it moves the candidate out of
+    the rejected list into the accepted facts, indexes it into the graph, and
+    records an override so the next extraction/re-ingestion does not reject it
+    again. The reason it was rejected stays in the override record for audit.
+    """
+    if doc.status not in {"ingested", "validated", "stale"}:
+        raise ValueError(f"Document {doc.id} is {doc.status}; it cannot be restored")
+    meta = dict(doc.crawl_metadata or {})
+    extraction = dict(meta.get("extraction") or {})
+    rejected = list(extraction.get("rejected") or [])
+    if not isinstance(index, int) or index < 0 or index >= len(rejected):
+        raise ValueError("Rejected candidate not found at that position")
+    item = dict(rejected[index] or {})
+    kind = str(item.get("kind") or "").strip().lower()
+    candidate = item.get("candidate")
+
+    # Records written before candidates carried their payload can still restore
+    # an entity (its name and type are in the rejection) but not a triple or a
+    # property (the predicate or value was never stored).
+    if not isinstance(candidate, dict):
+        if kind == "entity" and item.get("name") and item.get("entity_type"):
+            candidate = {
+                "name": item.get("name"),
+                "entity_type": item.get("entity_type"),
+                "confidence": 0.8,
+            }
+        else:
+            raise ValueError(
+                "This rejection was recorded without the candidate itself. "
+                "Re-extract the document once so rejected candidates carry their "
+                "content, then restore it."
+            )
+    if kind not in {"entity", "triple", "property"}:
+        raise ValueError("Unknown rejected candidate kind")
+
+    document = ontology_document(db, instance.id)
+    types = _ontology_types(document)
+    keys_by_type = {
+        type_name: ontology_lib.keys_for_type(types, type_name) for type_name in types
+    }
+    if kind == "entity":
+        if candidate.get("entity_type") not in types:
+            raise ValueError(
+                f"The current ontology does not declare type {candidate.get('entity_type')!r}; "
+                "restore it from the Ontology panel first."
+            )
+    elif kind == "triple":
+        if candidate.get("subject_type") not in types or candidate.get("object_type") not in types:
+            raise ValueError(
+                "The current ontology does not declare the subject or object type of this "
+                "triple; restore it from the Ontology panel first."
+            )
+    else:
+        if candidate.get("entity_type") not in types:
+            raise ValueError(
+                f"The current ontology does not declare type {candidate.get('entity_type')!r}; "
+                "restore it from the Ontology panel first."
+            )
+        props = _type_properties(document, candidate.get("entity_type"))
+        if candidate.get("property") not in props:
+            raise ValueError(
+                f"Property {candidate.get('property')!r} is not declared for "
+                f"{candidate.get('entity_type')!r} in the current ontology."
+            )
+
+    signature = _candidate_signature(kind, candidate)
+    overrides = list(meta.get("restored_rejections") or [])
+    already_overridden = any(
+        isinstance(override, dict)
+        and isinstance(override.get("candidate"), dict)
+        and _candidate_signature(str(override.get("kind") or ""), override["candidate"]) == signature
+        for override in overrides
+    )
+    if not already_overridden:
+        overrides.append(
+            {
+                "kind": kind,
+                "name": item.get("name"),
+                "entity_type": item.get("entity_type"),
+                "reason": item.get("reason"),
+                "candidate": candidate,
+                "restored_at": iso(now()),
+                "restored_by": actor,
+            }
+        )
+    meta["restored_rejections"] = overrides
+
+    # Move the candidate from the rejected list into the accepted facts so the
+    # modal tables and any later full re-index both see it.
+    rejected.pop(index)
+    extraction["rejected"] = rejected
+    payload_key = {"entity": "entities", "triple": "triples", "property": "properties"}[kind]
+    payload_list = list(extraction.get(payload_key) or [])
+    if not any(
+        isinstance(existing, dict) and _candidate_signature(kind, existing) == signature
+        for existing in payload_list
+    ):
+        payload_list.append(candidate)
+    extraction[payload_key] = payload_list
+
+    accepted_meta = list(meta.get(payload_key) or [])
+    if not any(
+        isinstance(existing, dict) and _candidate_signature(kind, existing) == signature
+        for existing in accepted_meta
+    ):
+        accepted_meta.append(candidate)
+    meta[payload_key] = accepted_meta
+
+    stats = dict(extraction.get("stats") or {})
+    counter_key = {"entity": "entities", "triple": "triples", "property": "properties"}[kind]
+    stats[counter_key] = int(stats.get(counter_key) or 0) + 1
+    if "rejected" in stats:
+        stats["rejected"] = max(0, int(stats.get("rejected") or 0) - 1)
+    extraction["stats"] = stats
+    meta["extraction"] = extraction
+    doc.crawl_metadata = meta
+    db.flush()
+
+    provenance_base = {
+        "document_id": doc.id,
+        "title": doc.title,
+        "url": doc.canonical_url,
+        "publication_date": iso(doc.publication_date),
+        "site_id": doc.site_id,
+    }
+    confidence = float(candidate.get("confidence") or 0.8)
+    indexed: Dict[str, Any] = {}
+    if kind == "entity":
+        entity = _resolve_entity(
+            db,
+            instance,
+            str(candidate.get("name") or ""),
+            str(candidate.get("entity_type") or ""),
+            provenance={**provenance_base, "confidence": confidence},
+            confidence=confidence,
+            actor=actor,
+            status="mentioned" if candidate.get("basis") == "gazetteer" else "proposed",
+            keys=keys_by_type.get(str(candidate.get("entity_type") or "")),
+        )
+        indexed = {"entity_id": entity.id, "entity_type": entity.entity_type, "name": entity.name}
+    elif kind == "triple":
+        subject = _resolve_entity(
+            db,
+            instance,
+            str(candidate.get("subject") or ""),
+            str(candidate.get("subject_type") or ""),
+            provenance={**provenance_base, "confidence": confidence},
+            confidence=confidence,
+            actor=actor,
+            keys=keys_by_type.get(str(candidate.get("subject_type") or "")),
+        )
+        object_entity = _resolve_entity(
+            db,
+            instance,
+            str(candidate.get("object") or ""),
+            str(candidate.get("object_type") or ""),
+            provenance={**provenance_base, "confidence": confidence},
+            confidence=confidence,
+            actor=actor,
+            keys=keys_by_type.get(str(candidate.get("object_type") or "")),
+        )
+        predicate = str(candidate.get("predicate") or "")
+        created = _upsert_relationship(
+            db, instance, subject, predicate, object_entity, provenance_base, confidence, doc
+        )
+        relations = extraction_lib.relation_index(document)
+        relation = relations.get(predicate) or {}
+        if relation.get("symmetric"):
+            _upsert_relationship(
+                db, instance, object_entity, predicate, subject, provenance_base, confidence, doc
+            )
+        inverse_name = relation.get("inverse_of")
+        if inverse_name and inverse_name in relations:
+            _upsert_relationship(
+                db, instance, object_entity, str(inverse_name), subject, provenance_base, confidence, doc
+            )
+        indexed = {
+            "subject_id": subject.id,
+            "predicate": predicate,
+            "object_id": object_entity.id,
+            "created": created,
+        }
+    else:
+        property_name = str(candidate.get("property") or "")
+        entity_type = str(candidate.get("entity_type") or "")
+        entity_keys = keys_by_type.get(entity_type) or []
+        entity_key_values = (
+            {property_name: candidate.get("value")}
+            if property_name in entity_keys and candidate.get("value") is not None
+            else None
+        )
+        entity = _resolve_entity(
+            db,
+            instance,
+            str(candidate.get("entity") or ""),
+            entity_type,
+            provenance={**provenance_base, "confidence": confidence},
+            confidence=confidence,
+            actor=actor,
+            keys=entity_keys,
+            key_values=entity_key_values,
+        )
+        _apply_property_fact(
+            db,
+            instance,
+            entity,
+            str(candidate.get("property") or ""),
+            candidate.get("value"),
+            datatype=str(candidate.get("datatype") or "string"),
+            fact_date=candidate.get("fact_date") or iso(doc.publication_date),
+            source=provenance_base,
+            confidence=confidence,
+            evidence_fields=_evidence_from_item(candidate),
+        )
+        indexed = {
+            "entity_id": entity.id,
+            "property": candidate.get("property"),
+            "value": candidate.get("value"),
+        }
+
+    _audit(
+        db,
+        instance.id,
+        "rejected_candidate_restored",
+        actor=actor,
+        target_type="document",
+        target_id=doc.id,
+        detail={
+            "kind": kind,
+            "name": item.get("name"),
+            "entity_type": item.get("entity_type"),
+            "reason": item.get("reason"),
+        },
+    )
+    db.commit()
+    return {
+        "document_id": doc.id,
+        "kind": kind,
+        "name": item.get("name"),
+        "entity_type": item.get("entity_type"),
+        "reason": item.get("reason"),
+        "candidate": candidate,
+        "indexed": indexed,
+    }
 
 
 def ingest_document(
-    db: Session, instance: KBInstance, doc: KBRegistryDocument, *, actor: str = ACTOR_DEFAULT
+    db: Session,
+    instance: KBInstance,
+    doc: KBRegistryDocument,
+    *,
+    actor: str = ACTOR_DEFAULT,
+    force: bool = False,
+    extract: bool = True,
+    on_progress: Optional[Callable[[str, int, int], None]] = None,
 ) -> Dict[str, Any]:
+    """Chunk, embed and optionally extract one document.
+
+    ``force`` re-runs the chunk/embedding pipeline even when the content hash
+    matches what was ingested before (the explicit "re-ingest" action).
+    ``extract`` controls whether extraction runs as part of ingestion; the
+    document job runs extraction as its own visible stage instead.
+    ``on_progress(stage, done, total)`` reports chunking, each embedded chunk,
+    section typing and extraction when it runs.
+    """
     if doc.status not in {"validated", "ingested", "stale"}:
         raise ValueError(f"Document {doc.id} is {doc.status}; only validated documents are ingested")
+
+    def report(stage: str, done: int, total: int) -> None:
+        if on_progress is not None:
+            on_progress(stage, done, total)
 
     existing_chunks = (
         db.query(KBChunk).filter(KBChunk.document_id == doc.id).count()
@@ -3527,7 +4780,7 @@ def ingest_document(
     # the reconversion a no-op — the new text was stored, the old chunks were
     # kept, and the document was reported upgraded while nothing was re-read.
     hash_known = "ingested_hash" in (doc.crawl_metadata or {})
-    if existing_chunks and ingested_hash and ingested_hash == doc.content_hash:
+    if not force and existing_chunks and ingested_hash and ingested_hash == doc.content_hash:
         _audit(
             db,
             instance.id,
@@ -3546,7 +4799,7 @@ def ingest_document(
             "skipped": True,
             "reason": "content unchanged; embeddings already stored",
         }
-    if doc.status == "ingested" and existing_chunks and not hash_known:
+    if not force and doc.status == "ingested" and existing_chunks and not hash_known:
         # Legacy rows ingested before this hash was recorded: no way to prove the
         # content is unchanged, so keep the historical behaviour rather than
         # re-embedding every old document on the next pass.
@@ -3576,13 +4829,16 @@ def ingest_document(
 
     # Re-ingest replaces chunks; the content hash did not change, so identity is
     # stable and the operation is idempotent.
+    report("removing previous chunks and vectors", 0, 1)
     db.query(KBChunk).filter(KBChunk.document_id == doc.id).delete()
     vectors.delete_document(db, f"{instance.id}:{doc.id}")
 
     from app.services.kb import chunking
 
+    report("splitting text into chunks", 0, 1)
     specs = chunking.chunk_text(text)
     chunks = [spec.text for spec in specs]
+    report(f"split into {len(specs)} chunk(s)", 1, 1)
     # The instance's embedding provider (base_url + model), so two knowledge
     # bases can embed with different models. Falls back to the environment.
     embed_config: Dict[str, Any] = {}
@@ -3596,6 +4852,8 @@ def ingest_document(
     chunk_rows: List[KBChunk] = []
     embedded = 0
     embedding_errors: List[str] = []
+    total_chunks = max(1, len(specs))
+    report(f"embedding {len(specs)} chunk(s)", 0, total_chunks)
     for index, spec in enumerate(specs):
         chunk = spec.text
         vector_ref = f"{instance.id}:{doc.id}:{index}"
@@ -3648,7 +4906,9 @@ def ingest_document(
         )
         db.add(chunk_row)
         chunk_rows.append(chunk_row)
+        report(f"embedding chunk {index + 1} of {len(specs)}", index + 1, total_chunks)
 
+    report("labelling document sections", 0, 1)
     doc.status = "ingested"
     doc.ingested_at = now()
     # Section typing runs on the persisted rows so a reader can filter by it;
@@ -3673,6 +4933,7 @@ def ingest_document(
     except Exception as exc:  # noqa: BLE001 - typing is an enrichment
         log.warning("Section typing skipped for %s: %s", doc.id, exc)
 
+    report("labelling document sections", 1, 1)
     inlined = sum(len(spec.footnotes_inlined) for spec in specs)
     doc.crawl_metadata = {
         **(doc.crawl_metadata or {}),
@@ -3696,15 +4957,16 @@ def ingest_document(
     # A document that is ingested but never extracted leaves the graph empty and
     # every card downstream thin, which is precisely the failure this closes.
     extraction_summary: Optional[Dict[str, Any]] = None
-    if (os.getenv("KB_EXTRACTION_ON_INGEST") or "on").strip().lower() not in {
+    if extract and (os.getenv("KB_EXTRACTION_ON_INGEST") or "on").strip().lower() not in {
         "off",
         "0",
         "false",
         "no",
     }:
+        report("extracting facts", 0, 1)
         try:
             extraction_summary = extract_document_record(
-                db, instance, doc, actor=actor, commit=False
+                db, instance, doc, actor=actor, commit=False, on_progress=on_progress
             )
         except Exception as exc:  # recorded on the document by the helper
             log.warning("Extraction failed for %s: %s", doc.id, exc)
@@ -3713,6 +4975,7 @@ def ingest_document(
                 "error": doc.extraction_error or str(exc)[:300],
             }
 
+    report("writing ingestion record", 1, 1)
     stats = (extraction_summary or {}).get("extraction", {}).get("stats") or {}
     _audit(
         db,
@@ -3803,13 +5066,471 @@ def ingest_validated(
 # ----------------------------------------------------------------------
 # Indexing and entity resolution
 # ----------------------------------------------------------------------
+def _rows_chunks(rows: List[Any], size: int):
+    for start in range(0, len(rows), size):
+        yield rows[start : start + size]
+
+
+def _insert_rows(
+    db: Session,
+    model: Any,
+    rows: List[Dict[str, Any]],
+    *,
+    chunk_size: int = 500,
+    ignore_conflicts: bool = False,
+) -> int:
+    """Insert dict rows with Core executemany, chunked for large documents.
+
+    ``ignore_conflicts`` makes a unique collision a no-op (PostgreSQL and SQLite
+    support ``ON CONFLICT DO NOTHING``; other dialects fall back to a plain
+    insert). One statement per chunk replaces one round-trip per row.
+    """
+    if not rows:
+        return 0
+    table = getattr(model, "__table__", model)
+    stmt = insert(table)
+    if ignore_conflicts:
+        dialect = db.get_bind().dialect.name
+        if dialect == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert as dialect_insert
+
+            stmt = dialect_insert(table).on_conflict_do_nothing()
+        elif dialect == "sqlite":
+            from sqlalchemy.dialects.sqlite import insert as dialect_insert
+
+            stmt = dialect_insert(table).on_conflict_do_nothing()
+    total = 0
+    for chunk in _rows_chunks(rows, chunk_size):
+        result = db.execute(stmt, chunk)
+        rowcount = getattr(result, "rowcount", None)
+        total += rowcount if isinstance(rowcount, int) and rowcount >= 0 else len(chunk)
+    return total
+
+
+class _BulkEntityResolver:
+    """Resolve every entity name of one indexing run with batched reads/writes.
+
+    The per-entity resolver issued one SELECT per entity type (cached), one
+    savepoint + flush per new entity and a pending-merge query per new entity;
+    a 4,000-entity record file meant thousands of round-trips. This keeps the
+    same identity rules (case-folded exact name, declared aliases, similarity
+    only as an advisory flag / merge proposal) but:
+      * loads each type's candidates once;
+      * queues new entities, audits and merge proposals in memory;
+      * inserts all new entities, audits and proposals in one batch at ``flush``.
+    """
+
+    def __init__(self, db: Session, instance: KBInstance, types: Dict[str, Any], actor: str):
+        self.db = db
+        self.instance = instance
+        self.types = types
+        self.actor = actor
+        self.candidates: Dict[str, List[KBEntity]] = {}
+        self.by_key: Dict[Tuple[str, str], KBEntity] = {}
+        self._alias_index: Dict[str, Dict[str, List[KBEntity]]] = {}
+        # Fuzzy-name candidates already in the graph, bucketed by first
+        # character and carrying their normalised name. Scanning every
+        # candidate for every new name made a document with 12k new
+        # observations quadratic; an exact/by_key hit never pays this cost, and
+        # names created in this same run are not fuzzy-compared with each other.
+        self._fuzzy: Dict[str, Dict[str, List[Tuple[str, KBEntity]]]] = {}
+        self.new_entities: List[KBEntity] = []
+        self.audit_rows: List[Dict[str, Any]] = []
+        self.merge_suggestions: List[Dict[str, Any]] = []
+        self._merge_keys: Optional[set] = None
+        # Ontology identity keys (owl:hasKey): signature -> existing entity, and
+        # deterministic id -> entity. Loaded per type once and kept current as
+        # new entities are created in this run.
+        self._key_index: Dict[Tuple[str, Tuple[Tuple[str, str], ...]], KBEntity] = {}
+        self._id_index: Dict[str, KBEntity] = {}
+        self._keys_cache: Dict[str, List[str]] = {}
+
+    def _load_type(self, entity_type: str) -> None:
+        if entity_type in self.candidates:
+            return
+        rows = (
+            self.db.query(KBEntity)
+            .filter(
+                KBEntity.instance_id == self.instance.id,
+                KBEntity.entity_type == entity_type,
+            )
+            .all()
+        )
+        self.candidates[entity_type] = rows
+        buckets: Dict[str, List[Tuple[str, KBEntity]]] = {}
+        keys = self._type_keys(entity_type)
+        for row in rows:
+            normalised = _normalise(row.name)
+            self.by_key[(entity_type, normalised)] = row
+            self._id_index[row.id] = row
+            buckets.setdefault(normalised[:1], []).append((normalised, row))
+            if keys:
+                complete = _complete_key_values(keys, _entity_key_values(row, keys))
+                if complete:
+                    self._key_index[(entity_type, _key_signature(complete))] = row
+        self._fuzzy[entity_type] = buckets
+
+    def _type_keys(self, entity_type: str) -> List[str]:
+        if entity_type not in self._keys_cache:
+            self._keys_cache[entity_type] = ontology_lib.keys_for_type(self.types, entity_type)
+        return self._keys_cache[entity_type]
+
+    def _key_match(self, entity_type: str, key_values: Dict[str, str]) -> Optional[KBEntity]:
+        """An existing node with the same declared identity key, if any."""
+        signature = _key_signature(key_values)
+        keyed = self._key_index.get((entity_type, signature))
+        if keyed is not None and keyed.entity_type == entity_type:
+            return keyed
+        stable = _stable_entity_id(entity_type, key_values)
+        existing = self._id_index.get(stable)
+        if existing is None:
+            existing = self.db.get(KBEntity, stable)
+        if existing is not None and existing.entity_type == entity_type:
+            self._id_index[existing.id] = existing
+            self._key_index[(entity_type, signature)] = existing
+            return existing
+        return None
+
+    def _aliases(self, entity_type: str) -> Dict[str, List[KBEntity]]:
+        index = self._alias_index.get(entity_type)
+        if index is None:
+            index = {}
+            for candidate in self.candidates.get(entity_type, []):
+                for alias in _declared_aliases(candidate):
+                    index.setdefault(alias, []).append(candidate)
+            self._alias_index[entity_type] = index
+        return index
+
+    def _merge(self, entity: KBEntity, provenance: Dict[str, Any], confidence: float) -> None:
+        prov = dict(entity.provenance or {})
+        docs = list(prov.get("documents") or [])
+        for doc_id in _source_document_ids(provenance):
+            if doc_id and doc_id not in docs:
+                docs.append(doc_id)
+        prov["documents"] = docs
+        sources = list(prov.get("sources") or [])
+        # Identical source entries (the same document asserting many facts about
+        # one entity) must not fill the bounded source list and evict others.
+        if provenance and provenance not in sources:
+            sources.append(provenance)
+        prov["sources"] = sources[-50:]
+        entity.provenance = prov
+        if confidence:
+            entity.confidence = max(entity.confidence or 0.0, float(confidence))
+
+    def _merge_state(self, existing: KBEntity, pending: KBEntity) -> None:
+        pending_prov = pending.provenance or {}
+        for source in pending_prov.get("sources") or []:
+            self._merge(existing, source if isinstance(source, dict) else {}, pending.confidence or 0.0)
+        if not pending_prov.get("sources"):
+            self._merge(existing, {}, pending.confidence or 0.0)
+        if pending.status == "proposed" and existing.status == "mentioned":
+            existing.status = "proposed"
+
+    def _pending_merge_keys(self) -> set:
+        if self._merge_keys is None:
+            self._merge_keys = set()
+            rows = (
+                self.db.query(KBSuggestion)
+                .filter(
+                    KBSuggestion.instance_id == self.instance.id,
+                    KBSuggestion.suggestion_type == "entity_merge",
+                    KBSuggestion.status == "pending",
+                )
+                .all()
+            )
+            for row in rows:
+                payload = row.payload or {}
+                self._merge_keys.add((payload.get("target_id"), payload.get("source_name")))
+        return self._merge_keys
+
+    def resolve(
+        self,
+        name: str,
+        entity_type: str,
+        *,
+        provenance: Dict[str, Any],
+        confidence: float,
+        actor: str,
+        status: str = "proposed",
+        key_values: Optional[Dict[str, Any]] = None,
+    ) -> KBEntity:
+        name = (name or "").strip()
+        target = _normalise(name)
+        self._load_type(entity_type)
+        exact = self.by_key.get((entity_type, target))
+        if exact is not None:
+            self._merge(exact, provenance, confidence)
+            if status == "proposed" and exact.status == "mentioned":
+                exact.status = "proposed"
+            return exact
+
+        keys = self._type_keys(entity_type)
+        complete_keys = _complete_key_values(keys, key_values)
+        if complete_keys:
+            keyed = self._key_match(entity_type, complete_keys)
+            if keyed is not None:
+                self._merge(keyed, provenance, confidence)
+                if status == "proposed" and keyed.status == "mentioned":
+                    keyed.status = "proposed"
+                if keyed.name != name:
+                    _record_alias(keyed, name)
+                    alias_index = self._alias_index.get(entity_type)
+                    if alias_index is not None:
+                        alias_index.setdefault(target, []).append(keyed)
+                return keyed
+
+        candidates = self.candidates[entity_type]
+        best: Optional[KBEntity] = None
+        best_ratio = 0.0
+        # Only names already stored in the graph are fuzzy candidates: a
+        # document's new nodes are matched exactly (and by declared alias), and
+        # comparing every new observation name against every other one made a
+        # single record file quadratic. The bucket by first character keeps the
+        # remaining comparison linear in names sharing the target's initial.
+        for normalised, candidate in self._fuzzy.get(entity_type, {}).get(target[:1], []):
+            # SequenceMatcher.ratio is bounded by 2*min(la, lb)/(la+lb). The
+            # only scores that matter are >= 0.75 (advisory flag) and >= 0.85
+            # (merge proposal), so skip pairs that cannot reach the threshold.
+            la, lb = len(normalised), len(target)
+            if la and lb:
+                upper = 2.0 * min(la, lb) / (la + lb)
+                if upper < max(0.75, best_ratio):
+                    continue
+            ratio = difflib.SequenceMatcher(None, normalised, target).ratio()
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best = candidate
+
+        alias_matches = self._aliases(entity_type).get(target) or []
+        if alias_matches:
+            target_entity = min(alias_matches, key=lambda c: len(c.name))
+            self._merge(target_entity, provenance, confidence)
+            self.audit_rows.append(
+                {
+                    "id": new_id("kba"),
+                    "instance_id": self.instance.id,
+                    "event_type": "entity_merged",
+                    "actor": actor or "system",
+                    "target_type": "entity",
+                    "target_id": target_entity.id,
+                    "detail": {
+                        "alias": name,
+                        "matched": target_entity.name,
+                        "basis": "declared alias",
+                    },
+                }
+            )
+            return target_entity
+
+        entity_id = new_id("kbe")
+        entity_provenance: Dict[str, Any] = {
+            "documents": _source_document_ids(provenance),
+            "sources": [provenance] if provenance else [],
+            "orphaned_documents": [],
+        }
+        if complete_keys:
+            entity_id = _stable_entity_id(entity_type, complete_keys)
+            entity_provenance["key"] = complete_keys
+        entity = KBEntity(
+            id=entity_id,
+            instance_id=self.instance.id,
+            entity_type=entity_type,
+            name=name,
+            properties={},
+            provenance=entity_provenance,
+            confidence=confidence,
+            status=status,
+            low_confidence_merge=bool(best is not None and best_ratio >= 0.75),
+            version=1,
+        )
+        self.new_entities.append(entity)
+        candidates.append(entity)
+        self.by_key[(entity_type, target)] = entity
+        self._id_index[entity.id] = entity
+        if complete_keys:
+            self._key_index[(entity_type, _key_signature(complete_keys))] = entity
+        # Keep an already-built alias index current without rebuilding it over
+        # the whole growing candidate list.
+        alias_index = self._alias_index.get(entity_type)
+        if alias_index is not None:
+            for alias in _declared_aliases(entity):
+                alias_index.setdefault(alias, []).append(entity)
+
+        if (
+            status == "proposed"
+            and best is not None
+            and best_ratio >= 0.85
+            and _names_related(name, best.name)
+        ):
+            merge_keys = self._pending_merge_keys()
+            key = (best.id, name)
+            if key not in merge_keys:
+                merge_keys.add(key)
+                self.merge_suggestions.append(
+                    {
+                        "id": new_id("kbsg"),
+                        "instance_id": self.instance.id,
+                        "suggestion_type": "entity_merge",
+                        "entity_type": entity_type,
+                        "title": f"Merge “{name}” into “{best.name}”",
+                        "summary": (
+                            f"Similarity {best_ratio:.2f} is in the ambiguous band. The new node "
+                            f"was created with a low-confidence flag; confirm or reject the merge."
+                        ),
+                        "justification": "Entity resolution produced an ambiguous candidate match.",
+                        "confidence": round(best_ratio, 3),
+                        "status": "pending",
+                        "payload": {
+                            "source_id": entity.id,
+                            "source_name": name,
+                            "source_type": entity_type,
+                            "target_id": best.id,
+                            "target_name": best.name,
+                        },
+                        "evidence": [],
+                        "auto_accepted": False,
+                        "entity_id": entity.id,
+                    }
+                )
+
+        self.audit_rows.append(
+            {
+                "id": new_id("kba"),
+                "instance_id": self.instance.id,
+                "event_type": "entity_created",
+                "actor": actor or "system",
+                "target_type": "entity",
+                "target_id": entity.id,
+                "detail": {"name": name, "type": entity_type, "confidence": confidence},
+            }
+        )
+        return entity
+
+    def flush(self) -> Dict[str, KBEntity]:
+        """Insert all pending entities in one flush; return old_id → existing remap.
+
+        A unique-name collision can only come from a concurrent writer inserting
+        the same node while this run was resolving. The bulk flush is retried
+        per entity against the row that won, and the remapped ids are returned so
+        the caller can point edges, facts and mentions at the existing node.
+        """
+        if not self.new_entities:
+            return {}
+        savepoint = self.db.begin_nested()
+        try:
+            self.db.add_all(self.new_entities)
+            self.db.flush()
+            savepoint.commit()
+            self.new_entities = []
+            return {}
+        except IntegrityError:
+            savepoint.rollback()
+            remap: Dict[str, KBEntity] = {}
+            pending = list(self.new_entities)
+            for entity in pending:
+                existing = (
+                    self.db.query(KBEntity)
+                    .filter(
+                        KBEntity.instance_id == self.instance.id,
+                        KBEntity.entity_type == entity.entity_type,
+                        func.lower(KBEntity.name) == entity.name.lower(),
+                    )
+                    .first()
+                )
+                if existing is None:
+                    existing = self.db.get(KBEntity, entity.id)
+                if existing is not None:
+                    remap[entity.id] = existing
+                    self._merge_state(existing, entity)
+                    continue
+                individual = self.db.begin_nested()
+                self.db.add(entity)
+                try:
+                    self.db.flush()
+                    individual.commit()
+                except IntegrityError:
+                    individual.rollback()
+                    existing = (
+                        self.db.query(KBEntity)
+                        .filter(
+                            KBEntity.instance_id == self.instance.id,
+                            KBEntity.entity_type == entity.entity_type,
+                            func.lower(KBEntity.name) == entity.name.lower(),
+                        )
+                        .first()
+                    )
+                    if existing is None:
+                        existing = self.db.get(KBEntity, entity.id)
+                    if existing is None:
+                        raise
+                    remap[entity.id] = existing
+                    self._merge_state(existing, entity)
+            self.new_entities = []
+            return remap
+
+
+def _flush_unmapped_queue(
+    db: Session, instance_id: str, queue: Dict[Tuple[str, str], Dict[str, Any]]
+) -> None:
+    """Persist aggregated unmapped-signal counts with one read and batched writes."""
+    if not queue:
+        return
+    labels = sorted({entry["label"] for entry in queue.values()})
+    kinds = sorted({entry["kind"] for entry in queue.values()})
+    rows = (
+        db.query(KBUnmappedSignal)
+        .filter(
+            KBUnmappedSignal.instance_id == instance_id,
+            KBUnmappedSignal.kind.in_(kinds),
+            KBUnmappedSignal.label.in_(labels),
+        )
+        .all()
+    )
+    existing = {(row.kind, row.label): row for row in rows}
+    for (kind, label), entry in queue.items():
+        row = existing.get((kind, label))
+        if row is None:
+            db.add(
+                KBUnmappedSignal(
+                    instance_id=instance_id,
+                    kind=kind,
+                    label=label,
+                    entity_type=entry.get("entity_type"),
+                    occurrences=entry["count"],
+                    examples=entry.get("examples") or [],
+                    last_seen_at=now(),
+                )
+            )
+            continue
+        row.occurrences = (row.occurrences or 0) + entry["count"]
+        if entry.get("entity_type") and not row.entity_type:
+            row.entity_type = entry["entity_type"]
+        row.examples = list(
+            dict.fromkeys(list(row.examples or []) + list(entry.get("examples") or []))
+        )[:20]
+        row.last_seen_at = now()
+
+
 def index_document(
-    db: Session, instance: KBInstance, doc: KBRegistryDocument, *, actor: str = ACTOR_DEFAULT
+    db: Session,
+    instance: KBInstance,
+    doc: KBRegistryDocument,
+    *,
+    actor: str = ACTOR_DEFAULT,
+    force: bool = False,
+    on_progress: Optional[Callable[[str, int, int], None]] = None,
 ) -> Dict[str, Any]:
     if doc.status != "ingested":
         raise ValueError("Only ingested documents are indexed")
-    if (doc.crawl_metadata or {}).get("indexed"):
+    if (doc.crawl_metadata or {}).get("indexed") and not force:
         return {"document_id": doc.id, "skipped": True, "entities": 0, "relationships": 0}
+
+    def report(stage: str, done: int, total: int) -> None:
+        if on_progress is not None:
+            on_progress(stage, done, total)
+
+    report("preparing graph indexing", 0, 1)
 
     # A fresh candidate cache for this document: the run adds nodes, and the
     # cache must reflect the ones already created inside it.
@@ -3844,11 +5565,44 @@ def index_document(
 
     declared_before = (len(declared_entities), len(triples), len(property_facts))
 
+    # Unmapped signals are aggregated per (kind, label) and written once at the
+    # end instead of one SELECT + flush per rejected item.
+    unmapped_queue: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+    def _queue_unmapped(
+        kind: str,
+        label: Any,
+        *,
+        entity_type: Optional[str] = None,
+        examples: Optional[List[str]] = None,
+    ) -> None:
+        text_label = str(label or "").strip()
+        if not text_label:
+            return
+        entry = unmapped_queue.get((kind, text_label))
+        if entry is None:
+            entry = {
+                "kind": kind,
+                "label": text_label,
+                "entity_type": entity_type or None,
+                "count": 0,
+                "examples": [],
+            }
+            unmapped_queue[(kind, text_label)] = entry
+        elif entity_type and not entry.get("entity_type"):
+            entry["entity_type"] = entity_type
+        entry["count"] += 1
+        for example in examples or []:
+            if example and example not in entry["examples"]:
+                entry["examples"].append(example)
+        entry["examples"] = entry["examples"][:20]
+
     def _keep_declarations(items: List[Any]) -> List[Any]:
         return [
             item
             for item in items
             if _fits((item or {}).get("name"), (item or {}).get("entity_type"))
+            or _declaration_restored(item or {})
         ]
 
     def _keep_triples(items: List[Any]) -> List[Any]:
@@ -3858,129 +5612,465 @@ def index_document(
             # legacy positional list. Reading ``.get`` here crashed on every
             # seeded document until this ran against a real database — which is
             # why the unpackers exist and are used rather than assumed.
-            subject, subject_type, _predicate, obj, object_type, _confidence = _unpack_triple(item)
-            if _fits(subject, subject_type) and _fits(obj, object_type):
-                kept.append(item)
+            subject, subject_type, predicate, obj, object_type, _confidence = _unpack_triple(item)
+            if not (_fits(subject, subject_type) and _fits(obj, object_type)):
+                if not _triple_restored(item):
+                    continue
+            type_error = extraction_lib.relation_type_error(
+                document, str(predicate or ""), subject_type, object_type
+            )
+            if not type_error:
+                type_error = extraction_lib.relation_self_loop_error(
+                    document, str(predicate or ""), subject, obj
+                )
+            if type_error and not _triple_restored(item):
+                _queue_unmapped(
+                    "relationship",
+                    str(predicate or ""),
+                    examples=[doc.title],
+                    entity_type=str(subject_type or ""),
+                )
+                continue
+            kept.append(item)
         return kept
 
     def _keep_properties(items: List[Any]) -> List[Any]:
         kept = []
         for item in items:
-            entity_name, entity_type = _unpack_property(item)[:2]
-            if _fits(entity_name, entity_type):
-                kept.append(item)
+            entity_name, entity_type, prop_name, value = _unpack_property(item)[:4]
+            restored = _property_restored(item)
+            if not (_fits(entity_name, entity_type) or restored):
+                continue
+            if not restored:
+                prop_doc = _type_properties(document, str(entity_type or "")).get(
+                    str(prop_name or "")
+                )
+                if prop_doc and extraction_lib.property_value_error(prop_doc, value):
+                    continue
+            kept.append(item)
         return kept
+
+    restored_signatures = _restored_signatures(doc.crawl_metadata or {})
+
+    def _declaration_restored(item: Dict[str, Any]) -> bool:
+        return _candidate_signature("entity", item) in restored_signatures
+
+    def _triple_restored(item: Any) -> bool:
+        subject, subject_type, predicate, obj, object_type, _confidence = _unpack_triple(item)
+        return (
+            _candidate_signature(
+                "triple",
+                {
+                    "subject": subject,
+                    "subject_type": subject_type,
+                    "predicate": predicate,
+                    "object": obj,
+                    "object_type": object_type,
+                },
+            )
+            in restored_signatures
+        )
+
+    def _property_restored(item: Any) -> bool:
+        entity_name, entity_type, prop_name, value = _unpack_property(item)[:4]
+        return (
+            _candidate_signature(
+                "property",
+                {
+                    "entity": entity_name,
+                    "entity_type": entity_type,
+                    "property": prop_name,
+                    "value": value,
+                },
+            )
+            in restored_signatures
+        )
 
     declared_entities = _keep_declarations(declared_entities)
     triples = _keep_triples(triples)
     property_facts = _keep_properties(property_facts)
 
+    # Ontology identity keys (owl:hasKey): collect key property values from this
+    # document's property facts before entities are resolved, so a node can be
+    # matched on its key even though its facts are written after the entities.
+    keys_by_type: Dict[str, List[str]] = {
+        type_name: ontology_lib.keys_for_type(types, type_name) for type_name in types
+    }
+    key_values_by_entity: Dict[Tuple[str, str], Dict[str, str]] = {}
+    for fact in property_facts:
+        fact_entity, fact_type, fact_property, fact_value = _unpack_property(fact)[:4]
+        keys = keys_by_type.get(str(fact_type)) or []
+        if not keys or fact_property not in keys:
+            continue
+        text_value = "" if fact_value is None else str(fact_value).strip()
+        if not text_value:
+            continue
+        key_values_by_entity.setdefault(
+            (_normalise(str(fact_entity or "")), str(fact_type)), {}
+        )[str(fact_property)] = text_value
+
+    resolver = _BulkEntityResolver(db, instance, types, actor=actor)
     entities_created = 0
-    relationships_created = 0
+    relationships_seen = 0
     mentioned: Dict[str, KBEntity] = {}
 
     # Entities the extractor declared outright (a heading "Country: Kenya", a
     # definition sentence, a table's name column) must exist even when no
     # relationship mentions them; otherwise a table of one entity yields facts
     # for a node that was never created.
-    for declaration in declared_entities:
+    total_declared = max(1, len(declared_entities))
+    report(f"registering {len(declared_entities)} declared entity/entities", 0, total_declared)
+    for position, declaration in enumerate(declared_entities):
         name = (declaration or {}).get("name")
         entity_type = (declaration or {}).get("entity_type")
         if not name or entity_type not in types:
-            _record_unmapped(db, instance.id, "entity", str(name or ""), examples=[doc.title])
+            _queue_unmapped("entity", str(name or ""), examples=[doc.title])
             continue
-        mentioned[name] = _resolve_entity(
-            db,
-            instance,
+        mentioned[name] = resolver.resolve(
             name,
             entity_type,
-            provenance={**provenance_base, "confidence": declaration.get("confidence")},
+            provenance={
+                **provenance_base,
+                "confidence": declaration.get("confidence"),
+                **_evidence_from_item(declaration),
+            },
             confidence=float(declaration.get("confidence") or 0.7),
             actor=actor,
             # A name found by the vocabulary scan is recorded as mentioned: it
             # is how search finds the document, not a claim the document makes.
             status="mentioned" if declaration.get("basis") == "gazetteer" else "proposed",
+            key_values=key_values_by_entity.get((_normalise(str(name or "")), entity_type)),
         )
         entities_created += 1
+        if (position + 1) % 100 == 0 or position + 1 == total_declared:
+            report(
+                f"registering declared entities: {position + 1} of {len(declared_entities)}",
+                position + 1,
+                total_declared,
+            )
 
-    for triple in triples:
+    edge_records: List[Tuple[KBEntity, str, KBEntity, float, Dict[str, Any]]] = []
+    total_triples = max(1, len(triples))
+    report(f"resolving {len(triples)} relationship triple(s)", 0, total_triples)
+    for position, triple in enumerate(triples):
         subject_name, subject_type, predicate, object_name, object_type, confidence = _unpack_triple(triple)
         if not subject_name or not object_name:
             continue
         if subject_type not in types or object_type not in types:
-            _record_unmapped(
-                db,
-                instance.id,
+            _queue_unmapped(
                 "entity",
                 subject_name if subject_type not in types else object_name,
                 examples=[doc.title],
             )
             continue
-        subject = _resolve_entity(
-            db,
-            instance,
+        triple_evidence = _evidence_from_item(triple)
+        subject = resolver.resolve(
             subject_name,
             subject_type,
-            provenance={**provenance_base, "confidence": confidence},
+            provenance={**provenance_base, "confidence": confidence, **triple_evidence},
             confidence=float(confidence or 0.8),
             actor=actor,
+            key_values=key_values_by_entity.get((_normalise(str(subject_name or "")), subject_type)),
         )
-        object_entity = _resolve_entity(
-            db,
-            instance,
+        object_entity = resolver.resolve(
             object_name,
             object_type,
-            provenance={**provenance_base, "confidence": confidence},
+            provenance={**provenance_base, "confidence": confidence, **triple_evidence},
             confidence=float(confidence or 0.8),
             actor=actor,
+            key_values=key_values_by_entity.get((_normalise(str(object_name or "")), object_type)),
         )
-        if _upsert_relationship(db, instance, subject, predicate, object_entity, provenance_base, confidence, doc):
-            relationships_created += 1
+        relationships_seen += 1
+        edge_records.append(
+            (subject, str(predicate), object_entity, float(confidence or 0.8), triple_evidence)
+        )
         entities_created += 1
         mentioned[subject.name] = subject
         mentioned[object_name] = object_entity
+        if (position + 1) % 250 == 0 or position + 1 == total_triples:
+            report(
+                f"resolving relationships: {position + 1} of {len(triples)}",
+                position + 1,
+                total_triples,
+            )
 
-    for fact in property_facts:
+    # Property facts keep their declaration order per (entity, property): the
+    # history algorithm (same value → keep, same date → contradiction, older
+    # date → stale) depends on it.
+    property_records: List[Tuple[KBEntity, str, Any, str, Optional[str], float, Dict[str, Any]]] = []
+    total_property_facts = max(1, len(property_facts))
+    report(f"resolving {len(property_facts)} property fact(s)", 0, total_property_facts)
+    for position, fact in enumerate(property_facts):
         entity_name, entity_type, prop_name, value, datatype, fact_date, confidence = _unpack_property(fact)
         if entity_type not in types:
-            _record_unmapped(db, instance.id, "entity", entity_name, examples=[doc.title])
+            _queue_unmapped("entity", entity_name, examples=[doc.title])
             continue
         props = _type_properties(document, entity_type)
         if prop_name not in props:
-            _record_unmapped(
-                db,
-                instance.id,
+            _queue_unmapped(
                 "property",
                 prop_name,
                 examples=[doc.title],
                 entity_type=entity_type,
             )
             continue
-        entity = _resolve_entity(
-            db,
-            instance,
+        fact_evidence = _evidence_from_item(fact)
+        entity = resolver.resolve(
             entity_name,
             entity_type,
-            provenance={**provenance_base, "confidence": confidence},
+            provenance={**provenance_base, "confidence": confidence, **fact_evidence},
             confidence=float(confidence or 0.8),
             actor=actor,
+            key_values=key_values_by_entity.get((_normalise(str(entity_name or "")), entity_type)),
         )
-        _apply_property_fact(
-            db,
-            instance,
-            entity,
-            prop_name,
-            value,
-            datatype=datatype,
-            fact_date=fact_date or iso(doc.publication_date),
-            source=provenance_base,
-            confidence=float(confidence or 0.8),
+        property_records.append(
+            (
+                entity,
+                prop_name,
+                value,
+                datatype,
+                fact_date or iso(doc.publication_date),
+                float(confidence or 0.8),
+                fact_evidence,
+            )
         )
         mentioned[entity_name] = entity
+        if (position + 1) % 500 == 0 or position + 1 == total_property_facts:
+            report(
+                f"resolving property facts: {position + 1} of {len(property_facts)}",
+                position + 1,
+                total_property_facts,
+            )
 
-    _record_mentions(db, instance, doc, mentioned)
+    # --- one flush for every new entity; on concurrent collision, remap ids ---
+    report("writing new entities to the graph", 0, 1)
+    remap = resolver.flush()
 
-    doc.crawl_metadata = {**(doc.crawl_metadata or {}), "indexed": True}
+    def _final(entity: KBEntity) -> KBEntity:
+        return remap.get(entity.id, entity)
+
+    if remap:
+        for audit_row in resolver.audit_rows:
+            replacement = remap.get(audit_row.get("target_id"))
+            if replacement is not None:
+                audit_row["target_id"] = replacement.id
+        for suggestion in resolver.merge_suggestions:
+            payload = suggestion.get("payload") or {}
+            replacement = remap.get(payload.get("source_id"))
+            if replacement is not None:
+                payload["source_id"] = replacement.id
+                suggestion["payload"] = payload
+                suggestion["entity_id"] = replacement.id
+
+    if resolver.merge_suggestions:
+        _insert_rows(db, KBSuggestion, resolver.merge_suggestions)
+    if resolver.audit_rows:
+        _insert_rows(db, KBAuditEvent, resolver.audit_rows)
+
+    # --- relationships: one fetch for existing edges, one insert for new ones ---
+    relations_by_name = extraction_lib.relation_index(document)
+    edge_map: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    for subject, predicate, object_entity, confidence, evidence_fields in edge_records:
+        subject_final = _final(subject)
+        object_final = _final(object_entity)
+        key = (subject_final.id, predicate, object_final.id)
+        confidence_value = float(confidence or 0.8)
+        record = edge_map.get(key)
+        if record is None:
+            edge_map[key] = {
+                "subject_id": subject_final.id,
+                "predicate": predicate,
+                "object_id": object_final.id,
+                "confidence": confidence_value,
+                "evidence": dict(evidence_fields or {}),
+            }
+        else:
+            record["confidence"] = max(record["confidence"], confidence_value)
+            if evidence_fields and not record.get("evidence"):
+                record["evidence"] = dict(evidence_fields)
+
+    # Ontology semantics: a symmetric property is also true of the reverse pair,
+    # and an inverse property is stated on the reverse pair. Materialising them
+    # makes traversal and contradiction checks consistent without every reader
+    # knowing the ontology's declarations.
+    original_keys = list(edge_map.keys())
+    all_keys = set(edge_map.keys())
+    for key in original_keys:
+        subject_id, predicate, object_id = key
+        relation = relations_by_name.get(predicate) or {}
+        additions: List[Tuple[str, str, str]] = []
+        if relation.get("symmetric"):
+            additions.append((object_id, predicate, subject_id))
+        inverse_name = relation.get("inverse_of")
+        if inverse_name and inverse_name in relations_by_name:
+            additions.append((object_id, str(inverse_name), subject_id))
+        for add_subject_id, add_predicate, add_object_id in additions:
+            add_key = (add_subject_id, add_predicate, add_object_id)
+            if add_key in all_keys or add_subject_id == add_object_id:
+                continue
+            all_keys.add(add_key)
+            edge_map[add_key] = {
+                "subject_id": add_subject_id,
+                "predicate": add_predicate,
+                "object_id": add_object_id,
+                "confidence": edge_map[key]["confidence"],
+                "evidence": dict(edge_map[key].get("evidence") or {}),
+            }
+
+    relationships_created = 0
+    if edge_map:
+        existing_rels: Dict[Tuple[str, str, str], KBRelationship] = {}
+        for chunk in _rows_chunks(list(edge_map.keys()), 400):
+            rows = (
+                db.query(KBRelationship)
+                .filter(
+                    KBRelationship.instance_id == instance.id,
+                    tuple_(
+                        KBRelationship.subject_id,
+                        KBRelationship.predicate,
+                        KBRelationship.object_id,
+                    ).in_(chunk),
+                )
+                .all()
+            )
+            for row in rows:
+                existing_rels[(row.subject_id, row.predicate, row.object_id)] = row
+
+        new_edges: List[Dict[str, Any]] = []
+        for key, record in edge_map.items():
+            existing = existing_rels.get(key)
+            if existing is not None:
+                prov = dict(existing.provenance or {})
+                docs = list(prov.get("documents") or [])
+                if doc.id not in docs:
+                    docs.append(doc.id)
+                prov["documents"] = docs
+                if record.get("evidence"):
+                    spans = list(prov.get("evidence_spans") or [])
+                    span = {"document_id": doc.id, **record["evidence"]}
+                    if span not in spans:
+                        spans.append(span)
+                    prov["evidence_spans"] = spans[-20:]
+                existing.provenance = prov
+                existing.confidence = max(existing.confidence or 0.0, record["confidence"])
+                continue
+            relationships_created += 1
+            edge_provenance = {**provenance_base, "documents": [doc.id]}
+            if record.get("evidence"):
+                edge_provenance["evidence"] = record["evidence"]
+            new_edges.append(
+                {
+                    "id": new_id("kbr"),
+                    "instance_id": instance.id,
+                    "subject_id": record["subject_id"],
+                    "predicate": record["predicate"],
+                    "object_id": record["object_id"],
+                    "properties": {},
+                    "provenance": edge_provenance,
+                    "confidence": record["confidence"],
+                    "status": "proposed",
+                }
+            )
+        if new_edges:
+            _insert_rows(db, KBRelationship, new_edges, ignore_conflicts=True)
+
+    # --- property facts: in-memory history per entity, then one bulk row sync ---
+    props_cache: Dict[str, Dict[str, Any]] = {}
+    touched_entities: Dict[str, KBEntity] = {}
+    contradiction_events: List[Tuple[KBEntity, str, Dict[str, Any], Dict[str, Any], str]] = []
+    total_records = max(1, len(property_records))
+    report(f"recording {len(property_records)} property fact(s) on entities", 0, total_records)
+    for position, (entity_obj, prop_name, value, datatype, fact_date, confidence, fact_evidence) in enumerate(property_records):
+        entity = _final(entity_obj)
+        entity_id = entity.id
+        touched_entities[entity_id] = entity
+        properties = props_cache.get(entity_id)
+        if properties is None:
+            properties = dict(entity.properties or {})
+            props_cache[entity_id] = properties
+        history = list(properties.get(prop_name) or [])
+        fact = {
+            "value": value,
+            "datatype": datatype,
+            "date": fact_date,
+            "source_document_id": provenance_base.get("document_id"),
+            "source_title": provenance_base.get("title"),
+            "source_url": provenance_base.get("url"),
+            "confidence": confidence,
+            "stale": False,
+            "orphaned": False,
+        }
+        if fact_evidence:
+            fact.update(fact_evidence)
+        matched = False
+        for previous in history:
+            if str(previous.get("value")) == str(value):
+                previous["stale"] = False
+                matched = True
+                break
+            if _fact_rejected(previous):
+                # A value a curator arbitrated against is history, not a live
+                # disagreement to raise again when a third value appears.
+                continue
+            outcome, basis = _fact_conflict_or_stale(previous, fact)
+            if outcome == "contradiction":
+                contradiction_events.append(
+                    (entity, prop_name, dict(previous), dict(fact), basis or "same_date")
+                )
+            elif outcome == "stale":
+                previous["stale"] = True
+            elif outcome == "incoming_stale":
+                fact["stale"] = True
+        if not matched:
+            history.append(fact)
+        properties[prop_name] = history
+        if (position + 1) % 500 == 0 or position + 1 == total_records:
+            report(
+                f"recording property facts: {position + 1} of {len(property_records)}",
+                position + 1,
+                total_records,
+            )
+
+    report("synchronising fact rows", 0, 1)
+    for entity_id, entity in touched_entities.items():
+        entity.properties = props_cache[entity_id]
+    if touched_entities:
+        facts_lib.sync_property_facts_bulk(db, list(touched_entities.values()))
+    for entity, prop_name, previous, fact, basis in contradiction_events:
+        _record_contradiction(db, instance, entity, prop_name, previous, fact, basis=basis)
+
+    # Mentions run against the final (possibly remapped) entity ids; the helper
+    # dedupes by entity and inserts in bulk.
+    report("recording entity mentions", 0, 1)
+    mentioned_final = {name: _final(entity) for name, entity in mentioned.items()}
+    _record_mentions(db, instance, doc, mentioned_final)
+    _flush_unmapped_queue(db, instance.id, unmapped_queue)
+    report("finalising graph registration", 0, 1)
+
+    withheld = {
+        "entities": declared_before[0] - len(declared_entities),
+        "triples": declared_before[1] - len(triples),
+        "properties": declared_before[2] - len(property_facts),
+    }
+    registration = {
+        "at": iso(now()),
+        "actor": actor,
+        "extraction_version": doc.extraction_version,
+        "entities": entities_created,
+        "relationships": relationships_created,
+        "relationships_seen": relationships_seen,
+        "withheld": withheld,
+        "declared": {
+            "triples": len(triples),
+            "properties": len(property_facts),
+            "entities": len(declared_entities),
+        },
+    }
+    doc.crawl_metadata = {
+        **(doc.crawl_metadata or {}),
+        "indexed": True,
+        "graph_registration": registration,
+    }
     doc.extraction_state = "extracted" if extraction else doc.extraction_state
     _audit(
         db,
@@ -3992,13 +6082,10 @@ def index_document(
         detail={
             "entities": entities_created,
             "relationships": relationships_created,
-            "withheld": {
-                "entities": declared_before[0] - len(declared_entities),
-                "triples": declared_before[1] - len(triples),
-                "properties": declared_before[2] - len(property_facts),
-            },
+            "withheld": withheld,
         },
     )
+    report("graph indexing complete", 1, 1)
     db.commit()
     return {
         "document_id": doc.id,
@@ -4039,6 +6126,17 @@ def _record_mentions(
 
     if not entities:
         return
+    # The same entity can be recorded under more than one spelling key in the
+    # caller's map; a second mention row for one (entity, document) would
+    # violate the unique constraint and inflate the count.
+    unique_entities: List[KBEntity] = []
+    seen_ids: set = set()
+    for entity in entities.values():
+        if entity.id in seen_ids:
+            continue
+        seen_ids.add(entity.id)
+        unique_entities.append(entity)
+
     text = doc.content_text or doc.snippet or ""
     db.query(KBEntityMention).filter(
         KBEntityMention.instance_id == instance.id,
@@ -4048,32 +6146,64 @@ def _record_mentions(
     chunk_rows = (
         db.query(KBChunk.id, KBChunk.content)
         .filter(KBChunk.instance_id == instance.id, KBChunk.document_id == doc.id)
+        .order_by(KBChunk.chunk_index)
         .all()
     )
+    # Inverted word → chunk index. Finding the chunk that contains a name used
+    # to scan every chunk with a regex for every entity (O(entities × chunks));
+    # now only the chunks sharing the name's first word are tested.
+    chunk_words: Dict[str, List[int]] = {}
+    for position, (chunk_id_value, content) in enumerate(chunk_rows):
+        if not content:
+            continue
+        for word in set(re.findall(r"\w+", content.lower())):
+            chunk_words.setdefault(word, []).append(position)
 
-    for entity in entities.values():
-        pattern = _word_boundary_pattern(entity.name)
-        matches = list(pattern.finditer(text[:400_000])) if text else []
+    text_window = text[:400_000]
+    text_lower = text_window.lower()
+    text_collapsed = re.sub(r"\s+", " ", text_lower)
+    mention_rows: List[Dict[str, Any]] = []
+    for entity in unique_entities:
+        name = entity.name or ""
+        if not name.strip():
+            continue
+        normalised_name = " ".join(name.split()).lower()
+        # A generated node name ("Observation <activity> 1.1 01 baseline")
+        # usually does not appear in the text at all. The word-boundary pattern
+        # only allows whitespace between the name's tokens, so a whitespace-
+        # collapsed substring check rejects absent names in C before compiling
+        # or running a regex over 400k characters.
+        if normalised_name not in text_collapsed:
+            continue
+        first_word = name.split()[0].lower()
+        if first_word not in text_lower:
+            continue
+        pattern = _word_boundary_pattern(name)
+        matches = list(pattern.finditer(text_window))
         if not matches:
             continue
         first = matches[0]
-        snippet = text[max(0, first.start() - 40) : first.end() + 40].strip()
+        snippet = text_window[max(0, first.start() - 40) : first.end() + 40].strip()
         chunk_id = None
-        for chunk_id_value, content in chunk_rows:
+        candidate_positions = sorted(set(chunk_words.get(first_word) or []))
+        for position in candidate_positions:
+            content = chunk_rows[position][1]
             if content and pattern.search(content):
-                chunk_id = chunk_id_value
+                chunk_id = chunk_rows[position][0]
                 break
-        db.add(
-            KBEntityMention(
-                instance_id=instance.id,
-                entity_id=entity.id,
-                document_id=doc.id,
-                chunk_id=chunk_id,
-                occurrence=len(matches),
-                snippet=snippet[:500],
-            )
+        mention_rows.append(
+            {
+                "id": new_id("kbm"),
+                "instance_id": instance.id,
+                "entity_id": entity.id,
+                "document_id": doc.id,
+                "chunk_id": chunk_id,
+                "occurrence": len(matches),
+                "snippet": snippet[:500],
+            }
         )
-    db.flush()
+    if mention_rows:
+        _insert_rows(db, KBEntityMention, mention_rows, ignore_conflicts=True)
 
 
 def _unpack_triple(triple: Any) -> Tuple[Any, ...]:
@@ -4105,6 +6235,122 @@ def _unpack_property(fact: Any) -> Tuple[Any, ...]:
     return tuple(values[:7])
 
 
+def _candidate_signature(kind: str, item: Dict[str, Any]) -> Tuple[Any, ...]:
+    """Stable identity of a candidate across re-extractions and reorderings."""
+    kind = str(kind or "").strip().lower()
+    item = item if isinstance(item, dict) else {}
+    if kind == "entity":
+        return (
+            "entity",
+            _normalise(str(item.get("name") or "")),
+            str(item.get("entity_type") or ""),
+        )
+    if kind == "triple":
+        return (
+            "triple",
+            _normalise(str(item.get("subject") or "")),
+            str(item.get("predicate") or ""),
+            _normalise(str(item.get("object") or "")),
+            str(item.get("subject_type") or ""),
+            str(item.get("object_type") or ""),
+        )
+    if kind == "property":
+        return (
+            "property",
+            _normalise(str(item.get("entity") or "")),
+            str(item.get("entity_type") or ""),
+            str(item.get("property") or ""),
+            _normalise(str(item.get("value") or "")),
+        )
+    return ("unknown", repr(item))
+
+
+def _evidence_from_item(item: Any) -> Dict[str, Any]:
+    """Evidence/provenance fields carried by an extracted fact or candidate."""
+    if not isinstance(item, dict):
+        return {}
+    out: Dict[str, Any] = {}
+    for key in (
+        "evidence",
+        "evidence_status",
+        "evidence_method",
+        "chunk_index",
+        "origin",
+        "valid_from",
+        "valid_until",
+    ):
+        value = item.get(key)
+        if value is None:
+            continue
+        if key == "chunk_index":
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                continue
+        out[key] = value
+    return out
+
+
+def _restored_signatures(meta: Dict[str, Any]) -> set:
+    signatures = set()
+    for override in (meta or {}).get("restored_rejections") or []:
+        if not isinstance(override, dict):
+            continue
+        candidate = override.get("candidate")
+        if isinstance(candidate, dict):
+            signatures.add(
+                _candidate_signature(str(override.get("kind") or ""), candidate)
+            )
+    return signatures
+
+
+def _apply_restored_rejections_to_result(result: Any, meta: Dict[str, Any]) -> Any:
+    """Re-inject curator-restored rejection overrides into a fresh extraction.
+
+    A restored candidate is a curator's decision that the validation heuristic
+    was wrong for that candidate. Re-extraction must honour it: the candidate is
+    appended to the accepted lists and removed from the rejected list before the
+    payload (and its stats) are stored.
+    """
+    overrides = list((meta or {}).get("restored_rejections") or [])
+    if not overrides:
+        return result
+    restored = set()
+    for override in overrides:
+        if not isinstance(override, dict):
+            continue
+        kind = str(override.get("kind") or "").strip().lower()
+        candidate = override.get("candidate")
+        if not isinstance(candidate, dict):
+            continue
+        signature = _candidate_signature(kind, candidate)
+        restored.add(signature)
+        if kind == "entity":
+            target = result.entities
+        elif kind == "triple":
+            target = result.triples
+        elif kind == "property":
+            target = result.properties
+        else:
+            continue
+        if not any(
+            isinstance(item, dict) and _candidate_signature(kind, item) == signature
+            for item in target
+        ):
+            target.append(dict(candidate))
+    if restored:
+        kept = []
+        for item in result.rejected:
+            if isinstance(item, dict):
+                candidate = item.get("candidate")
+                kind = str(item.get("kind") or "").strip().lower()
+                if isinstance(candidate, dict) and _candidate_signature(kind, candidate) in restored:
+                    continue
+            kept.append(item)
+        result.rejected = kept
+    return result
+
+
 def _source_document_ids(provenance: Dict[str, Any]) -> List[str]:
     doc_id = provenance.get("document_id")
     return [doc_id] if doc_id else []
@@ -4120,6 +6366,8 @@ def _resolve_entity(
     confidence: float,
     actor: str,
     status: str = "proposed",
+    keys: Optional[Sequence[str]] = None,
+    key_values: Optional[Dict[str, Any]] = None,
 ) -> KBEntity:
     name = (name or "").strip()
     target = _normalise(name)
@@ -4148,6 +6396,38 @@ def _resolve_entity(
         if status == "proposed" and exact.status == "mentioned":
             exact.status = "proposed"
         return exact
+
+    # An ontology identity key (owl:hasKey) is a stronger identity than a
+    # display name: two documents may call the same activity/organisation by
+    # different titles. A complete key matches an existing node directly and
+    # also gives a new node a deterministic id.
+    complete_keys = _complete_key_values(keys or [], key_values)
+    if complete_keys:
+        keyed = next(
+            (
+                c
+                for c in candidates
+                if _complete_key_values(keys or [], _entity_key_values(c, keys or []))
+                == complete_keys
+            ),
+            None,
+        )
+        if keyed is None:
+            keyed = db.get(KBEntity, _stable_entity_id(entity_type, complete_keys))
+            if keyed is not None and (
+                keyed.instance_id != instance.id or keyed.entity_type != entity_type
+            ):
+                keyed = None
+        if keyed is not None:
+            _merge_provenance(db, instance, keyed, provenance, confidence, actor)
+            if keyed.name != name:
+                _record_alias(keyed, name)
+            if status == "proposed" and keyed.status == "mentioned":
+                keyed.status = "proposed"
+            if keyed not in candidates:
+                candidates.append(keyed)
+            db.flush()
+            return keyed
 
     # A declared alias is an identity, and merging on it is safe. String
     # similarity is not: at 0.9 it merged "UN's work" into "EU's work",
@@ -4185,19 +6465,25 @@ def _resolve_entity(
         )
         return target_entity
 
+    entity_provenance: Dict[str, Any] = {
+        "documents": _source_document_ids(provenance),
+        "sources": [provenance] if provenance else [],
+        "orphaned_documents": [],
+    }
+    entity_kwargs: Dict[str, Any] = {}
+    if complete_keys:
+        entity_kwargs["id"] = _stable_entity_id(entity_type, complete_keys)
+        entity_provenance["key"] = complete_keys
     entity = KBEntity(
         instance_id=instance.id,
         entity_type=entity_type,
         name=name,
         properties={},
-        provenance={
-            "documents": _source_document_ids(provenance),
-            "sources": [provenance] if provenance else [],
-            "orphaned_documents": [],
-        },
+        provenance=entity_provenance,
         confidence=confidence,
         status=status,
         low_confidence_merge=bool(best is not None and best_ratio >= 0.75),
+        **entity_kwargs,
     )
     savepoint = db.begin_nested()
     db.add(entity)
@@ -4386,6 +6672,7 @@ def _apply_property_fact(
     fact_date: Optional[str],
     source: Dict[str, Any],
     confidence: float,
+    evidence_fields: Optional[Dict[str, Any]] = None,
 ) -> None:
     properties = dict(entity.properties or {})
     history = list(properties.get(prop_name) or [])
@@ -4401,25 +6688,111 @@ def _apply_property_fact(
         "stale": False,
         "orphaned": False,
     }
+    if evidence_fields:
+        fact.update(evidence_fields)
 
-    # Contradiction: same date, different value. Supersession: newer date, so the
-    # older fact is stale rather than contradictory.
+    # Contradiction: overlapping validity (same date, or overlapping validity
+    # windows), different value. Supersession: a period that ended before the
+    # other starts is change over time, so the older fact is stale.
     for previous in history:
         if str(previous.get("value")) == str(value):
             previous["stale"] = False
             properties[prop_name] = history
             entity.properties = properties
             db.flush()
+            facts_lib.sync_property_facts(db, entity, prop_name, history)
+            db.flush()
             return
-        if previous.get("date") and fact_date and previous["date"] == fact_date:
-            _record_contradiction(db, instance, entity, prop_name, previous, fact)
-        elif previous.get("date") and fact_date and str(previous["date"]) < str(fact_date):
+        if _fact_rejected(previous):
+            continue
+        outcome, basis = _fact_conflict_or_stale(previous, fact)
+        if outcome == "contradiction":
+            _record_contradiction(
+                db,
+                instance,
+                entity,
+                prop_name,
+                previous,
+                fact,
+                basis=basis or "same_date",
+            )
+        elif outcome == "stale":
             previous["stale"] = True
+        elif outcome == "incoming_stale":
+            fact["stale"] = True
 
     history.append(fact)
     properties[prop_name] = history
     entity.properties = properties
     db.flush()
+    facts_lib.sync_property_facts(db, entity, prop_name, history)
+    db.flush()
+
+
+def _fact_rejected(fact: Dict[str, Any]) -> bool:
+    """Whether a curator rejected this fact when arbitrating a contradiction."""
+    return facts_lib.fact_arbitration(fact) == "rejected"
+
+
+def _fact_interval(fact: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    """The validity window of a fact: explicit valid_from/valid_until, else its date."""
+    start = fact.get("valid_from") or fact.get("date")
+    end = fact.get("valid_until") or fact.get("date")
+    return (
+        str(start).strip() if start not in (None, "") else None,
+        str(end).strip() if end not in (None, "") else None,
+    )
+
+
+def _intervals_overlap(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
+    """Whether two facts can both hold at the same time.
+
+    A missing bound is open-ended. Two facts that carry no date at all overlap
+    (the disagreement is real but undated).
+    """
+    left_start, left_end = _fact_interval(left)
+    right_start, right_end = _fact_interval(right)
+    if not any((left_start, left_end, right_start, right_end)):
+        return True
+    if left_start and right_end and left_start > right_end:
+        return False
+    if right_start and left_end and right_start > left_end:
+        return False
+    return True
+
+
+def _fact_conflict_or_stale(
+    previous: Dict[str, Any], incoming: Dict[str, Any]
+) -> Tuple[Optional[str], Optional[str]]:
+    """Classify the relation between two facts of one entity/property.
+
+    Returns ``("contradiction", basis)``, ``("stale", None)`` (the previous fact
+    is superseded), ``("incoming_stale", None)`` (the incoming fact is already
+    superseded), ``("same", None)``, or ``(None, None)``.
+    """
+    if str(previous.get("value")) == str(incoming.get("value")):
+        return ("same", None)
+    has_intervals = any(
+        previous.get(key) for key in ("valid_from", "valid_until")
+    ) or any(incoming.get(key) for key in ("valid_from", "valid_until"))
+    if has_intervals:
+        if _intervals_overlap(previous, incoming):
+            return ("contradiction", "overlapping_intervals")
+        previous_start, previous_end = _fact_interval(previous)
+        incoming_start, incoming_end = _fact_interval(incoming)
+        if previous_end and incoming_start and previous_end < incoming_start:
+            return ("stale", None)
+        if incoming_end and previous_start and incoming_end < previous_start:
+            return ("incoming_stale", None)
+        return (None, None)
+    previous_date = previous.get("date")
+    incoming_date = incoming.get("date")
+    if previous_date and incoming_date:
+        if str(previous_date) == str(incoming_date):
+            return ("contradiction", "same_date")
+        if str(previous_date) < str(incoming_date):
+            return ("stale", None)
+    return (None, None)
 
 
 def _fact_value_text(value: Any) -> str:
@@ -4440,6 +6813,50 @@ def _contradiction_signature(facts: Sequence[Dict[str, Any]]) -> frozenset:
     )
 
 
+# Stable conflict taxonomy stored in a contradiction suggestion payload. The
+# `basis` says how the conflict was detected (same date, overlapping validity,
+# single-valued relation, undated); the `conflict_kind` says what sort of
+# disagreement a curator is looking at. Consumers group/filter on this code
+# without parsing the human summary.
+CONFLICT_KINDS = (
+    "numerical_discrepancy",
+    "temporal_inconsistency",
+    "single_valued_conflict",
+    "source_contradiction",
+)
+
+
+def _numeric_value(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or value is None:
+        return None
+    text = str(value).replace(",", "").replace("\u00a0", "").strip()
+    match = re.fullmatch(
+        r"[+-]?\d+(?:\.\d+)?\s*(?:%|percent|people|persons|usd|eur|usd\s*million|million)?",
+        text,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    try:
+        return float(re.match(r"[+-]?\d+(?:\.\d+)?", text).group(0))
+    except (AttributeError, ValueError):
+        return None
+
+
+def conflict_kind_for(basis: str, facts: Sequence[Dict[str, Any]]) -> str:
+    """Classify a contradiction from its detection basis and values."""
+    if basis == "single_valued_relation":
+        return "single_valued_conflict"
+    if basis == "overlapping_intervals":
+        return "temporal_inconsistency"
+    values = [fact.get("value") for fact in facts or [] if isinstance(fact, dict)]
+    numbers = [_numeric_value(value) for value in values]
+    if len(values) >= 2 and all(number is not None for number in numbers):
+        if len(set(numbers)) > 1:
+            return "numerical_discrepancy"
+    return "source_contradiction"
+
+
 def _contradiction_suggestion(
     instance: KBInstance,
     entity: KBEntity,
@@ -4448,6 +6865,7 @@ def _contradiction_suggestion(
     *,
     basis: str,
     confidence: float,
+    conflict_kind: Optional[str] = None,
 ) -> KBSuggestion:
     """One reviewable row for a property whose sources do not agree.
 
@@ -4472,6 +6890,10 @@ def _contradiction_suggestion(
     ]
     if basis == "same_date":
         lead = f"Two sources disagree for the same date ({facts[0].get('date') if facts else 'unknown'})"
+    elif basis == "overlapping_intervals":
+        lead = "Sources disagree for overlapping validity periods"
+    elif basis == "single_valued_relation":
+        lead = "Sources disagree on the object of a single-valued relation"
     else:
         lead = "Sources state different values for the same property"
     summary = f"{lead}: " + " vs ".join(statements[:4])
@@ -4489,9 +6911,18 @@ def _contradiction_suggestion(
             "Same entity, same property, same fact date, different values."
             if basis == "same_date"
             else (
-                "Same entity, same property, different values. No source states a "
-                "validity date, so this may be a change over time rather than a "
-                "disagreement."
+                "Same entity, same property, overlapping validity periods, different values."
+                if basis == "overlapping_intervals"
+                else (
+                "The ontology declares this relation single-valued; independent "
+                "documents attach different objects to the same subject."
+                if basis == "single_valued_relation"
+                else (
+                    "Same entity, same property, different values. No source states a "
+                    "validity date, so this may be a change over time rather than a "
+                    "disagreement."
+                )
+                )
             )
         ),
         confidence=confidence,
@@ -4501,6 +6932,9 @@ def _contradiction_suggestion(
             "facts": list(facts),
             "options": options,
             "basis": basis,
+            "conflict_kind": conflict_kind
+            if conflict_kind in CONFLICT_KINDS
+            else conflict_kind_for(basis, facts),
         },
         evidence=[
             {"title": fact.get("source_title"), "url": fact.get("source_url")} for fact in facts
@@ -4533,6 +6967,10 @@ def _contradiction_known(
     )
     signature = _contradiction_signature(facts)
     for row in rows:
+        if row.status == "reverted":
+            # A reverted arbitration puts the disagreement back in the graph;
+            # it must be reviewable again rather than hidden behind the undo.
+            continue
         payload = row.payload or {}
         if payload.get("property") != prop_name:
             continue
@@ -4558,20 +6996,24 @@ def _record_contradiction(
     prop_name: str,
     existing: Dict[str, Any],
     incoming: Dict[str, Any],
+    *,
+    basis: str = "same_date",
+    confidence: Optional[float] = None,
 ) -> None:
-    """Queue a same-date disagreement seen while indexing a new fact."""
+    """Queue a disagreement seen while indexing a new fact."""
     if _contradiction_known(db, instance, entity, prop_name, [existing, incoming]):
         return
-    db.add(
-        _contradiction_suggestion(
-            instance,
-            entity,
-            prop_name,
-            [existing, incoming],
-            basis="same_date",
-            confidence=0.95,
-        )
+    if confidence is None:
+        confidence = 0.95 if basis in {"same_date", "overlapping_intervals"} else 0.7
+    suggestion = _contradiction_suggestion(
+        instance,
+        entity,
+        prop_name,
+        [existing, incoming],
+        basis=basis,
+        confidence=confidence,
     )
+    db.add(suggestion)
     _audit(
         db,
         instance.id,
@@ -4579,7 +7021,11 @@ def _record_contradiction(
         actor="system",
         target_type="entity",
         target_id=entity.id,
-        detail={"property": prop_name, "basis": "same_date"},
+        detail={
+            "property": prop_name,
+            "basis": basis,
+            "conflict_kind": (suggestion.payload or {}).get("conflict_kind"),
+        },
     )
 
 
@@ -4588,7 +7034,11 @@ def _entity_property_facts(entity: KBEntity) -> Dict[str, List[Dict[str, Any]]]:
     out: Dict[str, List[Dict[str, Any]]] = {}
     for prop, raw in (entity.properties or {}).items():
         values = raw if isinstance(raw, list) else [raw]
-        facts = [value for value in values if isinstance(value, dict)]
+        facts = [
+            value
+            for value in values
+            if isinstance(value, dict) and not _fact_rejected(value)
+        ]
         if facts:
             out[str(prop)] = facts
     return out
@@ -4622,6 +7072,145 @@ def _property_value_shape(
     return stats
 
 
+def _find_fact_contradictions_sql(
+    db: Session, instance: KBInstance
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Contradiction scan over the normalised ``kb_facts`` table.
+
+    The aggregation (one row per entity/property with distinct value, source
+    and date counts) runs in SQL; only candidate rows are expanded. The old
+    path loaded every entity and parsed every JSON property history in Python.
+    """
+    from sqlalchemy import text as sql
+
+    rows = db.execute(
+        sql(
+            """
+            SELECT f.entity_id,
+                   f.entity_type,
+                   f.property,
+                   COUNT(DISTINCT f.value_text) AS value_count,
+                   COUNT(DISTINCT CASE WHEN f.source_document_id <> ''
+                                       THEN f.source_document_id END) AS doc_count,
+                   COUNT(*) AS fact_count,
+                   SUM(CASE WHEN f.fact_date <> '' THEN 1 ELSE 0 END) AS dated_count,
+                   COUNT(DISTINCT CASE WHEN f.fact_date <> ''
+                                       THEN f.fact_date END) AS distinct_dates,
+                   SUM(CASE WHEN COALESCE(f.valid_from, '') <> ''
+                                 OR COALESCE(f.valid_until, '') <> ''
+                            THEN 1 ELSE 0 END) AS interval_count
+            FROM kb_facts f
+            JOIN kb_entities e ON e.id = f.entity_id
+            WHERE f.instance_id = :iid AND e.status NOT IN ('rejected')
+              AND COALESCE(f.arbitration, '') <> 'rejected'
+            GROUP BY f.entity_id, f.entity_type, f.property
+            """
+        ),
+        {"iid": instance.id},
+    ).mappings().all()
+
+    # Shape per (entity_type, property): how many entities carry it, how many
+    # have more than one value, and the largest value set on one entity.
+    shape: Dict[Tuple[str, str], List[int]] = {}
+    for row in rows:
+        key = (row["entity_type"], row["property"])
+        stats = shape.setdefault(key, [0, 0, 0])
+        stats[0] += 1
+        if row["value_count"] > 1:
+            stats[1] += 1
+        stats[2] = max(stats[2], int(row["value_count"]))
+
+    suppressed = {"multi_valued": 0, "single_source": 0, "superseded": 0}
+    candidates: List[Dict[str, Any]] = []
+    for row in rows:
+        if int(row["value_count"]) < 2:
+            continue
+        carriers, multi, largest = shape.get((row["entity_type"], row["property"]), (0, 0, 0))
+        if (
+            carriers >= MULTIVALUED_MIN_CARRIERS
+            and multi / carriers >= MULTIVALUED_SHARE
+        ) or largest >= MULTIVALUED_MIN_VALUES:
+            suppressed["multi_valued"] += 1
+            continue
+        if int(row["doc_count"]) < 2:
+            suppressed["single_source"] += 1
+            continue
+        fact_count = int(row["fact_count"])
+        dated_count = int(row["dated_count"])
+        has_intervals = int(row.get("interval_count") or 0) > 0
+        if has_intervals:
+            # Decided after representatives are loaded: overlapping validity
+            # windows contradict, disjoint windows are a change over time.
+            basis, confidence = "", 0.0
+        elif dated_count == fact_count:
+            if int(row["distinct_dates"]) != 1:
+                suppressed["superseded"] += 1
+                continue
+            basis, confidence = "same_date", 0.95
+        else:
+            basis, confidence = "undated", 0.7
+
+        entity = db.get(KBEntity, row["entity_id"])
+        if entity is None:
+            continue
+        fact_rows = db.execute(
+            sql(
+                """
+                SELECT value_text, datatype, fact_date, source_document_id,
+                       source_title, source_url, confidence, stale, orphaned,
+                       valid_from, valid_until
+                FROM kb_facts
+                WHERE entity_id = :eid AND property = :prop
+                ORDER BY fact_date, value_text
+                """
+            ),
+            {"eid": row["entity_id"], "prop": row["property"]},
+        ).mappings().all()
+        representatives: List[Dict[str, Any]] = []
+        seen_values: set = set()
+        for fact_row in fact_rows:
+            text_value = _fact_value_text(fact_row["value_text"])
+            if not text_value or text_value in seen_values:
+                continue
+            seen_values.add(text_value)
+            representatives.append(
+                {
+                    "value": fact_row["value_text"],
+                    "datatype": fact_row["datatype"],
+                    "date": fact_row["fact_date"] or None,
+                    "source_document_id": fact_row["source_document_id"] or None,
+                    "source_title": fact_row["source_title"],
+                    "source_url": fact_row["source_url"],
+                    "confidence": fact_row["confidence"],
+                    "stale": fact_row["stale"],
+                    "orphaned": fact_row["orphaned"],
+                    "valid_from": fact_row["valid_from"] or None,
+                    "valid_until": fact_row["valid_until"] or None,
+                }
+            )
+        if has_intervals:
+            overlapping = any(
+                _intervals_overlap(representatives[left], representatives[right])
+                for left in range(len(representatives))
+                for right in range(left + 1, len(representatives))
+            )
+            if not overlapping:
+                suppressed["superseded"] += 1
+                continue
+            basis, confidence = "overlapping_intervals", 0.92
+        candidates.append(
+            {
+                "entity": entity,
+                "property": row["property"],
+                "facts": representatives,
+                "basis": basis,
+                "confidence": confidence,
+                "conflict_kind": conflict_kind_for(basis, representatives),
+            }
+        )
+    return candidates, suppressed
+
+
 def find_fact_contradictions(
     db: Session, instance: KBInstance
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
@@ -4639,7 +7228,130 @@ def find_fact_contradictions(
       disagreeing with itself, not two sources disagreeing;
     * values every one of which carries a different date, which is change over
       time and is already recorded by marking the older fact stale.
+
+    When normalised ``kb_facts`` rows exist they are queried in SQL; a database
+    whose entities still only carry the JSON history (a test fixture, or a
+    database before the backfill) falls back to reading that history.
     """
+    from app.models.sql.kb import KBFact
+
+    try:
+        has_rows = (
+            db.query(KBFact.id)
+            .filter(KBFact.instance_id == instance.id)
+            .first()
+            is not None
+        )
+    except Exception:
+        has_rows = False
+    if has_rows:
+        return _find_fact_contradictions_sql(db, instance)
+    return _find_fact_contradictions_from_json(db, instance)
+
+
+# Cardinality from the subject's point of view: many-to-one and one-to-one mean
+# each subject points at one object; one-to-many and many-to-many do not.
+_SINGLE_VALUED_CARDINALITIES = {
+    "one-to-one", "many-to-one", "functional", "one", "1", "1:1", "n:1",
+}
+
+
+def find_relationship_contradictions(
+    db: Session, instance: KBInstance
+) -> List[Dict[str, Any]]:
+    """Subjects that hold more than one object for a single-valued relation.
+
+    The ontology declares each object property with ``from``/``to`` and a
+    ``cardinality``. A ``many-to-many`` relation may legitimately have several
+    objects; a one-to-one/one-to-many/functional relation with two distinct
+    objects on the same subject is a disagreement between sources. Only
+    predicates the ontology marks single-valued are checked, and only with
+    edges backed by at least two distinct source documents (the same rule as
+    property facts: one document disagreeing with itself is an extraction
+    defect, not a source contradiction).
+    """
+    document = ontology_document(db, instance.id)
+    single_valued = {
+        str(rel.get("name"))
+        for rel in document.get("relationships") or []
+        if isinstance(rel, dict)
+        and rel.get("name")
+        and str(rel.get("cardinality") or "").strip().lower()
+        in _SINGLE_VALUED_CARDINALITIES
+        and not rel.get("symmetric")
+    }
+    if not single_valued:
+        return []
+    rows = (
+        db.query(KBRelationship)
+        .filter(
+            KBRelationship.instance_id == instance.id,
+            KBRelationship.predicate.in_(sorted(single_valued)),
+            KBRelationship.status != "rejected",
+        )
+        .all()
+    )
+    by_subject: Dict[Tuple[str, str], List[KBRelationship]] = {}
+    for row in rows:
+        by_subject.setdefault((row.subject_id, row.predicate), []).append(row)
+
+    candidates: List[Dict[str, Any]] = []
+    for (subject_id, predicate), edges in by_subject.items():
+        objects = {edge.object_id for edge in edges}
+        if len(objects) < 2:
+            continue
+        documents: set = set()
+        for edge in edges:
+            for doc_id in (edge.provenance or {}).get("documents") or []:
+                documents.add(doc_id)
+        if len(documents) < 2:
+            continue
+        subject = db.get(KBEntity, subject_id)
+        if subject is None or subject.status == "rejected":
+            continue
+        facts: List[Dict[str, Any]] = []
+        for edge in edges:
+            target = db.get(KBEntity, edge.object_id)
+            if target is None:
+                continue
+            provenance = edge.provenance or {}
+            doc_ids = [doc_id for doc_id in (provenance.get("documents") or []) if doc_id]
+            facts.append(
+                {
+                    "value": target.name,
+                    "object_id": target.id,
+                    "object_type": target.entity_type,
+                    "datatype": "entity",
+                    "date": None,
+                    "source_document_id": doc_ids[0] if doc_ids else None,
+                    "source_title": None,
+                    "source_url": None,
+                    "confidence": edge.confidence,
+                    "stale": False,
+                    "orphaned": False,
+                }
+            )
+        if len({fact["value"] for fact in facts}) < 2:
+            continue
+        candidates.append(
+            {
+                "entity": subject,
+                "property": predicate,
+                "facts": facts,
+                "basis": "single_valued_relation",
+                "confidence": 0.85,
+                "kind": "relationship",
+                "cardinality": "single-valued",
+                "conflict_kind": "single_valued_conflict",
+            }
+        )
+    return candidates
+
+
+def _find_fact_contradictions_from_json(
+    db: Session, instance: KBInstance
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Fallback for entities with JSON property history and no ``kb_facts`` rows."""
     entities = (
         db.query(KBEntity)
         .filter(
@@ -4679,21 +7391,34 @@ def find_fact_contradictions(
                 suppressed["single_source"] += 1
                 continue
 
-            dated = [fact.get("date") for fact in facts if fact.get("date")]
-            if len(dated) == len(facts):
-                if len({str(value) for value in dated}) != 1:
-                    suppressed["superseded"] += 1
-                    continue
-                basis, confidence = "same_date", 0.95
-            else:
-                # At least one source does not say when its value holds. The
-                # disagreement is real; its interpretation is not certain, and
-                # the row says so.
-                basis, confidence = "undated", 0.7
-
             # One representative per value: the queue shows each statement, and
             # duplicates from repeated ingestion add nothing to the decision.
             representatives = [entries[0] for entries in grouped.values()]
+            has_intervals = any(
+                fact.get("valid_from") or fact.get("valid_until") for fact in facts
+            )
+            if has_intervals:
+                overlapping = any(
+                    _intervals_overlap(representatives[left], representatives[right])
+                    for left in range(len(representatives))
+                    for right in range(left + 1, len(representatives))
+                )
+                if not overlapping:
+                    suppressed["superseded"] += 1
+                    continue
+                basis, confidence = "overlapping_intervals", 0.92
+            else:
+                dated = [fact.get("date") for fact in facts if fact.get("date")]
+                if len(dated) == len(facts):
+                    if len({str(value) for value in dated}) != 1:
+                        suppressed["superseded"] += 1
+                        continue
+                    basis, confidence = "same_date", 0.95
+                else:
+                    # At least one source does not say when its value holds. The
+                    # disagreement is real; its interpretation is not certain, and
+                    # the row says so.
+                    basis, confidence = "undated", 0.7
             candidates.append(
                 {
                     "entity": entity,
@@ -4701,6 +7426,7 @@ def find_fact_contradictions(
                     "facts": representatives,
                     "basis": basis,
                     "confidence": confidence,
+                    "conflict_kind": conflict_kind_for(basis, representatives),
                 }
             )
 
@@ -5023,6 +7749,7 @@ def describe_suggestion(
                         KBRelationship.subject_id == entity.id,
                         KBRelationship.object_id == entity.id,
                     ),
+                    KBRelationship.status != "rejected",
                 )
                 .count()
             )
@@ -5204,7 +7931,18 @@ def describe_suggestion(
             else "undated"
         )
         subject = entity.name if entity else "the same entity"
-        if basis == "same_date":
+        conflict_kind = payload.get("conflict_kind") or conflict_kind_for(basis, facts)
+        if basis == "overlapping_intervals":
+            trigger = (
+                f"Two sources state different values for '{payload.get('property')}' on "
+                f"'{subject}' for overlapping validity periods."
+            )
+            confidence_basis = (
+                "0.95: the conflict is observed inside an overlapping validity period. "
+                "Confidence is in the detection, not in either value."
+            )
+            same_date_check = "overlapping validity periods"
+        elif basis == "same_date":
             trigger = (
                 f"Two sources state different values for '{payload.get('property')}' on "
                 f"'{subject}' for the same date."
@@ -5225,7 +7963,7 @@ def describe_suggestion(
                 "0.95 a same-date disagreement earns."
             )
             same_date_check = "unknown — no source states a date"
-        if basis != "same_date":
+        if basis not in {"same_date", "overlapping_intervals"}:
             caveats.append(
                 "A property can legitimately hold several values. If both statements are "
                 "true at once (a list of partners, several sector codes), dismiss this "
@@ -5238,6 +7976,7 @@ def describe_suggestion(
         )
         reversible = True
         checks = [
+            {"label": "Conflict kind", "value": conflict_kind, "detail": "Stable conflict taxonomy code for filtering and grouping."},
             {"label": "Conflicting values", "value": str(len(facts)), "detail": "Each with its own source and date."},
             {"label": "Property", "value": str(payload.get("property") or "—"), "detail": "The field the disagreement is about."},
             {"label": "Same fact date", "value": same_date_check, "detail": "Different dates are a change over time, not a contradiction."},
@@ -5541,6 +8280,9 @@ def generate_suggestions(
     # that were never raised at ingest time.
     db.flush()
     contradiction_candidates, contradiction_suppressed = find_fact_contradictions(db, instance)
+    relationship_candidates = find_relationship_contradictions(db, instance)
+    if relationship_candidates:
+        contradiction_candidates = list(contradiction_candidates) + list(relationship_candidates)
     contradictions_created = 0
     for candidate in contradiction_candidates:
         if contradictions_created >= CONTRADICTION_SCAN_CAP:
@@ -5557,6 +8299,7 @@ def generate_suggestions(
             candidate["facts"],
             basis=candidate["basis"],
             confidence=candidate["confidence"],
+            conflict_kind=candidate.get("conflict_kind"),
         )
         db.add(suggestion)
         contradictions_created += 1
@@ -5695,6 +8438,7 @@ def resolve_suggestion(
     decision: str,
     reason: Optional[str] = None,
     actor: str = ACTOR_DEFAULT,
+    chosen_value: Optional[Any] = None,
 ) -> Dict[str, Any]:
     suggestion = db.get(KBSuggestion, suggestion_id)
     if suggestion is None or suggestion.instance_id != instance.id:
@@ -5706,7 +8450,10 @@ def resolve_suggestion(
         suggestion.status = "dismissed"
         suggestion.resolution_reason = reason or "Dismissed by curator"
     elif decision == "accept":
-        _apply_suggestion(db, instance, suggestion, actor=actor, auto=False)
+        _apply_suggestion(
+            db, instance, suggestion, actor=actor, auto=False,
+            chosen_value=chosen_value, reason=reason,
+        )
     elif decision == "revert":
         return revert_suggestion(db, instance, suggestion_id, actor=actor, reason=reason)
     else:
@@ -5774,8 +8521,445 @@ def auto_accept(db: Session, instance: KBInstance, *, actor: str = "auto-accept"
     return {"threshold": threshold, "accepted": accepted}
 
 
+_FACT_ARBITRATION_KEYS = (
+    "arbitrated",
+    "arbitration",
+    "arbitration_suggestion_id",
+    "arbitrated_at",
+    "arbitrated_by",
+    "arbitration_reason",
+)
+
+
+def _fact_arbitration_key(fact: Dict[str, Any]) -> Tuple[str, str, str]:
+    return (
+        str(fact.get("value")),
+        str(fact.get("source_document_id") or ""),
+        str(fact.get("date") or ""),
+    )
+
+
+def _clear_fact_arbitration(fact: Dict[str, Any]) -> None:
+    for key in _FACT_ARBITRATION_KEYS:
+        fact.pop(key, None)
+
+
+def _snapshot_property_arbitration(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    snapshot: List[Dict[str, Any]] = []
+    for index, fact in enumerate(history):
+        if not isinstance(fact, dict):
+            continue
+        snapshot.append(
+            {
+                "index": index,
+                "key": list(_fact_arbitration_key(fact)),
+                "fields": {
+                    key: fact[key] for key in _FACT_ARBITRATION_KEYS if key in fact
+                },
+            }
+        )
+    return snapshot
+
+
+def _restore_property_arbitration(
+    history: List[Dict[str, Any]],
+    snapshot: List[Dict[str, Any]],
+    suggestion_id: str,
+) -> None:
+    """Undo this suggestion's arbitration on a property history.
+
+    Restores the exact prior arbitration fields where a snapshot exists; a fact
+    that did not exist when the decision was made (or an older suggestion with
+    no snapshot) is cleared only if it carries this suggestion's id.
+    """
+    by_index = {
+        int(entry.get("index")): entry
+        for entry in snapshot or []
+        if isinstance(entry, dict) and entry.get("index") is not None
+    }
+    by_key: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    for entry in snapshot or []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("key"), list):
+            continue
+        key = tuple(str(part) for part in entry["key"])
+        if len(key) == 3:
+            by_key[key] = entry
+    for index, fact in enumerate(history):
+        if not isinstance(fact, dict):
+            continue
+        entry = by_index.get(index)
+        if entry is not None and tuple(entry.get("key") or []) != _fact_arbitration_key(fact):
+            entry = None
+        if entry is None:
+            entry = by_key.get(_fact_arbitration_key(fact))
+        if entry is not None:
+            _clear_fact_arbitration(fact)
+            fact.update(entry.get("fields") or {})
+        elif fact.get("arbitration_suggestion_id") == suggestion_id:
+            _clear_fact_arbitration(fact)
+
+
+def _apply_relationship_arbitration(
+    db: Session,
+    instance: KBInstance,
+    suggestion: KBSuggestion,
+    payload: Dict[str, Any],
+    *,
+    chosen: Any,
+    actor: str,
+    reason: Optional[str],
+    basis: str,
+) -> None:
+    """Record a curator's choice between conflicting single-valued edges.
+
+    The winning edge is marked ``confirmed`` and the losing edge(s) ``rejected``
+    in the graph itself, with the decision (suggestion id, actor, reason, time)
+    in each edge's provenance. Rejected edges stay in the table as auditable
+    history and are ignored by contradiction scans and evidence readers until a
+    revert restores the snapshot.
+    """
+    entity = db.get(KBEntity, payload.get("entity_id"))
+    if entity is None:
+        raise ValueError("The entity for this contradiction no longer exists")
+    predicate = str(payload.get("property") or "")
+    if not predicate:
+        raise ValueError("Contradiction payload names no relationship")
+
+    facts = [fact for fact in (payload.get("facts") or []) if isinstance(fact, dict)]
+    chosen_fact = next(
+        (
+            fact
+            for fact in facts
+            if str(fact.get("value")) == str(chosen)
+            or (fact.get("object_id") and str(fact.get("object_id")) == str(chosen))
+        ),
+        None,
+    )
+    if chosen_fact is None:
+        raise ValueError("Chosen value does not match any recorded relationship")
+    chosen_object_id = chosen_fact.get("object_id")
+    if not chosen_object_id:
+        # Older payloads may carry only the target name; resolve it.
+        name = str(chosen_fact.get("value") or chosen)
+        query = db.query(KBEntity).filter(
+            KBEntity.instance_id == instance.id, KBEntity.name == name
+        )
+        if chosen_fact.get("object_type"):
+            query = query.filter(KBEntity.entity_type == chosen_fact["object_type"])
+        target = query.first()
+        if target is None:
+            raise ValueError("The chosen relationship target no longer exists")
+        chosen_object_id = target.id
+    object_ids = {
+        str(fact.get("object_id"))
+        for fact in facts
+        if fact.get("object_id")
+    }
+    object_ids.add(str(chosen_object_id))
+
+    subject_edges = (
+        db.query(KBRelationship)
+        .filter(
+            KBRelationship.instance_id == instance.id,
+            KBRelationship.subject_id == entity.id,
+            KBRelationship.predicate == predicate,
+            KBRelationship.object_id.in_(sorted(object_ids)),
+        )
+        .all()
+    )
+    if not subject_edges:
+        raise ValueError("No matching relationships exist for this contradiction")
+
+    # Symmetric relations and declared inverse relations mirror the same fact in
+    # the reverse direction; they must follow the same decision or the graph
+    # would contradict itself.
+    ontology = ontology_document(db, instance.id)
+    relation_index = extraction_lib.relation_index(ontology)
+    relation = relation_index.get(predicate) or {}
+    inverse_names = set()
+    if relation.get("inverse_of"):
+        inverse_names.add(str(relation["inverse_of"]))
+    for name, other in relation_index.items():
+        if other.get("inverse_of") == predicate:
+            inverse_names.add(str(name))
+
+    decisions: List[Tuple[KBRelationship, bool]] = []
+    seen_edges: set = set()
+    for edge in subject_edges:
+        is_chosen = edge.object_id == chosen_object_id
+        if edge.id not in seen_edges:
+            seen_edges.add(edge.id)
+            decisions.append((edge, is_chosen))
+        if relation.get("symmetric") or inverse_names:
+            reciprocal_predicates = set(inverse_names)
+            if relation.get("symmetric"):
+                reciprocal_predicates.add(predicate)
+            reciprocals = (
+                db.query(KBRelationship)
+                .filter(
+                    KBRelationship.instance_id == instance.id,
+                    KBRelationship.subject_id == edge.object_id,
+                    KBRelationship.object_id == edge.subject_id,
+                    KBRelationship.predicate.in_(sorted(reciprocal_predicates)),
+                    KBRelationship.status != "rejected",
+                )
+                .all()
+            )
+            for reciprocal in reciprocals:
+                if reciprocal.id not in seen_edges:
+                    seen_edges.add(reciprocal.id)
+                    decisions.append((reciprocal, is_chosen))
+
+    now_iso = iso(now())
+    snapshot = [
+        {
+            "id": edge.id,
+            "status": edge.status,
+            "arbitration": (edge.provenance or {}).get("arbitration"),
+        }
+        for edge, _ in decisions
+    ]
+    for edge, is_chosen in decisions:
+        edge.status = "confirmed" if is_chosen else "rejected"
+        prov = dict(edge.provenance or {})
+        prov["arbitration"] = {
+            "suggestion_id": suggestion.id,
+            "decision": "chosen" if is_chosen else "rejected",
+            "arbitrated_at": now_iso,
+            "arbitrated_by": actor,
+            "reason": reason,
+        }
+        edge.provenance = prov
+
+    rejected_values = sorted(
+        {
+            str(fact.get("value"))
+            for fact in facts
+            if str(fact.get("value")) != str(chosen_fact.get("value"))
+        }
+    )
+    payload["chosen_value"] = chosen_fact.get("value", chosen)
+    payload["arbitration"] = {
+        "kind": "relationship",
+        "entity_id": entity.id,
+        "property": predicate,
+        "chosen_value": payload["chosen_value"],
+        "chosen_object_id": chosen_object_id,
+        "rejected_values": rejected_values,
+        "basis": basis,
+        "applied_at": now_iso,
+        "applied_by": actor,
+        "reason": reason,
+        "previous": snapshot,
+    }
+    suggestion.payload = payload
+    _audit(
+        db,
+        instance.id,
+        "contradiction_resolved",
+        actor=actor,
+        target_type="entity",
+        target_id=entity.id,
+        detail={
+            "suggestion_id": suggestion.id,
+            "kind": "relationship",
+            "property": predicate,
+            "chosen_value": payload["chosen_value"],
+            "rejected_values": rejected_values,
+            "basis": basis,
+        },
+    )
+
+
+def _apply_contradiction_decision(
+    db: Session,
+    instance: KBInstance,
+    suggestion: KBSuggestion,
+    *,
+    chosen: Any,
+    actor: str,
+    reason: Optional[str],
+) -> None:
+    """Record a contradiction curation in the graph and in the suggestion."""
+    payload = dict(suggestion.payload or {})
+    basis = str(payload.get("basis") or "undated")
+    if chosen is None:
+        raise ValueError(
+            "Choose which value to keep before accepting a contradiction"
+        )
+    if basis == "single_valued_relation":
+        _apply_relationship_arbitration(
+            db, instance, suggestion, payload,
+            chosen=chosen, actor=actor, reason=reason, basis=basis,
+        )
+        return
+
+    entity = db.get(KBEntity, payload.get("entity_id"))
+    if entity is None:
+        raise ValueError("The entity for this contradiction no longer exists")
+    prop_name = str(payload.get("property") or "")
+    if not prop_name:
+        raise ValueError("Contradiction payload names no property")
+    # Deep-copy the JSON value before mutating nested fact dicts: a shallow copy
+    # shares those dicts with SQLAlchemy's loaded value, so the column can appear
+    # unchanged and the UPDATE is skipped (the indexed kb_facts rows would move
+    # while the entity's own history stayed stale).
+    properties = copy.deepcopy(entity.properties or {})
+    history = list(properties.get(prop_name) or [])
+    matched_fact = next(
+        (
+            fact
+            for fact in history
+            if isinstance(fact, dict) and str(fact.get("value")) == str(chosen)
+        ),
+        None,
+    )
+    if matched_fact is None:
+        raise ValueError("Chosen value does not match any recorded fact")
+    chosen_value = matched_fact.get("value")
+
+    snapshot = _snapshot_property_arbitration(history)
+    now_iso = iso(now())
+    rejected_values: List[str] = []
+    for fact in history:
+        if not isinstance(fact, dict):
+            continue
+        is_chosen = str(fact.get("value")) == str(chosen)
+        fact["arbitrated"] = is_chosen
+        fact["arbitration"] = "chosen" if is_chosen else "rejected"
+        fact["arbitration_suggestion_id"] = suggestion.id
+        fact["arbitrated_at"] = now_iso
+        fact["arbitrated_by"] = actor
+        if reason:
+            fact["arbitration_reason"] = reason
+        else:
+            fact.pop("arbitration_reason", None)
+        if not is_chosen:
+            text = _fact_value_text(fact.get("value"))
+            if text and text not in rejected_values:
+                rejected_values.append(text)
+
+    properties[prop_name] = history
+    entity.properties = properties
+    db.flush()
+    facts_lib.sync_property_facts(db, entity, prop_name, history)
+    db.flush()
+
+    payload["chosen_value"] = chosen_value
+    payload["arbitration"] = {
+        "kind": "property",
+        "entity_id": entity.id,
+        "property": prop_name,
+        "chosen_value": chosen_value,
+        "rejected_values": sorted(rejected_values),
+        "basis": basis,
+        "applied_at": now_iso,
+        "applied_by": actor,
+        "reason": reason,
+        "previous": snapshot,
+    }
+    suggestion.payload = payload
+    _audit(
+        db,
+        instance.id,
+        "contradiction_resolved",
+        actor=actor,
+        target_type="entity",
+        target_id=entity.id,
+        detail={
+            "suggestion_id": suggestion.id,
+            "kind": "property",
+            "property": prop_name,
+            "chosen_value": chosen_value,
+            "rejected_values": sorted(rejected_values),
+            "basis": basis,
+            "reason": reason,
+        },
+    )
+
+
+def _revert_contradiction(
+    db: Session,
+    instance: KBInstance,
+    suggestion: KBSuggestion,
+    *,
+    actor: str,
+    reason: Optional[str],
+) -> None:
+    """Undo an applied contradiction arbitration in the graph."""
+    payload = dict(suggestion.payload or {})
+    arbitration = payload.get("arbitration") or {}
+    kind = arbitration.get("kind") or (
+        "relationship" if payload.get("basis") == "single_valued_relation" else "property"
+    )
+    if kind == "relationship":
+        previous = arbitration.get("previous") or []
+        restored = 0
+        for entry in previous:
+            if not isinstance(entry, dict) or not entry.get("id"):
+                continue
+            edge = db.get(KBRelationship, entry["id"])
+            if edge is None:
+                continue
+            edge.status = entry.get("status") or "proposed"
+            prov = dict(edge.provenance or {})
+            prior = entry.get("arbitration")
+            if prior is None:
+                prov.pop("arbitration", None)
+            else:
+                prov["arbitration"] = prior
+            edge.provenance = prov
+            restored += 1
+        _audit(
+            db,
+            instance.id,
+            "contradiction_reverted",
+            actor=actor,
+            target_type="entity",
+            target_id=payload.get("entity_id"),
+            detail={
+                "suggestion_id": suggestion.id,
+                "kind": "relationship",
+                "property": payload.get("property"),
+                "restored": restored,
+                "reason": reason,
+            },
+        )
+        return
+
+    entity = db.get(KBEntity, payload.get("entity_id"))
+    prop_name = str(payload.get("property") or "")
+    if entity is not None and prop_name:
+        properties = copy.deepcopy(entity.properties or {})
+        history = list(properties.get(prop_name) or [])
+        _restore_property_arbitration(
+            history, arbitration.get("previous") or [], suggestion.id
+        )
+        properties[prop_name] = history
+        entity.properties = properties
+        db.flush()
+        facts_lib.sync_property_facts(db, entity, prop_name, history)
+        db.flush()
+    _audit(
+        db,
+        instance.id,
+        "contradiction_reverted",
+        actor=actor,
+        target_type="entity",
+        target_id=payload.get("entity_id"),
+        detail={
+            "suggestion_id": suggestion.id,
+            "kind": "property",
+            "property": prop_name,
+            "reason": reason,
+        },
+    )
+
+
 def _apply_suggestion(
-    db: Session, instance: KBInstance, suggestion: KBSuggestion, *, actor: str, auto: bool
+    db: Session, instance: KBInstance, suggestion: KBSuggestion, *, actor: str, auto: bool,
+    chosen_value: Optional[Any] = None,
+    reason: Optional[str] = None,
 ) -> None:
     payload = dict(suggestion.payload or {})
     if suggestion.suggestion_type == "new_card":
@@ -5810,16 +8994,13 @@ def _apply_suggestion(
         suggestion.status = "applied"
     elif suggestion.suggestion_type == "contradiction":
         # Resolution is an explicit arbitration. Keep the evidence and record the
-        # chosen value without destroying the rejected one.
-        entity = db.get(KBEntity, payload.get("entity_id"))
-        chosen = payload.get("chosen_value")
-        if entity is not None and chosen is not None:
-            properties = dict(entity.properties or {})
-            history = list(properties.get(payload.get("property")) or [])
-            for fact in history:
-                fact["arbitrated"] = str(fact.get("value")) == str(chosen)
-            properties[payload.get("property")] = history
-            entity.properties = properties
+        # chosen value in the graph (and its indexed fact/edge rows) without
+        # destroying the rejected fact; the rejected side is marked rejected so
+        # readers ignore it while the decision stays auditable and reversible.
+        chosen = chosen_value if chosen_value is not None else payload.get("chosen_value")
+        _apply_contradiction_decision(
+            db, instance, suggestion, chosen=chosen, actor=actor, reason=reason
+        )
         suggestion.status = "applied"
     else:
         suggestion.status = "applied"
@@ -5859,6 +9040,8 @@ def revert_suggestion(
             )
     elif suggestion.suggestion_type == "entity_merge":
         _revert_entity_merge(db, instance, suggestion, actor=actor)
+    elif suggestion.suggestion_type == "contradiction":
+        _revert_contradiction(db, instance, suggestion, actor=actor, reason=reason)
     elif suggestion.suggestion_type == "ontology_refinement":
         previous_version = payload.get("previous_version")
         if previous_version:
@@ -5883,6 +9066,10 @@ def revert_suggestion(
                     )
                 )
                 instance.ontology_version = new_version
+                db.flush()
+                _materialize_ontology_terms(
+                    db, instance.id, new_version, (previous.document or {}) if previous else {}
+                )
 
     suggestion.status = "reverted"
     suggestion.resolved_at = now()
@@ -6320,6 +9507,9 @@ def _create_page(
         # created immediately in `evidence` mode and the UI summarises it right
         # after, one section per request, where progress can be shown.
         rendered = _render_section(db, instance, entity, section, narrative=False)
+        # A new card starts with no explicit section links; the render falls
+        # back to the keyword/neighbourhood heuristic until a curator binds it.
+        rendered = {**rendered, "links": []}
         sections[section["key"]] = rendered
         for source_id in rendered.get("source_document_ids") or []:
             if source_id not in source_documents:
@@ -6378,8 +9568,13 @@ def _update_page(
         if key in edited:
             conflicts.append(key)
             continue
+        # A section's explicit graph links survive a card update: the curator's
+        # binding to nodes and properties is not re-derived from the template.
+        stored_links = list((sections.get(key) or {}).get("links") or [])
+        definition = {**section, "links": stored_links}
         # Same reasoning as card creation: an update runs inside a review action.
-        rendered = _render_section(db, instance, entity, section, narrative=False)
+        rendered = _render_section(db, instance, entity, definition, narrative=False)
+        rendered = {**rendered, "links": stored_links}
         sections[key] = rendered
         for source_id in rendered.get("source_document_ids") or []:
             if source_id not in sources:
@@ -6449,6 +9644,144 @@ def _section_allowed_types(section_tokens: set) -> set:
     return allowed
 
 
+def _finish_facts_render(
+    name: str,
+    section: Dict[str, Any],
+    lines: List[str],
+    source_documents: List[str],
+    stale_facts: List[str],
+) -> Dict[str, Any]:
+    if not lines:
+        content = (
+            f"No indexed evidence yet for “{name}”. This is recorded as a coverage gap: "
+            "add a reference document that speaks to this section, or refine the ontology "
+            "so the extractor can map the facts."
+        )
+    else:
+        content = (
+            f"Generated from {len(lines)} indexed fact(s). Every line cites the source "
+            "document it came from; unverified assertions are deliberately omitted.\n\n"
+            + "\n".join(lines)
+        )
+
+    return {
+        "name": name,
+        "content": content,
+        "word_limit": section.get("word_limit") or 0,
+        "source_document_ids": source_documents,
+        "stale_facts": sorted(set(stale_facts)),
+        "generated": True,
+        "mode": "evidence",
+        "citations": [],
+        "citation_map": {
+            "markers": [], "resolved": [], "dangling": [], "documents": [],
+            "evidence_items": 0,
+        },
+    }
+
+
+def _linked_fact_lines(
+    db: Session, instance: KBInstance, links: List[Dict[str, Any]]
+) -> Tuple[List[str], List[str], List[str]]:
+    """Deterministic facts from explicit section links, in the same line style.
+
+    A section whose links are set is rendered from exactly those nodes and
+    properties — no keyword guessing, no neighbourhood walk. That is what makes
+    a link a real curation decision: the section says what the curator told it
+    to say. A property link reads only that property; a node link reads every
+    property of the node plus its direct graph edges.
+    """
+    lines: List[str] = []
+    source_documents: List[str] = []
+    stale_facts: List[str] = []
+    seen_lines: set = set()
+
+    def add_line(line: str) -> None:
+        if line in seen_lines:
+            return
+        seen_lines.add(line)
+        lines.append(line)
+
+    def add_source(doc_id: Optional[str]) -> None:
+        if doc_id and doc_id not in source_documents:
+            source_documents.append(doc_id)
+
+    for link in links:
+        entity = db.get(KBEntity, link.get("entity_id"))
+        if entity is None or entity.instance_id != instance.id:
+            continue
+        prop = link.get("property")
+        is_primary = entity.id == link.get("_primary_entity_id")
+        prefix = "" if is_primary else f"{entity.name} · "
+
+        if prop:
+            history = (entity.properties or {}).get(prop) or []
+            entries = history if isinstance(history, list) else [history]
+            for fact in entries:
+                if not isinstance(fact, dict) or _fact_rejected(fact):
+                    continue
+                date = fact.get("date") or "undated"
+                title = fact.get("source_title") or "source document"
+                stale = " **(stale — superseded by a newer dated fact)**" if fact.get("stale") else ""
+                if fact.get("orphaned"):
+                    stale += " **(orphaned — source left the registry)**"
+                add_line(
+                    f"- **{prefix}{prop}**: {fact.get('value')} ({date}; {title}){stale}"
+                )
+                add_source(fact.get("source_document_id"))
+                if fact.get("stale"):
+                    stale_facts.append(f"{entity.name}.{prop}")
+            continue
+
+        # A node link: every recorded property and every direct edge.
+        for prop_name, history in (entity.properties or {}).items():
+            entries = history if isinstance(history, list) else [history]
+            for fact in entries:
+                if not isinstance(fact, dict) or _fact_rejected(fact):
+                    continue
+                date = fact.get("date") or "undated"
+                title = fact.get("source_title") or "source document"
+                stale = " **(stale — superseded by a newer dated fact)**" if fact.get("stale") else ""
+                if fact.get("orphaned"):
+                    stale += " **(orphaned — source left the registry)**"
+                add_line(f"- **{prefix}{prop_name}**: {fact.get('value')} ({date}; {title}){stale}")
+                add_source(fact.get("source_document_id"))
+                if fact.get("stale"):
+                    stale_facts.append(f"{entity.name}.{prop_name}")
+
+        relationships = (
+            db.query(KBRelationship)
+            .filter(
+                KBRelationship.instance_id == instance.id,
+                or_(
+                    KBRelationship.subject_id == entity.id,
+                    KBRelationship.object_id == entity.id,
+                ),
+                KBRelationship.status != "rejected",
+            )
+            .limit(40)
+            .all()
+        )
+        for rel in relationships:
+            outgoing = rel.subject_id == entity.id
+            other = db.get(
+                KBEntity, rel.object_id if outgoing else rel.subject_id
+            )
+            if other is None:
+                continue
+            direction = "→" if outgoing else "←"
+            add_line(
+                f"- **{entity.name}** {direction} **{rel.predicate}** "
+                f"{other.entity_type}: **{other.name}**"
+            )
+            for doc_id in (rel.provenance or {}).get("documents") or []:
+                add_source(doc_id)
+        for doc_id in _docs_for_entity(db, instance.id, entity):
+            add_source(doc_id)
+
+    return lines, source_documents, stale_facts
+
+
 def _render_section_facts(
     db: Session, instance: KBInstance, entity: KBEntity, section: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -6458,12 +9791,33 @@ def _render_section_facts(
     unreadable: one line per graph edge and property. It stays because a card
     must still exist when the reasoning server is down, but it is now labelled
     ``mode = "evidence"`` so it is never mistaken for a summary.
+
+    A section with explicit ``links`` is rendered from those links only — the
+    keyword and neighbourhood heuristics below are the fallback for a section
+    that has not been bound to graph nodes yet.
     """
     name = section.get("name") or "Section"
     keyword = _normalise(name)
     lines: List[str] = []
     source_documents: List[str] = []
     stale_facts: List[str] = []
+
+    links = [
+        link
+        for link in (section.get("links") or [])
+        if isinstance(link, dict) and link.get("entity_id")
+    ]
+    if links:
+        resolved_links = [{**link, "_primary_entity_id": entity.id} for link in links]
+        link_lines, link_sources, link_stale = _linked_fact_lines(
+            db, instance, resolved_links
+        )
+        lines.extend(link_lines)
+        source_documents.extend(link_sources)
+        stale_facts.extend(link_stale)
+        return _finish_facts_render(
+            name, section, lines, source_documents, stale_facts
+        )
 
     section_tokens = set(re.findall(r"[a-z]+", keyword))
     include_all_properties = bool(
@@ -6478,6 +9832,8 @@ def _render_section_facts(
         if not include_all_properties and not (section_tokens & prop_tokens):
             continue
         for fact in history if isinstance(history, list) else []:
+            if _fact_rejected(fact):
+                continue
             value = fact.get("value")
             date = fact.get("date") or "undated"
             title = fact.get("source_title") or "source document"
@@ -6533,6 +9889,7 @@ def _render_section_facts(
                         KBRelationship.subject_id == node_id,
                         KBRelationship.object_id == node_id,
                     ),
+                    KBRelationship.status != "rejected",
                 )
                 .limit(40)
                 .all()
@@ -6570,7 +9927,11 @@ def _render_section_facts(
             .all()
         )
         for settlement in settlements:
-            history = (settlement.properties or {}).get("populationFigure") or []
+            history = [
+                fact
+                for fact in ((settlement.properties or {}).get("populationFigure") or [])
+                if isinstance(fact, dict) and not _fact_rejected(fact)
+            ]
             if history:
                 latest = sorted(history, key=lambda f: f.get("date") or "")[-1]
                 lines.append(
@@ -6578,33 +9939,7 @@ def _render_section_facts(
                     f"({latest.get('date')}; {latest.get('source_title')})"
                 )
 
-    if not lines:
-        content = (
-            f"No indexed evidence yet for “{name}”. This is recorded as a coverage gap: "
-            "add a reference document that speaks to this section, or refine the ontology "
-            "so the extractor can map the facts."
-        )
-    else:
-        content = (
-            f"Generated from {len(lines)} indexed fact(s). Every line cites the source "
-            "document it came from; unverified assertions are deliberately omitted.\n\n"
-            + "\n".join(lines)
-        )
-
-    return {
-        "name": name,
-        "content": content,
-        "word_limit": section.get("word_limit") or 0,
-        "source_document_ids": source_documents,
-        "stale_facts": sorted(set(stale_facts)),
-        "generated": True,
-        "mode": "evidence",
-        "citations": [],
-        "citation_map": {
-            "markers": [], "resolved": [], "dangling": [], "documents": [],
-            "evidence_items": 0,
-        },
-    }
+    return _finish_facts_render(name, section, lines, source_documents, stale_facts)
 
 
 def _render_section(
@@ -6654,6 +9989,222 @@ def list_pages(db: Session, instance_id: str, *, search: Optional[str] = None) -
     return [row.as_dict() for row in rows]
 
 
+def _entity_property_names(db: Session, entity: KBEntity) -> List[str]:
+    """Property names a node can be linked by: declared on its type + recorded."""
+    ontology = ontology_document(db, entity.instance_id)
+    declared = set(_type_properties(ontology, entity.entity_type).keys())
+    recorded = set((entity.properties or {}).keys())
+    return sorted(declared | recorded)
+
+
+def _graph_node_brief(db: Session, entity: KBEntity) -> Dict[str, Any]:
+    return {
+        "id": entity.id,
+        "name": entity.name,
+        "entity_type": entity.entity_type,
+        "status": entity.status,
+        "properties": _entity_property_names(db, entity),
+    }
+
+
+def _resolve_section_links(
+    db: Session, links: Any
+) -> List[Dict[str, Any]]:
+    """Stored section links with display names; a vanished node stays visible."""
+    out: List[Dict[str, Any]] = []
+    for raw in links or []:
+        if not isinstance(raw, dict) or not raw.get("entity_id"):
+            continue
+        entity = db.get(KBEntity, raw["entity_id"])
+        out.append(
+            {
+                "entity_id": raw["entity_id"],
+                "property": raw.get("property") or None,
+                "entity_name": entity.name if entity else None,
+                "entity_type": entity.entity_type if entity else None,
+                "exists": entity is not None,
+            }
+        )
+    return out
+
+
+def page_graph_nodes(
+    db: Session, instance_id: str, page_id: str
+) -> Dict[str, Any]:
+    """The graph nodes a card is built on: its primary node and linked ones."""
+    row = db.get(KBWikiPage, page_id)
+    if row is None or row.instance_id != instance_id:
+        raise KeyError("Page not found")
+    primary = db.get(KBEntity, row.entity_id) if row.entity_id else None
+    nodes: List[Dict[str, Any]] = []
+    if primary is not None:
+        nodes.append({**_graph_node_brief(db, primary), "role": "primary"})
+    for entity_id in row.linked_entity_ids or []:
+        if entity_id == row.entity_id:
+            continue
+        entity = db.get(KBEntity, entity_id)
+        if entity is not None and entity.instance_id == instance_id:
+            nodes.append({**_graph_node_brief(db, entity), "role": "linked"})
+    return {
+        "page_id": row.id,
+        "primary": {
+            "id": primary.id,
+            "name": primary.name,
+            "entity_type": primary.entity_type,
+        }
+        if primary is not None
+        else None,
+        "nodes": nodes,
+    }
+
+
+def set_page_graph_nodes(
+    db: Session,
+    instance: KBInstance,
+    page_id: str,
+    entity_ids: Sequence[str],
+    *,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Set the additional graph nodes a card is built on.
+
+    The primary node (``page.entity_id``) is kept and cannot be replaced here:
+    it anchors the card's identity. ``entity_ids`` are the *additional* nodes.
+    """
+    row = db.get(KBWikiPage, page_id)
+    if row is None or row.instance_id != instance.id:
+        raise KeyError("Page not found")
+
+    resolved: List[KBEntity] = []
+    for entity_id in entity_ids or []:
+        if not entity_id or entity_id == row.entity_id:
+            continue
+        entity = db.get(KBEntity, entity_id)
+        if entity is None or entity.instance_id != instance.id:
+            raise ValueError(f"Graph node {entity_id} not found in this knowledge base")
+        if entity not in resolved:
+            resolved.append(entity)
+
+    row.linked_entity_ids = [entity.id for entity in resolved]
+    row.version = (row.version or 1) + 1
+    _audit(
+        db,
+        instance.id,
+        "card_graph_nodes_updated",
+        actor=actor,
+        target_type="page",
+        target_id=row.id,
+        detail={"linked": [entity.name for entity in resolved]},
+    )
+    _snapshot_page(
+        db,
+        row,
+        change_type="graph_nodes_updated",
+        actor=actor,
+        summary="Card graph nodes: "
+        + (", ".join(entity.name for entity in resolved) if resolved else "primary node only")
+        + ".",
+    )
+    db.commit()
+    db.refresh(row)
+    return get_page(db, instance.id, row.id)
+
+
+def set_section_links(
+    db: Session,
+    instance: KBInstance,
+    page_id: str,
+    section_key: str,
+    links: Sequence[Dict[str, Any]],
+    *,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Bind one section to graph nodes and properties.
+
+    Each link is ``{"entity_id": ..., "property": optional}``. A property name
+    must be declared for that node's type in the ontology or recorded on the
+    node itself; an unknown name is refused rather than stored as a dead link.
+    Linking a node that is not yet part of the card adds it to the card's linked
+    nodes, so the card and its sections stay consistent.
+    """
+    row = db.get(KBWikiPage, page_id)
+    if row is None or row.instance_id != instance.id:
+        raise KeyError("Page not found")
+    sections = dict(row.sections or {})
+    if section_key not in sections:
+        raise KeyError("Section not found")
+    section = dict(sections[section_key])
+
+    normalised: List[Dict[str, Any]] = []
+    seen: set = set()
+    added_nodes: List[str] = []
+    linked_ids = list(row.linked_entity_ids or [])
+    for raw in links or []:
+        if not isinstance(raw, dict):
+            continue
+        entity_id = str(raw.get("entity_id") or "").strip()
+        if not entity_id:
+            continue
+        entity = db.get(KBEntity, entity_id)
+        if entity is None or entity.instance_id != instance.id:
+            raise ValueError(
+                f"Graph node {entity_id} not found in this knowledge base"
+            )
+        prop = str(raw.get("property") or "").strip() or None
+        if prop is None and raw.get("property") is None:
+            prop = None
+        if prop is not None:
+            available = _entity_property_names(db, entity)
+            if prop not in available:
+                raise ValueError(
+                    f"Property {prop!r} is not declared on {entity.entity_type} "
+                    f"({entity.name}). Known: {', '.join(available[:24]) or 'none'}"
+                )
+        key = (entity.id, prop)
+        if key in seen:
+            continue
+        seen.add(key)
+        normalised.append({"entity_id": entity.id, "property": prop})
+        if entity.id != row.entity_id and entity.id not in linked_ids:
+            linked_ids.append(entity.id)
+            added_nodes.append(entity.name)
+
+    section["links"] = normalised
+    sections[section_key] = section
+    row.sections = sections
+    row.linked_entity_ids = linked_ids
+    row.version = (row.version or 1) + 1
+    _audit(
+        db,
+        instance.id,
+        "card_section_links_updated",
+        actor=actor,
+        target_type="page",
+        target_id=row.id,
+        detail={"section": section_key, "links": normalised, "added_nodes": added_nodes},
+    )
+    _snapshot_page(
+        db,
+        row,
+        change_type="section_links_updated",
+        actor=actor,
+        summary=f"Graph links for “{section.get('name') or section_key}”: "
+        + (
+            ", ".join(
+                (db.get(KBEntity, link["entity_id"]).name + (f".{link['property']}" if link.get("property") else ""))
+                for link in normalised
+                if db.get(KBEntity, link["entity_id"]) is not None
+            )
+            or "none"
+        )
+        + ".",
+        changed_sections=[section_key],
+    )
+    db.commit()
+    db.refresh(row)
+    return get_page(db, instance.id, row.id)
+
+
 def get_page(db: Session, instance_id: str, page_id: str) -> Dict[str, Any]:
     row = db.get(KBWikiPage, page_id)
     if row is None or row.instance_id != instance_id:
@@ -6670,6 +10221,19 @@ def get_page(db: Session, instance_id: str, page_id: str) -> Dict[str, Any]:
                 "status": doc.status,
             }
     data["sources"] = list(entities.values())
+    # The nodes this card is built on, and each section's resolved links — the
+    # editor renders and edits them without a second round-trip.
+    node_info = page_graph_nodes(db, instance_id, page_id)
+    data["graph_nodes"] = node_info["nodes"]
+    data["primary_node"] = node_info["primary"]
+    data["sections"] = {
+        key: (
+            {**section, "links": _resolve_section_links(db, section.get("links"))}
+            if isinstance(section, dict)
+            else section
+        )
+        for key, section in (row.sections or {}).items()
+    }
     return data
 
 
@@ -6727,6 +10291,7 @@ def list_page_sections(db: Session, instance_id: str, page_id: str) -> Dict[str,
                 "edited": key in edited,
                 "citations": section.get("citations") or [],
                 "citation_count": len(section.get("citations") or []),
+                "links": _resolve_section_links(db, section.get("links")),
                 "updated_at": section.get("updated_at"),
             }
         )
@@ -6795,12 +10360,27 @@ def regenerate_section(
         (s for s in (template.sections if template else []) if s.get("key") == section_key),
         {"key": section_key, "name": sections[section_key].get("name") or section_key},
     )
-
+    # Links belong to the card's section, not to the template: carry the
+    # stored links into the render definition and the sibling definitions, so
+    # a section bound to graph nodes is regenerated from exactly those links.
+    stored_links = list(sections[section_key].get("links") or [])
+    definition = {**definition, "links": stored_links}
     siblings = list(template.sections or []) if template else [definition]
+    siblings = [
+        {
+            **sibling,
+            "links": list(
+                (sections.get(sibling.get("key")) or {}).get("links") or []
+            ),
+        }
+        for sibling in siblings
+    ]
+
     rendered = _render_section(db, instance, entity, definition, siblings=siblings, actor=actor)
     rendered = _maybe_verify_citations(
         db, instance, rendered, page_id=row.id, verify=verify, actor=actor
     )
+    rendered = {**rendered, "links": stored_links}
     previous = sections[section_key]
     sections[section_key] = rendered
     row.sections = sections
@@ -6841,7 +10421,11 @@ def regenerate_section(
     )
     db.commit()
     db.refresh(row)
-    return {"page": row.as_dict(), "section": rendered, "version": row.version}
+    return {
+        "page": get_page(db, instance.id, row.id),
+        "section": rendered,
+        "version": row.version,
+    }
 
 
 def _maybe_verify_citations(
@@ -7596,6 +11180,7 @@ def list_entity_records(
                     KBRelationship.subject_id.in_(ids),
                     KBRelationship.object_id.in_(ids),
                 ),
+                KBRelationship.status != "rejected",
             )
             .all()
         )
@@ -7754,15 +11339,25 @@ def graph_view(
     entities = (
         query.order_by(KBEntity.entity_type, KBEntity.name).limit(limit).all()
     )
-    ids = {e.id for e in entities}
-    relationships = [
-        r.as_dict()
-        for r in db.query(KBRelationship)
-        .filter(KBRelationship.instance_id == instance_id)
-        .limit(limit * 3)
-        .all()
-        if r.subject_id in ids and r.object_id in ids
-    ]
+    ids = [e.id for e in entities]
+    relationships = []
+    if ids:
+        # Filter by the visible entities in SQL, not after a LIMIT over every
+        # edge: the old order truncated to the first 3*limit edges of the
+        # whole graph and could return no edge at all for the entities shown.
+        relationships = [
+            r.as_dict()
+            for r in db.query(KBRelationship)
+            .filter(
+                KBRelationship.instance_id == instance_id,
+                KBRelationship.subject_id.in_(ids),
+                KBRelationship.object_id.in_(ids),
+                KBRelationship.status != "rejected",
+            )
+            .order_by(KBRelationship.subject_id, KBRelationship.predicate)
+            .limit(limit * 3)
+            .all()
+        ]
     return {
         "entities": [e.as_dict() for e in entities],
         "relationships": relationships,

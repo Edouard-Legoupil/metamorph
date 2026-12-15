@@ -27,6 +27,7 @@ from app.services.kb import design_assistant, job_tasks, jobs, observe as observ
 from app.services.kb import ontology as ontology_lib
 from app.services.kb import (
     corrections,
+    extraction as extraction_lib,
     uploads,
     discovery_jobs,
     eval_seed,
@@ -92,10 +93,24 @@ class InstanceCreate(BaseModel):
     name: str = Field(..., min_length=1)
     description: Optional[str] = None
     seed_demo: bool = False
-    # Starting vocabulary: "core" (default, general purpose) or "unhcr".
-    # An unknown value falls back to "core" rather than failing the create.
+    # Starting vocabulary: "core" (default), "unhcr", or "empty" (a blank
+    # knowledge base with no ontology and no templates). An unknown value falls
+    # back to "core" rather than failing the create.
     ontology_preset: Optional[str] = Field(
-        default=None, description="core | unhcr — the starting ontology"
+        default=None, description="core | unhcr | empty — the starting ontology"
+    )
+    # A curator's own Turtle ontology (.ttl text). Validated before the instance
+    # is provisioned; an invalid file is refused with the errors it has.
+    ontology_ttl: Optional[str] = Field(
+        default=None, description="Turtle (.ttl) ontology to start the instance with"
+    )
+    # For an uploaded ontology: whether to generate one default card template per
+    # card-worthy type. Defaults to false — a template makes the type card-able,
+    # but generating up to two dozen generic templates from someone's ontology is
+    # an explicit choice.
+    generate_templates: Optional[bool] = Field(
+        default=None,
+        description="For an uploaded ontology: generate default card templates (default false)",
     )
 
 
@@ -111,13 +126,54 @@ class OntologySave(BaseModel):
     change_summary: Optional[str] = None
 
 
+class OntologyTTLValidate(BaseModel):
+    """Turtle text to validate. The file is read by the client and sent as text,
+    so the same endpoint serves a file-picker upload and a pasted document."""
+
+    ttl: str
+    filename: Optional[str] = None
+
+
+class OntologyTTLImport(BaseModel):
+    ttl: str
+    filename: Optional[str] = None
+    change_summary: Optional[str] = None
+    # Same rule as at creation: importing an ontology does not silently generate
+    # card templates unless asked.
+    generate_templates: bool = False
+
+
 class TemplateCreate(BaseModel):
     entity_type: str
     name: str
     card_code: Optional[str] = None
     description: Optional[str] = None
     sections: List[Dict[str, Any]] = []
+    eligibility: Optional[Dict[str, Any]] = None
     is_default: bool = False
+
+
+class TemplateImportRequest(BaseModel):
+    """A card definition file (.yaml) to validate or import.
+
+    ``dry_run`` returns the parsed templates with their compliance report without
+    writing anything; the UI shows that preview before the curator confirms.
+    """
+
+    yaml: str = Field(..., max_length=1_000_000)
+    filename: Optional[str] = Field(default=None, max_length=255)
+    dry_run: bool = False
+
+
+class TemplateDraftRequest(BaseModel):
+    """Ask the model to propose a card template for an entity type."""
+
+    entity_type: str
+    brief: Optional[str] = Field(default=None, max_length=2000)
+    # A revision: the draft currently on screen plus the curator's feedback.
+    previous: Optional[Dict[str, Any]] = None
+    feedback: Optional[str] = Field(default=None, max_length=2000)
+    model: Optional[str] = None
 
 
 class TemplateUpdate(BaseModel):
@@ -194,6 +250,31 @@ class RecrawlRequest(BaseModel):
     content_text: str
 
 
+class DocumentExtractionParams(BaseModel):
+    params: Dict[str, Any] = Field(default_factory=dict)
+
+
+class DocumentExtractionRun(BaseModel):
+    # Sparse per-document overrides to save before extracting (null/empty clears).
+    params: Optional[Dict[str, Any]] = None
+    reindex: bool = True
+
+
+class DocumentProcessRequest(BaseModel):
+    """Body of the background re-ingest / re-extract job."""
+
+    params: Optional[Dict[str, Any]] = None
+    save_params: bool = False
+    reindex: bool = True
+
+
+class RejectedRestoreRequest(BaseModel):
+    """Which stored rejection(s) to restore (positions in the rejected list)."""
+
+    index: Optional[int] = Field(default=None, ge=0)
+    indices: Optional[List[int]] = None
+
+
 class SuggestionResolve(BaseModel):
     reason: Optional[str] = None
     chosen_value: Optional[Any] = None
@@ -222,6 +303,21 @@ class RegenerateRequest(BaseModel):
 # ----------------------------------------------------------------------
 # Instances (control database)
 # ----------------------------------------------------------------------
+@router.get("/extraction/params")
+def extraction_params(
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """The extraction parameters a document can override, with current defaults.
+
+    Defaults come from the deployment settings; a document's overrides are
+    stored on that document and reported in its detail.
+    """
+    return {
+        "params": extraction_lib.param_specs(),
+        "defaults": extraction_lib.default_params(),
+    }
+
+
 @router.get("/instances")
 def list_instances(
     include_archived: bool = True,
@@ -241,6 +337,8 @@ def create_instance(
         payload.description,
         seed_demo=payload.seed_demo,
         ontology_preset=payload.ontology_preset,
+        ontology_ttl=payload.ontology_ttl,
+        generate_templates=payload.generate_templates,
         actor=api_key,
     )
     with instance_session(instance.id) as (local, db):
@@ -543,6 +641,23 @@ def get_ontology(
         }
 
 
+@router.get("/instances/{instance_id}/ontology/export.ttl")
+def export_ontology_ttl(
+    instance_id: str,
+    principal=Depends(require_permission(authz_module.INSTANCE_READ, "{instance_id}")),
+):
+    """Download this knowledge base's current ontology as a Turtle (.ttl) file."""
+    from fastapi import Response
+
+    with instance_session(instance_id) as (local, db):
+        payload = _call(service.export_ontology_ttl, db, local)
+    return Response(
+        content=payload["content"],
+        media_type="text/turtle; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{payload["filename"]}"'},
+    )
+
+
 @router.put("/instances/{instance_id}/ontology")
 def save_ontology(
     instance_id: str,
@@ -634,6 +749,45 @@ def apply_ontology_preset(
             db,
             local,
             preset=payload.preset if payload else None,
+            actor=api_key,
+        )
+        return {
+            **result,
+            "ontology": service.latest_ontology(db, local.id).as_dict(),
+            "population": service.ontology_population(db, local.id),
+        }
+
+
+@router.post("/ontology/validate")
+def validate_ontology_ttl(
+    payload: OntologyTTLValidate,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Validate a Turtle (.ttl) ontology before it is uploaded or used.
+
+    Returns a report rather than failing with a 400 for invalid content: the
+    point is to tell the curator what is wrong with their file, with all the
+    errors and warnings, not to reject the request silently.
+    """
+    report = ontology_lib.validate_ttl(payload.ttl, filename=payload.filename)
+    return {key: value for key, value in report.items() if key != "document"}
+
+
+@router.post("/instances/{instance_id}/ontology/import-ttl")
+def import_ontology_ttl(
+    instance_id: str,
+    payload: OntologyTTLImport,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    with instance_session(instance_id) as (local, db):
+        result = _call(
+            service.import_ontology_ttl,
+            db,
+            local,
+            payload.ttl,
+            filename=payload.filename,
+            change_summary=payload.change_summary,
+            generate_templates=payload.generate_templates,
             actor=api_key,
         )
         return {
@@ -748,6 +902,139 @@ def update_template(
             "changed": changed,
             "cards_marked_stale": stale,
         }
+
+
+@router.post("/instances/{instance_id}/templates/draft")
+def draft_template(
+    instance_id: str,
+    payload: TemplateDraftRequest,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Ask the model to propose a card template for one entity type.
+
+    The draft comes back with the model's reasoning and a compliance report, so
+    the curator can edit it before creating anything. Nothing is saved here.
+    """
+    from sqlalchemy import func
+
+    from app.models.sql.kb import KBEntity
+
+    with instance_session(instance_id) as (local, db):
+        ontology = service.ontology_document(db, local.id)
+        if not ontology.get("entity_types"):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "This knowledge base has no ontology yet. Add types or import a "
+                    "Turtle ontology before drafting card templates."
+                ),
+            )
+        base_query = db.query(KBEntity).filter(
+            KBEntity.instance_id == local.id,
+            KBEntity.entity_type == payload.entity_type,
+            KBEntity.status.notin_(("rejected", "mentioned")),
+        )
+        count = db.query(func.count(KBEntity.id)).filter(
+            KBEntity.instance_id == local.id,
+            KBEntity.entity_type == payload.entity_type,
+            KBEntity.status.notin_(("rejected", "mentioned")),
+        ).scalar() or 0
+        samples = [
+            row[0]
+            for row in base_query.with_entities(KBEntity.name)
+            .order_by(KBEntity.name)
+            .limit(8)
+            .all()
+        ]
+        if count:
+            corpus_context = (
+                f"{count} {payload.entity_type} entities are extracted in this knowledge base, "
+                "e.g. "
+                + ", ".join(f'"{name}"' for name in samples)
+                + "."
+            )
+        else:
+            corpus_context = (
+                f"No {payload.entity_type} entities have been extracted yet "
+                "(the corpus has not been ingested or this type has not appeared)."
+            )
+        return _call(
+            design_assistant.draft_template,
+            payload.entity_type,
+            ontology,
+            brief=payload.brief,
+            corpus_context=corpus_context,
+            existing_templates=service.list_templates(db, local.id),
+            previous=payload.previous,
+            feedback=payload.feedback,
+            model=payload.model,
+            instance_id=local.id,
+            actor=str(api_key),
+        )
+
+
+@router.get("/instances/{instance_id}/templates/export.yaml")
+def export_templates_yaml(
+    instance_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Any:
+    """Download every card template of this knowledge base as one YAML file."""
+    from fastapi import Response
+
+    with instance_session(instance_id) as (local, db):
+        payload = service.export_template_definition(db, local)
+    return Response(
+        content=payload["content"],
+        media_type="application/yaml; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{payload["filename"]}"'
+        },
+    )
+
+
+@router.get("/instances/{instance_id}/templates/{template_id}/export.yaml")
+def export_template_yaml(
+    instance_id: str,
+    template_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Any:
+    """Download one card template definition as a YAML (.yaml) file."""
+    from fastapi import Response
+
+    with instance_session(instance_id) as (local, db):
+        payload = _call(
+            service.export_template_definition, db, local, template_id=template_id
+        )
+    return Response(
+        content=payload["content"],
+        media_type="application/yaml; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{payload["filename"]}"'
+        },
+    )
+
+
+@router.post("/instances/{instance_id}/templates/import")
+def import_templates_yaml(
+    instance_id: str,
+    payload: TemplateImportRequest,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Validate (``dry_run``) and import card template definitions from YAML.
+
+    Dry-run reports parse errors, compliance errors/warnings and a preview of
+    each template. A real import is all-or-nothing and creates the templates.
+    """
+    with instance_session(instance_id) as (local, db):
+        return _call(
+            service.import_template_definition,
+            db,
+            local,
+            payload.yaml,
+            filename=payload.filename,
+            dry_run=payload.dry_run,
+            actor=api_key,
+        )
 
 
 @router.post("/instances/{instance_id}/templates/validate")
@@ -1343,6 +1630,98 @@ def edit_document_content(
         )
 
 
+def _start_document_process(
+    instance_id: str,
+    document_id: str,
+    action: str,
+    payload: Optional[DocumentProcessRequest],
+    api_key: str,
+) -> Dict[str, Any]:
+    """Queue a re-ingest/re-extract job and return the job id to poll."""
+    with instance_session(instance_id) as (local, db):
+        _document_row(db, local.id, document_id)
+        local_id = local.id
+        job = jobs.create(
+            db,
+            local_id,
+            kind=jobs.KIND_DOCUMENT,
+            stage="queued",
+            detail={"document_id": document_id, "action": action},
+            actor=api_key,
+        )
+        job_id = job.id
+    dispatch = jobs.submit(
+        local_id,
+        job_id,
+        job_tasks.TASK_DOCUMENT_PROCESS,
+        {
+            "document_id": document_id,
+            "action": action,
+            "params": payload.params if payload else None,
+            "save_params": bool(payload.save_params) if payload else False,
+            "reindex": bool(payload.reindex) if payload else True,
+            "actor": api_key,
+        },
+    )
+    return {
+        "job_id": job_id,
+        "status": "queued",
+        "dispatch": dispatch,
+        "poll": f"/instances/{instance_id}/jobs/{job_id}",
+    }
+
+
+@router.post("/instances/{instance_id}/documents/{document_id}/reingest")
+def reingest_document_job(
+    instance_id: str,
+    document_id: str,
+    payload: Optional[DocumentProcessRequest] = None,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Re-ingest, re-extract and re-index one document as a watched job.
+
+    Chunking, embedding, extraction and graph indexing take long enough that a
+    synchronous request looks frozen. The returned job id is polled by the
+    progress modal; its final detail carries the curation advice.
+    """
+    return _start_document_process(instance_id, document_id, "ingest", payload, api_key)
+
+
+@router.post("/instances/{instance_id}/documents/{document_id}/reextract")
+def reextract_document_job(
+    instance_id: str,
+    document_id: str,
+    payload: Optional[DocumentProcessRequest] = None,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Re-extract one document from its stored text and re-index it, as a job."""
+    return _start_document_process(instance_id, document_id, "extract", payload, api_key)
+
+
+@router.get("/instances/{instance_id}/documents/{document_id}/ingestion-advice")
+def document_ingestion_advice(
+    instance_id: str,
+    document_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """The current ingestion report for one document: checks, recommendations
+    and what to look at after a run."""
+    with instance_session(instance_id) as (local, db):
+        doc = _document_row(db, local.id, document_id)
+        detail = service.document_extraction_detail(doc, doc.crawl_metadata or {})
+        from app.services.kb import ingestion_advice
+
+        return {
+            "document_id": doc.id,
+            "advice": ingestion_advice.build_document_advice(
+                doc,
+                detail,
+                param_specs=extraction_lib.param_specs(),
+                ontology=service.ontology_document(db, local.id),
+            ),
+        }
+
+
 @router.post("/instances/{instance_id}/documents/{document_id}/ingest")
 def ingest_document(
     instance_id: str,
@@ -1356,25 +1735,42 @@ def ingest_document(
         )
 
 
-@router.post("/instances/{instance_id}/documents/{document_id}/extract")
-def extract_document(
+@router.post("/instances/{instance_id}/documents/{document_id}/rejected/restore")
+def restore_rejected_candidate(
     instance_id: str,
     document_id: str,
-    force: bool = Query(False, description="Re-extract a document already marked extracted"),
+    payload: RejectedRestoreRequest,
     api_key: str = Depends(get_api_key),
 ) -> Dict[str, Any]:
-    """(Re)derive graph facts from a document's text.
+    """Undo one extraction rejection: write the candidate into the graph.
 
-    Ingestion extracts automatically. This endpoint exists for the two cases
-    where the derived facts must be rebuilt without re-ingesting: the ontology
-    changed, or an earlier extraction failed and has been fixed.
+    The decision is recorded as an override on the document so a later
+    re-extraction or re-ingestion keeps the candidate instead of rejecting it
+    again.
     """
     with instance_session(instance_id) as (local, db):
         doc = _document_row(db, local.id, document_id)
-        result = service.extract_document_record(
-            db, local, doc, actor=api_key, force=force
+        if payload.indices is not None:
+            return _call(
+                service.restore_rejected_candidates,
+                db,
+                local,
+                doc,
+                payload.indices,
+                actor=api_key,
+            )
+        if payload.index is None:
+            raise HTTPException(
+                status_code=400, detail="Give `index` or `indices` to choose what to restore"
+            )
+        return _call(
+            service.restore_rejected_candidate,
+            db,
+            local,
+            doc,
+            payload.index,
+            actor=api_key,
         )
-        return result
 
 
 @router.get("/instances/{instance_id}/documents/{document_id}/extraction")
@@ -1383,10 +1779,16 @@ def document_extraction(
     document_id: str,
     api_key: str = Depends(get_api_key),
 ) -> Dict[str, Any]:
-    """The stored extraction result for a document (state, method, stats, facts)."""
+    """The stored extraction record for a document.
+
+    Includes the effective parameters and overrides, coverage (with per-chunk
+    yield), the kept facts (triples, properties, entities), what was rejected
+    and why, the graph registration summary and the extraction history.
+    """
     with instance_session(instance_id) as (local, db):
         doc = _document_row(db, local.id, document_id)
         metadata = doc.crawl_metadata or {}
+        detail = service.document_extraction_detail(doc, metadata)
         return {
             "document_id": doc.id,
             "state": doc.extraction_state,
@@ -1394,7 +1796,67 @@ def document_extraction(
             "error": doc.extraction_error,
             "extraction": metadata.get("extraction"),
             "indexed": bool(metadata.get("indexed")),
+            **detail,
         }
+
+
+@router.put("/instances/{instance_id}/documents/{document_id}/extraction-params")
+def update_document_extraction_params(
+    instance_id: str,
+    document_id: str,
+    payload: DocumentExtractionParams,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Save per-document extraction overrides (send an empty object to clear)."""
+    with instance_session(instance_id) as (local, db):
+        doc = _document_row(db, local.id, document_id)
+        return _call(
+            service.set_document_extraction_params,
+            db,
+            local,
+            doc,
+            payload.params,
+            actor=api_key,
+        )
+
+
+@router.post("/instances/{instance_id}/documents/{document_id}/extract")
+def extract_document(
+    instance_id: str,
+    document_id: str,
+    force: bool = Query(False, description="Re-extract a document already marked extracted"),
+    payload: Optional[DocumentExtractionRun] = None,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """(Re)derive graph facts from a document's text and re-index it.
+
+    An optional JSON body may carry per-document ``params`` (saved on the
+    document before extracting) and ``reindex`` (default true, so the new facts
+    are written to the graph). The response includes the extraction record.
+    """
+    with instance_session(instance_id) as (local, db):
+        doc = _document_row(db, local.id, document_id)
+        if payload is not None:
+            result = _call(
+                service.reextract_document,
+                db,
+                local,
+                doc,
+                actor=api_key,
+                params=payload.params,
+                save_params=payload.params is not None,
+                reindex=payload.reindex,
+            )
+        else:
+            result = service.extract_document_record(
+                db, local, doc, actor=api_key, force=force
+            )
+            if doc.status == "ingested":
+                result["indexing"] = service.index_document(db, local, doc, actor=api_key)
+        result["effective_extraction"] = service.document_extraction_detail(
+            doc, doc.crawl_metadata or {}
+        )
+        return result
 
 
 @router.get("/instances/{instance_id}/documents/{document_id}/versions")
@@ -2131,14 +2593,6 @@ def accept_suggestion(
     api_key: str = Depends(get_api_key),
 ) -> Dict[str, Any]:
     with instance_session(instance_id) as (local, db):
-        if payload.chosen_value is not None:
-            suggestion = db.get(service.KBSuggestion, suggestion_id)
-            if suggestion is not None and suggestion.instance_id == local.id:
-                suggestion.payload = {
-                    **(suggestion.payload or {}),
-                    "chosen_value": payload.chosen_value,
-                }
-                db.commit()
         row = _call(
             service.resolve_suggestion,
             db,
@@ -2147,6 +2601,7 @@ def accept_suggestion(
             decision="accept",
             reason=payload.reason,
             actor=api_key,
+            chosen_value=payload.chosen_value,
         )
         return {"suggestion": row}
 
@@ -2279,6 +2734,76 @@ class SectionReplace(BaseModel):
     """
 
     content: str = Field(min_length=0, max_length=200_000)
+
+
+class SectionLink(BaseModel):
+    """One graph link for a section: a node, optionally narrowed to one property."""
+
+    entity_id: str = Field(min_length=1, max_length=64)
+    property: Optional[str] = Field(default=None, max_length=120)
+
+
+class SectionLinksUpdate(BaseModel):
+    links: List[SectionLink] = []
+
+
+class PageGraphNodesUpdate(BaseModel):
+    """Additional graph nodes a card is built on (primary node is kept separately)."""
+
+    entity_ids: List[str] = []
+
+
+@router.get("/instances/{instance_id}/pages/{page_id}/graph-nodes")
+def get_page_graph_nodes(
+    instance_id: str,
+    page_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """The graph nodes a card is built on: primary node plus linked nodes."""
+    with instance_session(instance_id) as (local, db):
+        return _call(service.page_graph_nodes, db, local.id, page_id)
+
+
+@router.put("/instances/{instance_id}/pages/{page_id}/graph-nodes")
+def set_page_graph_nodes(
+    instance_id: str,
+    page_id: str,
+    payload: PageGraphNodesUpdate,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Set the additional graph nodes a card is built on."""
+    with instance_session(instance_id) as (local, db):
+        page = _call(
+            service.set_page_graph_nodes,
+            db,
+            local,
+            page_id,
+            [link for link in payload.entity_ids],
+            actor=api_key,
+        )
+        return {"page": page}
+
+
+@router.put("/instances/{instance_id}/pages/{page_id}/sections/{section_key}/links")
+def set_section_links(
+    instance_id: str,
+    page_id: str,
+    section_key: str,
+    payload: SectionLinksUpdate,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Bind a section to graph nodes and properties."""
+    with instance_session(instance_id) as (local, db):
+        page = _call(
+            service.set_section_links,
+            db,
+            local,
+            page_id,
+            section_key,
+            [link.model_dump() for link in payload.links],
+            actor=api_key,
+        )
+        return {"page": page}
 
 
 @router.put("/instances/{instance_id}/pages/{page_id}/sections/{section_key}")

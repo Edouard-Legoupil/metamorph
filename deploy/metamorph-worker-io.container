@@ -26,7 +26,6 @@ Network=host
 EnvironmentFile=/home/edouard/parcimonie/metamorph/.env
 Volume=/home/edouard/parcimonie/metamorph/originals:/app/originals:Z
 Volume=/home/edouard/parcimonie/metamorph/uploads:/app/uploads:Z
-Volume=/home/edouard/parcimonie/metamorph/registry:/app/registry:ro,Z
 Volume=/home/edouard/parcimonie/metamorph/instances:/app/instances:Z
 # The staging directory an upload was written to. The API and this worker must
 # mount the same host path at the same container path, or the job cannot find its

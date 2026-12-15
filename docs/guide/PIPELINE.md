@@ -3,9 +3,11 @@
 From a URL or an upload to a card a person signs off. Each stage names what it
 reads, what it writes, and the check that can stop it.
 
-The whole pipeline is deterministic by default (`KB_EXTRACTION_MODE=rules`). A
-model endpoint improves two stages — extraction and card prose — and is required
-by neither.
+Extraction defaults to `KB_EXTRACTION_MODE=auto`: deterministic rules run first,
+and the model is consulted only when the rules produced no fact, because prose
+documents yield no triples from rules alone. A model endpoint improves two
+stages — extraction and card prose. `KB_EXTRACTION_MODE=rules` runs without a
+model at all.
 
 ---
 
@@ -110,6 +112,75 @@ ceiling then dropped 97% of it without a word. XML now converts record by record
   budgets, and the group heading repeats the record label so a chunk taken from the
   middle of a long record still says which record it belongs to;
 - truncation stops at a record boundary and names how many records were kept.
+
+The converted outline is then read against the **selected ontology**, not
+against a hard-coded schema. The generic outline reader
+(`services/kb/xml_outline.py`) matches record roots, child elements and
+attributes to ontology classes, relationships and datatype properties. An
+ontology term can declare its XML location with the optional `:xmlBinding`
+annotation (`sector/@code`, `activity-date[type=1,2]/@iso-date`,
+`:IndicatorObservation :xmlBinding "baseline || target || actual || period"`);
+without one, normalized name matching is used. So uploading the UNHCR IATI
+export into an instance carrying the UNHCR ontology produces
+`IATIActivity`/`IATITransaction`/`Budget`/`Document`/`Indicator` facts, and the
+same reader works for another ontology and another XML schema. An IATI
+indicator record yields its `Indicator` node (full definition title, measure,
+ascending, aggregation status, reference code/vocabulary/URI), its
+`IndicatorObservation` records (baseline, target, actual with observation type,
+value and reporting period), their `DisaggregationDimension` nodes, and the
+edges to both the indicator and the activity. Indicator definitions have a
+type-specific validation rule that accepts their statement-length names; the
+other types keep the generic name guards.
+
+**Identity keys give stable nodes and cross-document merges.** An ontology class
+may declare `owl:hasKey` (or `:keys "a, b"`) on one or more of its properties.
+During indexing, the document's property facts provide the key values before
+entities are resolved: an entity whose complete key matches an existing node is
+merged into it even when the document uses a different title (the alternate name
+is recorded as an alias), and a new entity receives a deterministic id derived
+from its type and key values. Incomplete keys fall back to name/alias matching.
+This is what lets the same IATI activity, organisation or country reported by
+two documents resolve to one node rather than two look-alikes.
+
+**Validity intervals separate change over time from contradiction.** A property
+fact may carry `valid_from` / `valid_until` (extracted when the text states a
+reporting period or validity window, otherwise null). Two facts for the same
+entity/property and different values conflict only when their validity windows
+overlap (`basis=overlapping_intervals`, conflict kind `temporal_inconsistency`);
+disjoint windows are supersession, so the earlier fact is marked stale instead.
+Same-date and undated comparisons keep working as before when no interval is
+present.
+
+**Model chunks are cached by prompt.** Each model extraction call is cached in
+`kb_llm_cache` under a SHA-256 of the model name and the full prompt (chunk
+text, ontology vocabulary, budgets, evidence instructions). Re-extracting after
+raising `llm_max_chunks` or the time budget reuses the chunks already read; an
+ontology change or a different model changes the prompt and misses the cache.
+`KB_LLM_CHUNK_CACHE` (default `on`) disables it deployment-wide.
+
+**Ontology constraints are enforced at the extraction/index boundary.** See the
+ontology guide for `owl:disjointWith`, irreflexive/asymmetric relationships,
+allowed values and patterns, and required properties surfaced in the ingestion
+report.
+
+**Model facts need a quote found in the chunk.** The extraction prompt asks the
+model for a short verbatim quote supporting every entity, triple and property.
+The deterministic verifier (`services/kb/evidence_verifier.py`) checks that
+quote against the chunk text: exact match after whitespace collapse, then a
+fuzzy match after Unicode NFKC, case-folding and punctuation normalisation. A
+relation's quote must name both ends (or both ends must sit within a short
+window around the quote). A fact whose quote is not found is **held**: it is not
+written to the graph and appears under *Rejected candidates* with code
+`evidence_not_found` (or `evidence_relation_ends_missing`), carrying its
+candidate payload so a curator can inspect or restore it. Accepted facts keep
+`evidence` (the quote), `evidence_status` (`verified`, `verified_fuzzy`,
+`missing`, `unchecked`), `evidence_method`, `chunk_index` and `origin`; property
+facts project this to `kb_facts` (`evidence_text`, `evidence_status`,
+`evidence_method`, `evidence_chunk`), and relationships record it in
+`provenance.evidence` / `provenance.evidence_spans`. The policy is
+`KB_EXTRACTION_EVIDENCE_POLICY` (or the per-document `evidence_policy`):
+`verify` (default: check supplied quotes, keep missing ones flagged), `require`
+(also hold facts without a quote), `off`.
 
 A ceiling of 12 M characters per document applies to structured data
 (`KB_DISCOVERY_MAX_STRUCTURED_CHARS`, and `XML_MAX_CHARS` in the converter), sized

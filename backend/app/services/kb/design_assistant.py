@@ -25,7 +25,9 @@ Nothing here edits anything. The output is advice a person accepts or ignores.
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from typing import Any, Dict, List, Optional, Sequence
 
 from app.services.kb import llm
@@ -407,3 +409,427 @@ def review(
             for severity in ("error", "warning", "suggestion")
         },
     }
+
+
+# ----------------------------------------------------------------------
+# Guided template drafting
+# ----------------------------------------------------------------------
+# Creating a card template from scratch asks a curator to invent section names,
+# word limits, instructions and field mappings all at once. A model is good at
+# that first pass — and bad at being trusted with it. So the draft comes back
+# complete with its own reasoning for the curator to read, and is checked by the
+# same compliance rules that gate a saved template before it is shown.
+
+_KIND_TEMPLATE_DRAFT = "template_draft"
+
+_DRAFT_PROMPT = """You are designing a knowledge-card template for ONE entity type in a knowledge base.
+
+A card is a curated wiki page about one instance of that type (a specific country,
+organisation, project...). Each section is one question a reader actually asks,
+backed by fields the ontology extracts. You are proposing the template; a curator
+will review, edit and save it.
+
+Return JSON only, exactly in this shape:
+{"thinking": "plain-language reasoning, 3-6 sentences",
+ "name": "e.g. Donor Intelligence Card",
+ "description": "one or two sentences: what this card answers and who reads it",
+ "sections": [
+   {"key": "lowercase-with-dashes", "name": "Section name",
+    "word_limit": 350,
+    "instructions": "specific guidance for writing this section",
+    "fields": ["ontologyFieldName"],
+    "graph_sources": ["entity properties"],
+    "curation_note": "what a human must verify",
+    "live": false}
+ ],
+ "eligibility": {"min_documents": 2, "required_any_properties": [],
+                 "required_any_relationships": []}}
+
+Rules:
+- 2 to 6 sections. Each section must answer a different question; do not overlap.
+- instructions: 30 to 120 words of SPECIFIC guidance — what to include, what to
+  exclude, what to cite. "Summarise the entity" is too vague; say what a good
+  section contains and what would be padding.
+- fields: use ONLY names from the PROPERTIES and RELATIONSHIPS listed for the
+  type below. Prefer exact field names over prose. Use an empty list when no
+  listed field fits that section. Never invent a field name.
+- word_limit: a number between 150 and 600.
+- key: lowercase letters, digits and dashes; unique across sections.
+- curation_note: one sentence about what a human must check before approving.
+- live: true only for a factual, low-judgement field shown without re-approval.
+- eligibility: optional gate; required_any_properties/relationships must be real
+  names from the lists below. Leave lists empty unless the contract is clear.
+- thinking: explain in plain language the structure you chose — the questions
+  the card answers, why these sections and not others, which fields drive each
+  section, and what you deliberately left out. This is shown to the curator as
+  your reasoning, so be honest about uncertainty.
+
+Follow the curator's brief above everything except the field-name rule.
+Do not restate the input."""
+
+_DRAFT_REVISION = """REVISE the previous draft according to the curator's feedback.
+Return the full template JSON (not a diff), and update `thinking` to say what
+changed and why.
+
+PREVIOUS DRAFT:
+{previous}
+
+CURATOR FEEDBACK:
+{feedback}"""
+
+_DRAFT_WORD_MIN = 80
+_DRAFT_WORD_MAX = 800
+_DRAFT_MAX_SECTIONS = 10
+_ELIGIBILITY_KEYS = {
+    "required_any_properties",
+    "required_any_relationships",
+    "required_concepts",
+    "min_documents",
+}
+
+
+def _slug_key(value: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (value or "").lower()).strip("-")
+    return slug or "section"
+
+
+def _type_definition(ontology: Dict[str, Any], entity_type: str) -> Dict[str, Any]:
+    for entity in ontology.get("entity_types") or []:
+        if entity.get("name") == entity_type:
+            return entity
+    raise ValueError(f"Entity type {entity_type!r} is not in this ontology")
+
+
+def _allowed_fields(ontology: Dict[str, Any], entity_type: str) -> Dict[str, set]:
+    """Names a section may put in ``fields`` for this type, split by kind.
+
+    Compliance accepts the type's own properties plus any declared relationship;
+    a draft that names anything else is filtered out before the compliance check
+    so the model cannot smuggle an invented field into a template.
+    """
+    definition = _type_definition(ontology, entity_type)
+    properties = {p.get("name") for p in definition.get("properties") or [] if p.get("name")}
+    relationships = {
+        r.get("name")
+        for r in ontology.get("relationships") or []
+        if r.get("name") and (r.get("from") == entity_type or r.get("to") == entity_type)
+    }
+    return {"properties": properties, "relationships": relationships}
+
+
+def _type_dossier(ontology: Dict[str, Any], entity_type: str) -> str:
+    definition = _type_definition(ontology, entity_type)
+    lines = [f"ENTITY TYPE: {entity_type} — {definition.get('label') or entity_type}"]
+    if definition.get("description"):
+        lines.append(f"DESCRIPTION: {definition['description']}")
+
+    parents: List[str] = []
+    by_name = {t.get("name"): t for t in ontology.get("entity_types") or []}
+    current = definition.get("parent")
+    guard = 0
+    while current and current in by_name and guard < 10:
+        parents.append(current)
+        current = by_name[current].get("parent")
+        guard += 1
+    if parents:
+        lines.append("INHERITS FROM: " + " -> ".join(parents))
+
+    lines.append("\nPROPERTIES (exact names usable in fields):")
+    for prop in definition.get("properties") or []:
+        desc = (prop.get("description") or "").strip()
+        lines.append(
+            f"- {prop.get('name')} ({prop.get('datatype') or 'string'}, "
+            f"label {prop.get('label') or prop.get('name')})"
+            + (f": {desc}" if desc else "")
+        )
+    if not definition.get("properties"):
+        lines.append("- none declared")
+
+    lines.append("\nRELATIONSHIPS:")
+    for rel in definition.get("relationships") or []:
+        if rel.get("inherited"):
+            continue
+        desc = (rel.get("description") or "").strip()
+        lines.append(
+            f"- {rel.get('name')} -> {rel.get('target') or 'unknown'}"
+            + (f": {desc}" if desc else "")
+        )
+    incoming = [
+        r
+        for r in ontology.get("relationships") or []
+        if r.get("to") == entity_type and r.get("from") != entity_type
+    ]
+    for rel in incoming:
+        lines.append(f"- (incoming) {rel.get('name')} <- {rel.get('from')}")
+    if not definition.get("relationships") and not incoming:
+        lines.append("- none declared")
+
+    globals_ = [p.get("name") for p in ontology.get("global_properties") or [] if p.get("name")]
+    if globals_:
+        lines.append("\nGLOBAL PROPERTIES (available on every type): " + ", ".join(globals_))
+
+    schemes = ontology.get("concept_schemes") or []
+    if schemes:
+        lines.append("\nCONCEPT SCHEMES:")
+        for scheme in schemes:
+            concepts = [c.get("label") or c.get("name") for c in scheme.get("concepts") or []]
+            lines.append(
+                f"- {scheme.get('name')}: " + ", ".join(str(c) for c in concepts[:24])
+            )
+
+    other_types = sorted(
+        t.get("name") for t in ontology.get("entity_types") or [] if t.get("name") != entity_type
+    )
+    if other_types:
+        lines.append("\nOTHER DECLARED TYPES: " + ", ".join(other_types[:60]))
+    return "\n".join(lines)[:12000]
+
+
+def _normalise_draft(
+    parsed: Dict[str, Any], ontology: Dict[str, Any], entity_type: str
+) -> tuple[Optional[Dict[str, Any]], List[str]]:
+    """Turn a model reply into a compliant-shaped template, noting what changed."""
+    notes: List[str] = []
+    allowed = _allowed_fields(ontology, entity_type)
+    allowed_all = allowed["properties"] | allowed["relationships"]
+
+    definition = _type_definition(ontology, entity_type)
+    raw_sections = parsed.get("sections")
+    if not isinstance(raw_sections, list) or not raw_sections:
+        return None, ["The model returned no sections."]
+
+    sections: List[Dict[str, Any]] = []
+    seen_keys: set = set()
+    dropped_fields: set = set()
+    for index, raw in enumerate(raw_sections[:_DRAFT_MAX_SECTIONS]):
+        if not isinstance(raw, dict):
+            continue
+        name = str(raw.get("name") or "").strip()
+        if not name:
+            key_hint = str(raw.get("key") or "").strip()
+            name = key_hint.replace("-", " ").title() if key_hint else f"Section {index + 1}"
+        key = _slug_key(str(raw.get("key") or "") or name)
+        base_key = key
+        suffix = 2
+        while key in seen_keys:
+            key = f"{base_key}-{suffix}"
+            suffix += 1
+        seen_keys.add(key)
+
+        try:
+            limit = int(raw.get("word_limit") or 0)
+        except (TypeError, ValueError):
+            limit = 0
+        if limit <= 0:
+            limit = 400
+        clamped = max(_DRAFT_WORD_MIN, min(_DRAFT_WORD_MAX, limit))
+        if clamped != limit:
+            notes.append(f"Section “{name}”: word limit {limit} adjusted to {clamped}.")
+        limit = clamped
+
+        fields_in = raw.get("fields") or []
+        fields: List[str] = []
+        if isinstance(fields_in, list):
+            for field in fields_in:
+                name_field = field.get("name") if isinstance(field, dict) else field
+                name_field = str(name_field or "").strip()
+                if not name_field:
+                    continue
+                if name_field in allowed_all:
+                    if name_field not in fields:
+                        fields.append(name_field)
+                else:
+                    dropped_fields.add(name_field)
+
+        sources_in = raw.get("graph_sources") or []
+        if isinstance(sources_in, str):
+            sources_in = [sources_in]
+        graph_sources = [str(s).strip() for s in sources_in if str(s).strip()][:6]
+
+        sections.append(
+            {
+                "key": key,
+                "name": name[:120],
+                "word_limit": limit,
+                "instructions": str(raw.get("instructions") or "").strip()[:1500],
+                "fields": fields,
+                "graph_sources": graph_sources,
+                "curation_note": str(raw.get("curation_note") or "").strip()[:400],
+                "live": bool(raw.get("live")),
+            }
+        )
+
+    if len(raw_sections) > _DRAFT_MAX_SECTIONS:
+        notes.append(
+            f"Kept the first {_DRAFT_MAX_SECTIONS} of {len(raw_sections)} sections."
+        )
+    if dropped_fields:
+        notes.append(
+            "Removed field(s) the ontology does not declare on this type: "
+            + ", ".join(sorted(dropped_fields)[:8])
+            + ("…" if len(dropped_fields) > 8 else "")
+        )
+    if not sections:
+        return None, notes + ["No usable sections in the model reply."]
+
+    eligibility_in = parsed.get("eligibility") if isinstance(parsed.get("eligibility"), dict) else {}
+    eligibility: Dict[str, Any] = {}
+    dropped_eligibility: List[str] = []
+    for key in ("required_any_properties", "required_any_relationships"):
+        raw_values = eligibility_in.get(key) or []
+        if isinstance(raw_values, str):
+            raw_values = [raw_values]
+        valid_pool = allowed["properties"] if key == "required_any_properties" else allowed["relationships"]
+        kept = []
+        for value in raw_values:
+            text = str(value or "").strip()
+            if not text:
+                continue
+            if text in valid_pool and text not in kept:
+                kept.append(text)
+            else:
+                dropped_eligibility.append(text)
+        if kept:
+            eligibility[key] = kept
+    concepts = eligibility_in.get("required_concepts")
+    if isinstance(concepts, list) and concepts:
+        eligibility["required_concepts"] = [str(c) for c in concepts if str(c).strip()]
+    min_documents = eligibility_in.get("min_documents")
+    if min_documents is not None:
+        try:
+            eligibility["min_documents"] = max(0, int(min_documents))
+        except (TypeError, ValueError):
+            pass
+    if dropped_eligibility:
+        notes.append(
+            "Removed eligibility name(s) the ontology does not declare: "
+            + ", ".join(sorted(set(dropped_eligibility))[:6])
+        )
+
+    name = str(parsed.get("name") or "").strip()[:160]
+    if not name:
+        name = f"{definition.get('label') or entity_type} Card"
+    draft = {
+        "entity_type": entity_type,
+        "name": name,
+        "description": str(parsed.get("description") or "").strip()[:1000],
+        "sections": sections,
+        "eligibility": eligibility,
+    }
+    return draft, notes
+
+
+def draft_template(
+    entity_type: str,
+    ontology: Dict[str, Any],
+    *,
+    brief: Optional[str] = None,
+    corpus_context: Optional[str] = None,
+    existing_templates: Optional[Sequence[Dict[str, Any]]] = None,
+    previous: Optional[Dict[str, Any]] = None,
+    feedback: Optional[str] = None,
+    model: Optional[str] = None,
+    instance_id: Optional[str] = None,
+    actor: str = "system",
+) -> Dict[str, Any]:
+    """Propose a card template for one entity type, with its reasoning.
+
+    The model is asked to explain *why* the draft has this shape; that reasoning
+    is returned alongside it and labelled as opinion. The draft is then
+    normalised (unique keys, field names checked against the ontology, word
+    limits clamped) and run through the same compliance rules that gate a saved
+    template, so the curator sees real errors before deciding anything.
+    """
+    from app.services.kb import compliance
+
+    if not isinstance(ontology, dict):
+        raise ValueError("ontology must be an object")
+    _type_definition(ontology, entity_type)  # raises ValueError for an unknown type
+
+    material_lines = [_type_dossier(ontology, entity_type)]
+    seed = (brief or "").strip()
+    material_lines.insert(
+        0,
+        "CURATOR BRIEF:\n"
+        + (seed[:2000] if seed else "(none given — propose the card a reader of this knowledge base would expect)"),
+    )
+    if existing_templates:
+        lines = ["\nEXISTING TEMPLATES (avoid duplicating their section names):"]
+        for template in existing_templates[:12]:
+            names = ", ".join(
+                str(s.get("name") or s.get("key") or "") for s in template.get("sections") or []
+            )
+            lines.append(
+                f"- {template.get('name')} ({template.get('entity_type')}): {names[:300]}"
+            )
+        material_lines.append("\n".join(lines))
+    if corpus_context:
+        material_lines.append("\nCORPUS CONTEXT:\n" + str(corpus_context)[:2000])
+    if previous and feedback:
+        material_lines.append(
+            _DRAFT_REVISION.format(
+                previous=json.dumps(previous, ensure_ascii=False)[:6000],
+                feedback=str(feedback)[:2000],
+            )
+        )
+
+    completion = llm.chat(
+        [
+            {"role": "system", "content": _DRAFT_PROMPT},
+            {"role": "user", "content": "\n\n".join(material_lines)},
+        ],
+        model=model,
+        temperature=0.35,
+        json_mode=True,
+        operation=_KIND_TEMPLATE_DRAFT,
+        instance_id=instance_id,
+        actor=actor,
+        max_tokens=2200,
+    )
+
+    result: Dict[str, Any] = {
+        "entity_type": entity_type,
+        "draft": None,
+        "thinking": "",
+        "compliance": None,
+        "notes": [],
+        "model": None,
+        "model_note": None,
+        "status": "model_unavailable",
+    }
+    if completion is None:
+        result["model_note"] = (
+            "No model was reachable, so no template was drafted. Nothing was created."
+        )
+        return result
+
+    parsed = llm.parse_json(completion.text)
+    if parsed is None:
+        result["model"] = completion.model
+        result["model_note"] = (
+            "The model's reply could not be read as JSON, so no template was drafted."
+        )
+        result["status"] = "unreadable_reply"
+        return result
+
+    draft, notes = _normalise_draft(parsed, ontology, entity_type)
+    result["model"] = completion.model
+    result["notes"] = notes
+    result["thinking"] = str(parsed.get("thinking") or "").strip()[:3000]
+    if draft is None:
+        result["model_note"] = "The model's reply held no usable template sections."
+        result["status"] = "unusable_draft"
+        return result
+
+    report = compliance.check_template(
+        {
+            "entity_type": draft["entity_type"],
+            "name": draft["name"],
+            "sections": draft["sections"],
+        },
+        ontology,
+    )
+    result["draft"] = draft
+    result["compliance"] = report
+    result["status"] = "ready" if report.get("valid") else "needs_editing"
+    return result

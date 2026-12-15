@@ -54,7 +54,7 @@ export default function About() {
             {
               term: "Administer",
               body:
-                "Platform concerns: users, teams, taxonomy, and model endpoints. Nothing here is scoped to one knowledge base.",
+                "Platform concerns: deployment and knowledge-base settings, system status, and model endpoints. Nothing here is scoped to one knowledge base.",
             },
           ].map((row) => (
             <div key={row.term} style={{ borderTop: "var(--border-width) solid var(--color-border)", padding: "var(--space-2) 0" }}>

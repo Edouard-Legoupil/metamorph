@@ -4,9 +4,8 @@ The instance database carries its own ``document_embeddings`` table, so the
 vector index is as isolated as the registry and the graph. Chunk documents are
 namespaced only for readability; the isolation itself comes from the database.
 
-The table shape matches the legacy one (same column names) so an operator can
-move data between deployments with a plain ``pg_dump`` and so the existing
-``document_embeddings`` tooling remains familiar.
+The table uses the familiar ``document_embeddings`` shape so an operator can
+move data between deployments with a plain ``pg_dump``.
 """
 
 from __future__ import annotations
@@ -18,11 +17,34 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
+from app.core import runtime_settings
 from app.services.embeddings import embed_text
 
 
 def dimensions() -> int:
-    return int(os.getenv("VECTOR_DIMENSIONS", "1024"))
+    return runtime_settings.get_int("VECTOR_DIMENSIONS", 1024)
+
+
+def configure_session(db: Session) -> None:
+    """Apply the pgvector HNSW query settings to this session.
+
+    ``hnsw.ef_search`` is the dynamic candidate list size (default 40); a
+    larger value trades a little speed for recall. ``hnsw.iterative_scan``
+    lets an approximate scan continue until ``LIMIT`` rows are returned after a
+    filter, instead of silently returning fewer results. Both are session-local
+    (SET LOCAL) so a pool connection does not keep them.
+    """
+    ef_search = max(1, runtime_settings.get_int("KB_VECTOR_EF_SEARCH", 100))
+    iterative = (runtime_settings.get_str("KB_VECTOR_ITERATIVE_SCAN", "relaxed_order") or "off").lower()
+    if iterative not in {"off", "relaxed_order", "strict_order"}:
+        iterative = "relaxed_order"
+    try:
+        db.execute(text(f"SET LOCAL hnsw.ef_search = {ef_search}"))
+        db.execute(text(f"SET LOCAL hnsw.iterative_scan = {iterative}"))
+    except Exception:
+        # An older pgvector (pre-0.8) does not know iterative_scan; the query
+        # still works with the server default.
+        pass
 
 
 def _literal(values: List[float]) -> str:
@@ -72,24 +94,19 @@ def ensure_schema(engine: Engine) -> None:
                 "ALTER COLUMN document_source TYPE VARCHAR(1000)"
             )
         )
+        # Cosine distance backs the fused hybrid search (see kb/search.py).
+        # Index the half-precision projection: pgvector's halfvec is half the
+        # storage and index size of vector, and at 1024 dimensions the recall
+        # difference is negligible. The old full-precision cosine and L2
+        # indexes are dropped so an upgraded instance does not keep both.
+        conn.execute(text("DROP INDEX IF EXISTS idx_kb_document_embeddings_hnsw"))
+        conn.execute(text("DROP INDEX IF EXISTS idx_kb_document_embeddings_hnsw_cosine"))
         conn.execute(
             text(
-                """
-                CREATE INDEX IF NOT EXISTS idx_kb_document_embeddings_hnsw
-                ON document_embeddings USING hnsw (embedding vector_l2_ops)
-                """
-            )
-        )
-        # Cosine distance backs the fused hybrid search (see kb/search.py). The
-        # L2 index above stays for the legacy vector endpoints, which order by
-        # ``<=>``-incompatible distances. Two HNSW indexes on the same column is
-        # a deliberate, small write cost for a large read benefit: the two
-        # search paths never have to agree on a similarity definition.
-        conn.execute(
-            text(
-                """
-                CREATE INDEX IF NOT EXISTS idx_kb_document_embeddings_hnsw_cosine
-                ON document_embeddings USING hnsw (embedding vector_cosine_ops)
+                f"""
+                CREATE INDEX IF NOT EXISTS idx_kb_document_embeddings_hnsw_halfvec
+                ON document_embeddings
+                USING hnsw ((embedding::halfvec({dims})) halfvec_cosine_ops)
                 """
             )
         )
@@ -160,21 +177,43 @@ def search(db: Session, query: str, *, limit: int = 10) -> Dict[str, Any]:
     vector = embed_text(query)
     if not vector:
         return {"results": [], "degraded": "embedding server unavailable"}
+    configure_session(db)
+    dims = dimensions()
+    literal = _literal(vector)
+    # ORDER BY must be the distance operator itself (not an alias over
+    # 1 - distance) or PostgreSQL cannot use the HNSW index and falls back to
+    # a sequential scan. The halfvec projection matches the index expression.
     try:
         rows = db.execute(
             text(
-                """
+                f"""
                 SELECT document_id, metadata,
-                       1 - (embedding <=> CAST(:q AS vector)) AS similarity
+                       1 - (embedding::halfvec({dims}) <=> CAST(:q AS halfvec({dims}))) AS similarity
                 FROM document_embeddings
-                ORDER BY similarity DESC
+                ORDER BY embedding::halfvec({dims}) <=> CAST(:q AS halfvec({dims}))
                 LIMIT :limit
                 """
             ),
-            {"q": _literal(vector), "limit": limit},
+            {"q": literal, "limit": limit},
         ).fetchall()
-    except Exception as exc:  # table missing on a partially provisioned database
-        return {"results": [], "degraded": str(exc)[:200]}
+    except Exception:
+        # Fallback for a database not yet migrated to the halfvec index or a
+        # dimension mismatch: still operator-ordered, still correct.
+        try:
+            rows = db.execute(
+                text(
+                    """
+                    SELECT document_id, metadata,
+                           1 - (embedding <=> CAST(:q AS vector)) AS similarity
+                    FROM document_embeddings
+                    ORDER BY embedding <=> CAST(:q AS vector)
+                    LIMIT :limit
+                    """
+                ),
+                {"q": literal, "limit": limit},
+            ).fetchall()
+        except Exception as exc:  # table missing on a partially provisioned database
+            return {"results": [], "degraded": str(exc)[:200]}
 
     results = []
     for row in rows:
