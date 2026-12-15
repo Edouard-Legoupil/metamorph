@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { kbGet, kbPost, statusTone, formatDate } from "./kb/kbApi";
 import { resolveActiveInstance, type InstanceSummary } from "./kb/activeInstance";
+import { useFeedback } from "../components/Feedback";
 
 interface Section {
   name: string;
@@ -40,11 +41,13 @@ interface Page {
 }
 
 export default function KnowledgeCardDetail() {
+  const feedback = useFeedback();
   const { cardId = "" } = useParams();
   const [instance, setInstance] = useState<InstanceSummary | null>(null);
   const [page, setPage] = useState<Page | null>(null);
   const [regenerating, setRegenerating] = useState(false);
   const [regenStatus, setRegenStatus] = useState<string | null>(null);
+  const [regenJobId, setRegenJobId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -82,7 +85,12 @@ export default function KnowledgeCardDetail() {
     const message = manual
       ? `Regenerate the whole card from current evidence? ${manual} hand-edited section(s) will be kept.`
       : "Regenerate all sections of this card from the current evidence? It runs on the server and takes a minute or two.";
-    if (!window.confirm(message)) return;
+    const ok = await feedback.confirm({
+      title: "Regenerate this card?",
+      body: message,
+      confirmLabel: "Regenerate",
+    });
+    if (!ok) return;
 
     setRegenerating(true);
     setRegenStatus("Starting…");
@@ -91,6 +99,7 @@ export default function KnowledgeCardDetail() {
         `/instances/${instance.id}/pages/${page.id}/regenerate?background=true`,
         { force: false }
       );
+      setRegenJobId(started.job_id);
       const deadline = Date.now() + 60 * 60 * 1000;
       for (;;) {
         const { job } = await kbGet<{ job: any }>(
@@ -108,7 +117,9 @@ export default function KnowledgeCardDetail() {
           setPage(fresh);
           break;
         }
-        if (job.status === "failed") throw new Error(job.error || "The job failed.");
+        if (job.status === "failed" || job.status === "cancelled") {
+          throw new Error(job.error || (job.status === "cancelled" ? "Job cancelled." : "The job failed."));
+        }
         if (Date.now() > deadline) {
           setRegenStatus("Still running on the server — reload to see the result.");
           break;
@@ -119,7 +130,28 @@ export default function KnowledgeCardDetail() {
       setError(err.message);
       setRegenStatus(null);
     } finally {
+      setRegenJobId(null);
       setRegenerating(false);
+    }
+  };
+
+  const killRegenerateJob = async () => {
+    if (!instance || !regenJobId) return;
+    const ok = await feedback.confirm({
+      title: "Kill this card regeneration?",
+      body: "It stops at its next checkpoint. Sections already written stay; the section in flight rolls back.",
+      confirmLabel: "Kill job",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await kbPost(`/instances/${instance.id}/jobs/${regenJobId}/cancel`, {
+        reason: "Killed from the card page",
+      });
+      setError(null);
+      setRegenStatus("Job killed. It stops at its next checkpoint.");
+    } catch (err: any) {
+      setError(err.message);
     }
   };
 
@@ -194,6 +226,15 @@ export default function KnowledgeCardDetail() {
               <span className="ds-field__hint" style={{ margin: 0, textAlign: "right", maxWidth: "18rem" }}>
                 {regenStatus}
               </span>
+            )}
+            {regenJobId && (
+              <button
+                type="button"
+                className="ds-btn ds-btn--secondary ds-btn--sm"
+                onClick={killRegenerateJob}
+              >
+                Kill job
+              </button>
             )}
           </div>
         </div>

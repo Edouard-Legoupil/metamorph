@@ -22,7 +22,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from pydantic import BaseModel, Field
 
 from app.core import authz as authz_module
-from app.core.security import get_api_key, get_principal, require_permission
+from app.core.security import Principal, effective_role, get_api_key, get_principal, require_permission
 from app.services.kb import design_assistant, job_tasks, jobs, observe as observe_lib
 from app.services.kb import ontology as ontology_lib
 from app.services.kb import (
@@ -238,6 +238,12 @@ class SiteRegistryImport(BaseModel):
     definition_text: Optional[str] = None
     update_existing: bool = False
     dry_run: bool = False
+
+
+class JobCancel(BaseModel):
+    """Why a queued or running job is being killed (recorded with it)."""
+
+    reason: Optional[str] = Field(default=None, max_length=500)
 
 
 class DocumentContentUpdate(BaseModel):
@@ -581,7 +587,7 @@ def metrics(
 def observe(
     instance_id: str,
     window_hours: int = Query(24, ge=1, le=720, description="Look-back window for activity, failures and model usage"),
-    api_key: str = Depends(get_api_key),
+    principal: Principal = Depends(get_api_key),
 ) -> Dict[str, Any]:
     """One read-only snapshot of what the system is doing and what is wrong.
 
@@ -593,7 +599,18 @@ def observe(
     Read-only by construction: nothing here retries, repairs or writes.
     """
     with instance_session(instance_id) as (local, db):
-        return observe_lib.snapshot(db, local, window_hours=window_hours)
+        snapshot = observe_lib.snapshot(db, local, window_hours=window_hours)
+    for job in snapshot.get("activity", {}).get("jobs", []):
+        job["can_cancel"] = job.get("status") in ("queued", "running") and _can_cancel_job(
+            principal, instance_id, job.get("created_by")
+        )
+    for crawl in snapshot.get("activity", {}).get("discovery_runs", []):
+        crawl["can_cancel"] = crawl.get("status") in ("queued", "running") and _can_cancel_job(
+            principal, instance_id, crawl.get("actor")
+        )
+    for stuck in snapshot.get("defects", {}).get("stuck_jobs", []):
+        stuck["can_cancel"] = _can_cancel_job(principal, instance_id, stuck.get("created_by"))
+    return snapshot
 
 
 @router.get("/instances/{instance_id}/audit")
@@ -1269,6 +1286,36 @@ def get_discovery_run(
         return {"run": run.as_dict()}
 
 
+@router.post("/instances/{instance_id}/discovery-runs/{run_id}/cancel")
+def cancel_discovery_run(
+    instance_id: str,
+    run_id: str,
+    payload: Optional[JobCancel] = None,
+    principal: Principal = Depends(
+        require_permission(authz_module.JOB_CANCEL, "{instance_id}")
+    ),
+) -> Dict[str, Any]:
+    """Kill a queued or running discovery run (the author or an administrator)."""
+    with instance_session(instance_id) as (local, db):
+        run = db.get(service.KBDiscoveryRun, run_id)
+        if run is None or run.instance_id != local.id:
+            raise HTTPException(status_code=404, detail="Run not found")
+        if not _can_cancel_job(principal, instance_id, run.actor):
+            raise HTTPException(
+                status_code=403,
+                detail="Only the run's author or an administrator may kill this crawl.",
+            )
+        cancelled = _call(
+            discovery_jobs.cancel,
+            db,
+            local.id,
+            run_id,
+            actor=str(principal),
+            reason=payload.reason if payload else None,
+        )
+        return {"run": cancelled}
+
+
 @router.get("/instances/{instance_id}/discovery-runs")
 def list_discovery_runs(
     instance_id: str,
@@ -1557,25 +1604,75 @@ async def upload_documents(
     }
 
 
+def _can_cancel_job(principal: Principal, instance_id: str, created_by: Optional[str]) -> bool:
+    role = effective_role(principal, instance_id)
+    return jobs.may_cancel(
+        created_by,
+        role=role,
+        label=str(principal),
+        email=getattr(principal, "email", None),
+        is_service=getattr(principal, "is_service", False),
+    )
+
+
 @router.get("/instances/{instance_id}/jobs/{job_id}")
 def get_job(
     instance_id: str,
     job_id: str,
-    api_key: str = Depends(get_api_key),
+    principal: Principal = Depends(get_api_key),
 ) -> Dict[str, Any]:
     """Progress of one long operation: upload import, or a pipeline run."""
     with instance_session(instance_id) as (local, db):
-        return {"job": jobs.get(db, local.id, job_id)}
+        job = jobs.get(db, local.id, job_id)
+        job["can_cancel"] = _can_cancel_job(principal, instance_id, job.get("created_by"))
+        return {"job": job}
 
 
 @router.get("/instances/{instance_id}/jobs")
 def list_jobs(
     instance_id: str,
     limit: int = Query(20, ge=1, le=100),
-    api_key: str = Depends(get_api_key),
+    principal: Principal = Depends(get_api_key),
 ) -> Dict[str, Any]:
     with instance_session(instance_id) as (local, db):
-        return {"jobs": jobs.recent(db, local.id, limit=limit)}
+        rows = jobs.recent(db, local.id, limit=limit)
+        for row in rows:
+            row["can_cancel"] = _can_cancel_job(principal, instance_id, row.get("created_by"))
+        return {"jobs": rows}
+
+
+@router.post("/instances/{instance_id}/jobs/{job_id}/cancel")
+def cancel_job(
+    instance_id: str,
+    job_id: str,
+    payload: Optional[JobCancel] = None,
+    principal: Principal = Depends(
+        require_permission(authz_module.JOB_CANCEL, "{instance_id}")
+    ),
+) -> Dict[str, Any]:
+    """Kill a queued or running job.
+
+    The job's author (the person who started it) may kill it; a deployment or
+    instance administrator may kill any job. The row is marked cancelled at
+    once and the running work unwinds at its next checkpoint.
+    """
+    with instance_session(instance_id) as (local, db):
+        job = jobs.get(db, local.id, job_id)
+        if not _can_cancel_job(principal, instance_id, job.get("created_by")):
+            raise HTTPException(
+                status_code=403,
+                detail="Only the job's author or an administrator may kill this job.",
+            )
+        cancelled = _call(
+            jobs.cancel,
+            db,
+            local.id,
+            job_id,
+            actor=str(principal),
+            reason=payload.reason if payload else None,
+        )
+        cancelled["can_cancel"] = False
+        return {"job": cancelled}
 
 
 @router.get("/instances/{instance_id}/documents/{document_id}/sources")

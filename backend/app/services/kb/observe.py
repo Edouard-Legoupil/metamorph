@@ -336,6 +336,7 @@ def activity(db: Session, instance_id: str, *, limit: int = 25) -> Dict[str, Any
                 "started_at": _iso(started),
                 "finished_at": _iso(finished),
                 "elapsed_seconds": elapsed,
+                "created_by": job.created_by,
                 "dispatch": (job.detail or {}).get("dispatched_to"),
                 "queue": (job.detail or {}).get("queue"),
             }
@@ -382,6 +383,7 @@ def activity(db: Session, instance_id: str, *, limit: int = 25) -> Dict[str, Any
             "robots_denied": run.robots_denied,
             "duration_ms": run.duration_ms,
             "started_at": _iso(run.started_at),
+            "actor": run.actor,
         }
         for run in crawls
     ]
@@ -577,6 +579,7 @@ def defects(db: Session, instance_id: str, *, since: datetime) -> Dict[str, Any]
                 "stage": job.stage,
                 "started_at": _iso(job.started_at),
                 "elapsed_seconds": round((_now() - job.started_at).total_seconds()),
+                "created_by": job.created_by,
             }
             for job in stuck_jobs
         ],

@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiFetch } from "../../utils/api";
-import { statusTone } from "../kb/kbApi";
+import { kbPost, statusTone } from "../kb/kbApi";
+import { useFeedback } from "../../components/Feedback";
 
 /**
  * System status.
@@ -28,6 +29,36 @@ interface SystemInfo {
   instances: Array<{ id: string; slug: string; status: string; database_name: string | null; mcp_port: number | null }>;
 }
 
+interface SystemJob {
+  id: string;
+  source?: "job" | "discovery";
+  instance_id: string;
+  instance_name: string;
+  instance_slug: string;
+  kind: string;
+  status: string;
+  stage: string | null;
+  done?: number;
+  total?: number;
+  percent?: number | null;
+  elapsed_seconds?: number | null;
+  created_by?: string | null;
+  created_at?: string | null;
+  started_at?: string | null;
+  can_cancel?: boolean;
+  error?: string | null;
+  dispatch?: string | null;
+  queue?: string | null;
+}
+
+function elapsedLabel(seconds: number | null | undefined): string {
+  if (seconds == null) return "—";
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${Math.round(seconds % 60)}s`;
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+}
+
 function ProbeRow({ label, probe, note }: { label: string; probe: Probe; note: string }) {
   const state = !probe.configured ? "not configured" : probe.reachable ? "reachable" : "unreachable";
   const tone = !probe.configured ? "" : probe.reachable ? "ds-badge--success" : "ds-badge--danger";
@@ -49,9 +80,31 @@ function ProbeRow({ label, probe, note }: { label: string; probe: Probe; note: s
 }
 
 export default function SystemPage() {
+  const feedback = useFeedback();
   const [info, setInfo] = useState<SystemInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [jobs, setJobs] = useState<SystemJob[]>([]);
+  const [jobsError, setJobsError] = useState<string | null>(null);
+  const [jobsNotice, setJobsNotice] = useState<string | null>(null);
+  const [killing, setKilling] = useState<string | null>(null);
+
+  const loadJobs = async () => {
+    try {
+      const response = await apiFetch("/api/v1/system/jobs");
+      if (!response) return;
+      if (!response.ok) {
+        setJobsError(`Active jobs unavailable (${response.status})`);
+        setJobs([]);
+        return;
+      }
+      const data = await response.json();
+      setJobs(data.jobs || []);
+      setJobsError(null);
+    } catch (err: any) {
+      setJobsError(err.message);
+    }
+  };
 
   const load = async () => {
     setLoading(true);
@@ -65,6 +118,38 @@ export default function SystemPage() {
       setError(err.message);
     } finally {
       setLoading(false);
+    }
+    await loadJobs();
+  };
+
+  const killJob = async (job: SystemJob) => {
+    const noun = job.source === "discovery" ? "crawl" : "job";
+    const ok = await feedback.confirm({
+      title: `Kill this ${noun}?`,
+      body: `${job.kind} on ${job.instance_name} is ${job.status}${job.stage ? ` at “${job.stage}”` : ""}. It stops at its next checkpoint; work already committed stays.`,
+      confirmLabel: "Kill job",
+      danger: true,
+    });
+    if (!ok) return;
+    setKilling(job.id);
+    setJobsError(null);
+    setJobsNotice(null);
+    try {
+      if (job.source === "discovery") {
+        await kbPost(`/instances/${job.instance_id}/discovery-runs/${job.id}/cancel`, {
+          reason: "Killed from Administration → System status",
+        });
+      } else {
+        await kbPost(`/instances/${job.instance_id}/jobs/${job.id}/cancel`, {
+          reason: "Killed from Administration → System status",
+        });
+      }
+      setJobsNotice(`Killed ${noun} ${job.id} (${job.kind}) on ${job.instance_name}.`);
+      await loadJobs();
+    } catch (err: any) {
+      setJobsError(err.message);
+    } finally {
+      setKilling(null);
     }
   };
 
@@ -147,6 +232,85 @@ export default function SystemPage() {
                 </tbody>
               </table>
             </div>
+          </section>
+
+          <section className="ds-card">
+            <div className="ds-card__header">
+              <h2 className="ds-card__title">Active jobs</h2>
+              <p className="ds-card__description">
+                Queued and running work across every knowledge base — uploads, ingestion pipelines, card
+                regeneration and site crawls. A job running far longer than expected can be killed here;
+                it stops at its next checkpoint and work already committed stays.
+              </p>
+            </div>
+            {jobsError && (
+              <div className="ds-alert ds-alert--danger" role="alert">
+                <i className="fa-solid fa-triangle-exclamation" aria-hidden="true" />
+                <p className="ds-alert__body">{jobsError}</p>
+              </div>
+            )}
+            {jobsNotice && (
+              <div className="ds-alert ds-alert--success" role="status">
+                <i className="fa-solid fa-circle-check" aria-hidden="true" />
+                <p className="ds-alert__body">{jobsNotice}</p>
+              </div>
+            )}
+            {jobs.length === 0 && !jobsError ? (
+              <p className="ds-field__hint">No queued or running jobs.</p>
+            ) : (
+              <div className="ds-table-wrap">
+                <table className="ds-table ds-table--stack">
+                  <thead>
+                    <tr>
+                      <th scope="col">Instance</th>
+                      <th scope="col">Job</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Stage</th>
+                      <th scope="col">Elapsed</th>
+                      <th scope="col">Started by</th>
+                      <th scope="col">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {jobs.map((job) => (
+                      <tr key={`${job.instance_id}-${job.id}`}>
+                        <td data-label="Instance">
+                          <Link to={`/kb/${job.instance_id}?tab=overview`}>{job.instance_name}</Link>
+                        </td>
+                        <td data-label="Job">
+                          <code>{job.id}</code>
+                          <div className="ds-field__hint">{job.kind}</div>
+                        </td>
+                        <td data-label="Status">
+                          <span className={`ds-badge ${statusTone(job.status)}`}>{job.status}</span>
+                        </td>
+                        <td data-label="Stage">
+                          {job.stage || "—"}
+                          {job.error && <div className="ds-field__hint">{job.error}</div>}
+                        </td>
+                        <td data-label="Elapsed">{elapsedLabel(job.elapsed_seconds)}</td>
+                        <td data-label="Started by">{job.created_by || "—"}</td>
+                        <td data-label="Action">
+                          {job.can_cancel !== false ? (
+                            <button
+                              type="button"
+                              className="ds-btn ds-btn--secondary ds-btn--sm"
+                              onClick={() => killJob(job)}
+                              disabled={killing === job.id}
+                              title="Stop this job at its next checkpoint"
+                            >
+                              {killing === job.id ? "Killing…" : "Kill job"}
+                            </button>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </section>
 
           <section className="ds-card">

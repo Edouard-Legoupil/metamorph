@@ -741,3 +741,116 @@ th[aria-sort="descending"] .ds-sort__caret { opacity: 1; }
   .ds-meta { grid-template-columns: 1fr; gap: 0 0; }
   .ds-meta dt { margin-top: var(--space-1); }
 }
+
+/* ---- Feedback: toasts and sticky save bar ------------------------------ */
+.ds-toast-region {
+  position: fixed;
+  right: var(--space-3);
+  bottom: var(--space-3);
+  z-index: 60;
+  display: grid;
+  gap: var(--space-2);
+  max-width: min(26rem, calc(100vw - 2 * var(--space-3)));
+}
+.ds-toast {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-surface-raised);
+  border: var(--border-width) solid var(--color-border-strong);
+  border-left-width: 4px;
+  box-shadow: var(--shadow-overlay);
+  color: var(--color-text-primary);
+}
+.ds-toast--success { border-left-color: var(--color-success); }
+.ds-toast--info { border-left-color: var(--color-info); }
+.ds-toast--warning { border-left-color: var(--color-warning); }
+.ds-toast--danger { border-left-color: var(--color-danger); }
+.ds-toast span { flex: 1; }
+
+.ds-save-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 25;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-3) var(--space-4);
+  background: var(--color-surface-raised);
+  border: var(--border-width) solid var(--color-border-strong);
+  box-shadow: var(--shadow-overlay);
+  margin-bottom: var(--space-3);
+}
+
+/* Sticky header / sub-navigation inside a wide modal or long panel. */
+.ds-sticky-head {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: var(--color-surface-raised);
+  padding-bottom: var(--space-2);
+  border-bottom: var(--border-width) solid var(--color-border);
+  margin-bottom: var(--space-3);
+}
+.ds-sticky-foot {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  background: var(--color-surface-raised);
+  padding-top: var(--space-3);
+  border-top: var(--border-width) solid var(--color-border);
+  margin-top: var(--space-4);
+}
+
+/* Compact, count-aware filter chips. */
+.ds-chip-row { display: flex; flex-wrap: wrap; gap: var(--space-1); align-items: center; }
+.ds-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 2rem;
+  padding: 0 var(--space-2);
+  background: var(--color-surface-raised);
+  border: var(--border-width) solid var(--color-border-strong);
+  font: inherit;
+  font-size: var(--text-caption);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+.ds-chip:hover { background: var(--color-surface); color: var(--color-text-primary); }
+.ds-chip[aria-pressed="true"] {
+  background: var(--color-primary);
+  border-color: var(--color-primary);
+  color: var(--color-primary-contrast);
+}
+.ds-chip .ds-badge { background: transparent; border-color: currentColor; color: inherit; }
+
+/* Collapsible summary row for a queued suggestion. */
+.kb-suggestion-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+/* Floating progress pill (a long job continues while the dialog is closed). */
+.ds-progress-pill {
+  position: fixed;
+  right: var(--space-3);
+  bottom: var(--space-3);
+  z-index: 55;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-surface-raised);
+  border: var(--border-width) solid var(--color-border-strong);
+  border-left: 4px solid var(--color-brand);
+  box-shadow: var(--shadow-overlay);
+}

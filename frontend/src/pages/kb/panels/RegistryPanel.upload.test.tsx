@@ -15,6 +15,7 @@
 
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import React from "react";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const kbGet = vi.fn();
@@ -69,14 +70,18 @@ function mockApi() {
 async function renderSites(kind: "site" | "upload" = "upload") {
   mockApi();
   await act(async () => {
-    render(<RegistryPanel instance={instance} onChanged={async () => {}} view="sites" />);
+    render(
+      <MemoryRouter>
+        <RegistryPanel instance={instance} onChanged={async () => {}} view="sites" />
+      </MemoryRouter>
+    );
   });
   // Uploading is a kind of reference now, so the panel opens on Websites and the
   // file form lives behind the File dumps tab. The tests exercise the upload
   // form, so they select it the way a curator does.
   if (kind === "upload") {
     await act(async () => {
-      fireEvent.click(screen.getByRole("tab", { name: /file dumps/i }));
+      fireEvent.click(screen.getByRole("tab", { name: /file uploads/i }));
     });
   }
 }

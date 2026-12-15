@@ -35,6 +35,7 @@ def test_viewer_can_read_and_nothing_else():
         authz.CARD_APPROVE,
         authz.INSTANCE_DELETE,
         authz.MEMBER_MANAGE,
+        authz.JOB_CANCEL,
     ):
         assert not authz.can("viewer", forbidden)
 
@@ -45,6 +46,9 @@ def test_editor_curates_but_cannot_administer():
     assert not authz.can("editor", authz.CARD_APPROVE)
     assert not authz.can("editor", authz.MEMBER_MANAGE)
     assert not authz.can("editor", authz.INSTANCE_DELETE)
+    # An author/editor may kill a job they started (the endpoint narrows to
+    # their own jobs unless they are an administrator).
+    assert authz.can("editor", authz.JOB_CANCEL)
 
 
 def test_admin_approves_but_cannot_delete_the_instance():

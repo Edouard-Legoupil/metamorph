@@ -426,24 +426,6 @@ export default function SettingsPage() {
             </select>
           </div>
         </div>
-        <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap", alignItems: "center" }}>
-          <button
-            type="button"
-            className="ds-btn ds-btn--primary"
-            onClick={save}
-            disabled={saving || draftCount === 0}
-          >
-            {saving ? "Saving…" : `Save changes${draftCount ? ` (${draftCount})` : ""}`}
-          </button>
-          <button
-            type="button"
-            className="ds-btn ds-btn--secondary"
-            onClick={() => setDraft({})}
-            disabled={saving || draftCount === 0}
-          >
-            Discard changes
-          </button>
-        </div>
       </section>
 
       {loading && !payload ? (
@@ -526,12 +508,28 @@ export default function SettingsPage() {
         ))
       )}
 
+      {draftCount > 0 && (
+        <div className="ds-save-bar" style={{ position: "fixed", left: 0, right: 0, bottom: 0, marginBottom: 0, zIndex: 45 }}>
+          <span>
+            <strong>{draftCount}</strong> unsaved deployment setting{draftCount === 1 ? "" : "s"}
+          </span>
+          <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap" }}>
+            <button type="button" className="ds-btn ds-btn--secondary" onClick={() => setDraft({})} disabled={saving}>
+              Discard changes
+            </button>
+            <button type="button" className="ds-btn ds-btn--primary" onClick={save} disabled={saving}>
+              {saving ? "Saving…" : `Save changes (${draftCount})`}
+            </button>
+          </div>
+        </div>
+      )}
+
       <section className="ds-card">
         <div className="ds-card__header">
           <h2 className="ds-card__title">Knowledge-base settings</h2>
           <p className="ds-card__description">
             Search and governance settings are stored per knowledge base. Pick an instance to view
-            or change them; the same values are available in that knowledge base's Settings tab.
+            or change them here.
           </p>
         </div>
         {instances.length === 0 ? (

@@ -11,8 +11,10 @@ graph, suggestions, metrics) belong to the instance endpoints under ``/kb``.
 
 from __future__ import annotations
 
+import logging
 import os
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 import httpx
@@ -21,7 +23,7 @@ from pydantic import BaseModel
 from sqlalchemy import text
 
 from app.core import authz, runtime_settings
-from app.core.security import get_api_key, get_principal
+from app.core.security import Principal, get_api_key, get_principal
 from app.core.settings_catalog import (
     BY_KEY,
     CATALOG,
@@ -31,6 +33,7 @@ from app.core.settings_catalog import (
 from app.database import engine
 
 router = APIRouter(prefix="/system", tags=["system"])
+log = logging.getLogger(__name__)
 
 PROBE_TIMEOUT = 2.5
 
@@ -121,6 +124,102 @@ def system_info(api_key: str = Depends(get_api_key)) -> Dict[str, Any]:
         },
         "instances": instances,
     }
+
+
+@router.get("/jobs")
+def system_jobs(principal: Principal = Depends(get_principal)) -> Dict[str, Any]:
+    """Active long-running work across every knowledge base (administrators).
+
+    Each knowledge base owns its own database, so this opens each instance and
+    reads its ``kb_jobs`` and running ``kb_discovery_runs``. The system
+    administrator sees every queued or running job and may kill any of them
+    from the platform screen.
+    """
+    _require_admin(principal)
+    from app.models.sql.kb import KBDiscoveryRun, KBInstance, KBJob
+    from app.services.kb.session import control_session, instance_session
+
+    control = control_session()
+    try:
+        rows = (
+            control.query(KBInstance)
+            .filter(KBInstance.status != "archived")
+            .order_by(KBInstance.created_at.desc())
+            .all()
+        )
+        instances = [(row.id, row.name, row.slug) for row in rows]
+    finally:
+        control.close()
+
+    active: List[Dict[str, Any]] = []
+    now = datetime.now(timezone.utc)
+    for instance_id, name, slug in instances:
+        try:
+            with instance_session(instance_id) as (_local, db):
+                job_rows = (
+                    db.query(KBJob)
+                    .filter(KBJob.status.in_(("queued", "running")))
+                    .order_by(KBJob.created_at.desc())
+                    .limit(50)
+                    .all()
+                )
+                for job in job_rows:
+                    data = job.as_dict()
+                    data.update(
+                        {
+                            "source": "job",
+                            "instance_id": instance_id,
+                            "instance_name": name,
+                            "instance_slug": slug,
+                            "can_cancel": True,
+                        }
+                    )
+                    active.append(data)
+
+                run_rows = (
+                    db.query(KBDiscoveryRun)
+                    .filter(KBDiscoveryRun.status.in_(("queued", "running")))
+                    .order_by(KBDiscoveryRun.started_at.desc())
+                    .limit(50)
+                    .all()
+                )
+                for run in run_rows:
+                    data = run.as_dict()
+                    elapsed = None
+                    if run.started_at is not None:
+                        started = run.started_at
+                        if started.tzinfo is None:
+                            started = started.replace(tzinfo=timezone.utc)
+                        elapsed = round((now - started).total_seconds())
+                    active.append(
+                        {
+                            "id": run.id,
+                            "kind": "discovery",
+                            "status": run.status,
+                            "stage": f"crawl chunk {run.chunks} · {run.remaining} URL(s) left",
+                            "done": run.chunks,
+                            "total": 0,
+                            "percent": None,
+                            "detail": run.report or {},
+                            "error": (run.report or {}).get("job_error"),
+                            "created_by": run.actor,
+                            "created_at": data.get("started_at"),
+                            "started_at": data.get("started_at"),
+                            "finished_at": None,
+                            "elapsed_seconds": elapsed,
+                            "source": "discovery",
+                            "instance_id": instance_id,
+                            "instance_name": name,
+                            "instance_slug": slug,
+                            "can_cancel": True,
+                        }
+                    )
+        except Exception as exc:  # one unavailable instance must not hide the rest
+            log.warning("system jobs: could not read %s: %s", slug, exc)
+            continue
+
+    active.sort(key=lambda item: item.get("started_at") or item.get("created_at") or "", reverse=True)
+    return {"jobs": active}
 
 
 def _metadata(raw: Any) -> Dict[str, Any]:

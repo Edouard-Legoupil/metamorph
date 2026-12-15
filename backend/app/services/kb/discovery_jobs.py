@@ -143,6 +143,55 @@ def submit(instance_id: str, site_id: str, *, trigger: str = "manual", actor: st
     return run_id
 
 
+def cancel(
+    db,
+    instance_id: str,
+    run_id: str,
+    *,
+    actor: str = "system",
+    reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Cancel a queued or running discovery run.
+
+    The worker checks the row between crawl chunks (each bounded by
+    ``KB_DISCOVERY_CHUNK_SECONDS``), so the run stops within one chunk and the
+    row stays ``cancelled``. Work already written to the registry stays.
+    """
+    run = db.get(KBDiscoveryRun, run_id)
+    if run is None or run.instance_id != instance_id:
+        raise KeyError("Discovery run not found")
+    if run.status not in ("queued", "running"):
+        raise ValueError(
+            f"Discovery run is {run.status}; only queued or running runs can be cancelled"
+        )
+    previous = run.status
+    now = _now()
+    report = dict(run.report or {})
+    report["cancelled_by"] = actor
+    report["cancelled_at"] = now.isoformat()
+    if reason:
+        report["cancellation_reason"] = reason
+    run.status = "cancelled"
+    run.report = report
+    try:
+        from app.services.kb import service as service_module
+
+        service_module._audit(
+            db,
+            instance_id,
+            "discovery_run_cancelled",
+            actor=actor,
+            target_type="discovery_run",
+            target_id=run_id,
+            detail={"site_id": run.site_id, "previous_status": previous, "reason": reason},
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Could not audit discovery run cancellation %s: %s", run_id, exc)
+    result = run.as_dict()
+    db.commit()
+    return result
+
+
 def _run_job(instance_id: str, site_id: str, run_id: str) -> None:
     """Drain a site in chunks, recording progress on the run row."""
     from app.core import runtime_settings
@@ -181,7 +230,8 @@ def _run_job(instance_id: str, site_id: str, run_id: str) -> None:
 
         try:
             for chunks in range(1, MAX_CHUNKS + 1):
-                _mark(instance_id, run_id, status="running", chunks=chunks - 1)
+                if not _mark(instance_id, run_id, status="running", chunks=chunks - 1):
+                    return
                 with instance_session(instance_id) as (instance, db):
                     result = service.discover_site(
                         db,
@@ -201,14 +251,15 @@ def _run_job(instance_id: str, site_id: str, run_id: str) -> None:
 
                 outcome = result.get("outcome") or "ok"
                 remaining = int(last_report.get("remaining") or 0)
-                _progress(
+                if not _progress(
                     instance_id,
                     run_id,
                     chunks=chunks,
                     totals=totals,
                     remaining=remaining,
                     report=last_report,
-                )
+                ):
+                    return
 
                 if outcome in {"blocked", "error"}:
                     break
@@ -247,24 +298,32 @@ def _run_job(instance_id: str, site_id: str, run_id: str) -> None:
 # ----------------------------------------------------------------------
 # Run-row writes (each in its own short session: the worker holds no state)
 # ----------------------------------------------------------------------
-def _with_run(instance_id: str, run_id: str, mutate) -> None:
+def _with_run(instance_id: str, run_id: str, mutate):
     try:
         with instance_session(instance_id) as (_instance, db):
             run = db.get(KBDiscoveryRun, run_id)
             if run is None:
-                return
-            mutate(run)
+                return None
+            result = mutate(run)
             db.commit()
+            return result
     except Exception as exc:
         log.warning("Could not update discovery run %s: %s", run_id, exc)
+        return None
 
 
-def _mark(instance_id: str, run_id: str, *, status: str, chunks: int) -> None:
+def _mark(instance_id: str, run_id: str, *, status: str, chunks: int) -> bool:
+    state = {"continue": True}
+
     def mutate(run: KBDiscoveryRun) -> None:
+        if run.status == "cancelled":
+            state["continue"] = False
+            return
         run.status = status
         run.chunks = chunks
 
     _with_run(instance_id, run_id, mutate)
+    return state["continue"]
 
 
 def _progress(
@@ -275,8 +334,13 @@ def _progress(
     totals: Dict[str, int],
     remaining: int,
     report: Dict[str, Any],
-) -> None:
+) -> bool:
+    state = {"continue": True}
+
     def mutate(run: KBDiscoveryRun) -> None:
+        if run.status == "cancelled":
+            state["continue"] = False
+            return
         run.status = "running"
         run.chunks = chunks
         run.remaining = remaining
@@ -288,6 +352,7 @@ def _progress(
         run.report = {**report, "chunks": chunks, "totals": totals}
 
     _with_run(instance_id, run_id, mutate)
+    return state["continue"]
 
 
 def _finish(
@@ -303,6 +368,8 @@ def _finish(
     totals = totals or {}
 
     def mutate(run: KBDiscoveryRun) -> None:
+        if run.status == "cancelled":
+            return
         run.status = status
         run.outcome = outcome
         run.created = totals.get("created", run.created or 0)
@@ -343,7 +410,7 @@ def prune_old_runs(days: int = 30) -> int:
                     db.query(KBDiscoveryRun)
                     .filter(
                         KBDiscoveryRun.started_at < cutoff,
-                        KBDiscoveryRun.status.in_(["completed", "failed", "interrupted"]),
+                        KBDiscoveryRun.status.in_(["completed", "failed", "interrupted", "cancelled"]),
                     )
                     .delete(synchronize_session=False)
                 )

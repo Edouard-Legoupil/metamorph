@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link } from "react-router-dom";
-import { kbGet, statusTone } from "./kbApi";
+import { Link, useSearchParams } from "react-router-dom";
+import { kbGet, kbPost, statusTone } from "./kbApi";
+import { useFeedback } from "../../components/Feedback";
 import { resolveActiveInstance, InstanceSummary } from "./activeInstance";
 
 /**
@@ -58,6 +59,8 @@ interface JobRow {
   elapsed_seconds: number | null;
   dispatch: string | null;
   queue: string | null;
+  created_by: string | null;
+  can_cancel?: boolean;
 }
 
 interface EventRow {
@@ -82,6 +85,8 @@ interface DiscoveryRow {
   robots_denied: number | null;
   duration_ms: number | null;
   started_at: string | null;
+  actor?: string | null;
+  can_cancel?: boolean;
 }
 
 interface Snapshot {
@@ -309,18 +314,20 @@ function Progress({ percent, status }: { percent: number | null; status: string 
 }
 
 function Section({
+  id,
   title,
   description,
   action,
   children,
 }: {
+  id?: string;
   title: string;
   description?: string;
   action?: React.ReactNode;
   children: React.ReactNode;
 }) {
   return (
-    <div className="ds-card">
+    <div className="ds-card" id={id}>
       <div className="ds-card__header" style={{ display: "flex", justifyContent: "space-between", gap: "var(--space-2)", flexWrap: "wrap" }}>
         <div>
           <h2 className="ds-card__title">{title}</h2>
@@ -337,14 +344,32 @@ function Section({
 // Page
 // ----------------------------------------------------------------------
 export default function ObservePage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const paramWindow = Number(searchParams.get("window"));
+  const paramSeverity = searchParams.get("severity");
   const [instance, setInstance] = useState<InstanceSummary | null>(null);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
-  const [windowHours, setWindowHours] = useState(24);
+  const [windowHours, setWindowHours] = useState(
+    WINDOWS.some((option) => option.hours === paramWindow) ? paramWindow : 24
+  );
   const [auto, setAuto] = useState(true);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [eventFilter, setEventFilter] = useState<Severity | "all">("all");
+  const [eventFilter, setEventFilter] = useState<Severity | "all">(
+    SEVERITY_ORDER.includes(paramSeverity as Severity) ? (paramSeverity as Severity) : "all"
+  );
+
+  const updateParam = (key: string, value: string | null) => {
+    const next = new URLSearchParams(searchParams);
+    if (value === null) next.delete(key);
+    else next.set(key, value);
+    setSearchParams(next, { replace: true });
+  };
+  const feedback = useFeedback();
+  const [cancellingJob, setCancellingJob] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [lastLoaded, setLastLoaded] = useState<number>(0);
   // A monotonic counter for "updated Xs ago"; incremented by a one-second timer
   // so the label stays honest without re-rendering the whole snapshot.
@@ -411,6 +436,56 @@ export default function ObservePage() {
     const id = window.setInterval(() => setTick((value) => value + 1), 1000);
     return () => window.clearInterval(id);
   }, []);
+
+  const killJob = async (job: JobRow) => {
+    if (!instance) return;
+    const ok = await feedback.confirm({
+      title: `Kill job ${job.id}?`,
+      body: `${job.kind} is ${job.status}${job.stage ? ` at “${job.stage}”` : ""}. It stops at its next checkpoint; work already committed stays.`,
+      confirmLabel: "Kill job",
+      danger: true,
+    });
+    if (!ok) return;
+    setCancellingJob(job.id);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      await kbPost(`/instances/${instance.id}/jobs/${job.id}/cancel`, {
+        reason: "Killed from the Observe screen",
+      });
+      setActionNotice(`Job ${job.id} killed. It stops at its next checkpoint.`);
+      await load({ silent: true });
+    } catch (err: any) {
+      setActionError(err.message);
+    } finally {
+      setCancellingJob(null);
+    }
+  };
+
+  const killCrawl = async (run: DiscoveryRow) => {
+    if (!instance) return;
+    const ok = await feedback.confirm({
+      title: `Kill crawl ${run.id}?`,
+      body: "The crawl stops after its current chunk. Documents already discovered stay in the registry.",
+      confirmLabel: "Kill crawl",
+      danger: true,
+    });
+    if (!ok) return;
+    setCancellingJob(run.id);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      await kbPost(`/instances/${instance.id}/discovery-runs/${run.id}/cancel`, {
+        reason: "Killed from the Observe screen",
+      });
+      setActionNotice(`Crawl ${run.id} killed. It stops after the current chunk.`);
+      await load({ silent: true });
+    } catch (err: any) {
+      setActionError(err.message);
+    } finally {
+      setCancellingJob(null);
+    }
+  };
 
   const filteredEvents = useMemo(() => {
     const events = snapshot?.activity.events ?? [];
@@ -480,7 +555,11 @@ export default function ObservePage() {
             <span className="ds-field__hint">Window</span>
             <select
               value={windowHours}
-              onChange={(event) => setWindowHours(Number(event.target.value))}
+              onChange={(event) => {
+                const next = Number(event.target.value);
+                setWindowHours(next);
+                updateParam("window", next === 24 ? null : String(next));
+              }}
               aria-label="Look-back window"
             >
               {WINDOWS.map((option) => (
@@ -519,6 +598,30 @@ export default function ObservePage() {
         </div>
       </div>
 
+      {snapshot && (
+        <nav aria-label="Observe sections" className="ds-chip-row" style={{ marginBottom: "var(--space-3)" }}>
+          {[
+            ["observe-findings", "Findings"],
+            ["observe-health", "Health"],
+            ["observe-activity", "Activity"],
+            ["observe-events", "Event stream"],
+            ["observe-model-usage", "Model usage"],
+            ["observe-corpus", "Corpus"],
+            ["observe-defects", "Defects"],
+            ["observe-crawls", "Recent crawls"],
+          ].map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className="ds-chip"
+              onClick={() => document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" })}
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
+      )}
+
       {error && (
         <div className="ds-alert ds-alert--danger" role="alert" style={{ marginBottom: "var(--space-3)" }}>
           <i className="fa-solid fa-triangle-exclamation" aria-hidden="true" />
@@ -529,12 +632,29 @@ export default function ObservePage() {
         </div>
       )}
 
+      {actionError && (
+        <div className="ds-alert ds-alert--danger" role="alert" style={{ marginBottom: "var(--space-3)" }}>
+          <i className="fa-solid fa-triangle-exclamation" aria-hidden="true" />
+          <div className="ds-alert__body">
+            <p className="ds-alert__title">The job could not be killed</p>
+            <p>{actionError}</p>
+          </div>
+        </div>
+      )}
+      {actionNotice && (
+        <div className="ds-alert ds-alert--success" role="status" style={{ marginBottom: "var(--space-3)" }}>
+          <i className="fa-solid fa-circle-check" aria-hidden="true" />
+          <p className="ds-alert__body">{actionNotice}</p>
+        </div>
+      )}
+
       {snapshot && (
         <>
           {/* ------------------------------------------------------------ */}
           {/* Findings                                                      */}
           {/* ------------------------------------------------------------ */}
           <Section
+            id="observe-findings"
             title="Findings"
             description="Checks derived from the data on this page. A finding is a condition, not a guess — each one cites the count behind it."
             action={
@@ -642,6 +762,7 @@ export default function ObservePage() {
           {/* ------------------------------------------------------------ */}
           <div style={{ height: "var(--space-3)" }} />
           <Section
+            id="observe-health"
             title="Health"
             description="Probes are cached for fifteen seconds, so this screen cannot become the busiest client in the system."
           >
@@ -779,6 +900,7 @@ export default function ObservePage() {
           {/* ------------------------------------------------------------ */}
           <div style={{ height: "var(--space-3)" }} />
           <Section
+            id="observe-activity"
             title="Activity"
             description="Jobs and transitions, newest first. A job that sits at queued or running is the first thing to look at."
             action={
@@ -803,6 +925,7 @@ export default function ObservePage() {
                       <th scope="col">Progress</th>
                       <th scope="col">Elapsed</th>
                       <th scope="col">Where</th>
+                      <th scope="col">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -814,6 +937,9 @@ export default function ObservePage() {
                               column worth 8 characters of width on a screen
                               that needs room for the queue and the stage. */}
                           <div className="ds-field__hint">{job.kind}</div>
+                          {job.created_by && (
+                            <div className="ds-field__hint">by {job.created_by}</div>
+                          )}
                         </td>
                         <td data-label="Status">
                           <span className={`ds-badge ${statusTone(job.status)}`}>{job.status}</span>
@@ -856,6 +982,21 @@ export default function ObservePage() {
                             "—"
                           )}
                         </td>
+                        <td data-label="Actions">
+                          {job.can_cancel && (job.status === "queued" || job.status === "running") ? (
+                            <button
+                              type="button"
+                              className="ds-btn ds-btn--secondary ds-btn--sm"
+                              onClick={() => killJob(job)}
+                              disabled={cancellingJob === job.id}
+                              title="Stop this job at its next checkpoint"
+                            >
+                              {cancellingJob === job.id ? "Killing…" : "Kill job"}
+                            </button>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -875,6 +1016,7 @@ export default function ObservePage() {
           {/* ------------------------------------------------------------ */}
           <div style={{ height: "var(--space-3)" }} />
           <Section
+            id="observe-events"
             title="Event stream"
             description="Every state transition, with the actor and the structured detail. Filter by risk to see only what might need action."
             action={
@@ -886,7 +1028,10 @@ export default function ObservePage() {
                     role="tab"
                     className="ds-tab"
                     aria-selected={eventFilter === value}
-                    onClick={() => setEventFilter(value)}
+                    onClick={() => {
+                      setEventFilter(value);
+                      updateParam("severity", value === "all" ? null : value);
+                    }}
                   >
                     {value === "all" ? "All" : SEVERITY_LABEL[value]}
                   </button>
@@ -944,6 +1089,7 @@ export default function ObservePage() {
           {/* ------------------------------------------------------------ */}
           <div style={{ height: "var(--space-3)" }} />
           <Section
+            id="observe-model-usage"
             title="Model usage"
             description={`Calls recorded in the last ${windowHours} hour(s). Failure is recorded as a failure, never as a zero.`}
           >
@@ -1053,7 +1199,7 @@ export default function ObservePage() {
               alignItems: "start",
             }}
           >
-            <Section title="Corpus" description="Where the documents and the graph stand.">
+            <Section id="observe-corpus" title="Corpus" description="Where the documents and the graph stand.">
               <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-2)" }}>
                 <div>
                   <p className="ds-field__hint" style={{ margin: 0 }}>Documents by status</p>
@@ -1104,6 +1250,7 @@ export default function ObservePage() {
             </Section>
 
             <Section
+              id="observe-defects"
               title="Defects"
               description="Conditions that indicate something is wrong rather than busy."
             >
@@ -1168,7 +1315,7 @@ export default function ObservePage() {
           {snapshot.activity.discovery_runs.length > 0 && (
             <>
               <div style={{ height: "var(--space-3)" }} />
-              <Section title="Recent crawls" description="Discovery runs, with what each one found and what it was refused.">
+              <Section id="observe-crawls" title="Recent crawls" description="Discovery runs, with what each one found and what it was refused.">
                 <div className="ds-table-wrap">
                   <table className="ds-table ds-table--stack">
                     <thead>
@@ -1182,6 +1329,7 @@ export default function ObservePage() {
                         <th scope="col">Blocked</th>
                         <th scope="col">robots.txt</th>
                         <th scope="col">Duration</th>
+                        <th scope="col">Actions</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1206,6 +1354,21 @@ export default function ObservePage() {
                           <td data-label="Duration">
                             {run.duration_ms ? duration(Math.round(run.duration_ms / 1000)) : "—"}
                           </td>
+                          <td data-label="Actions">
+                            {run.can_cancel && (run.status === "queued" || run.status === "running") ? (
+                              <button
+                                type="button"
+                                className="ds-btn ds-btn--secondary ds-btn--sm"
+                                onClick={() => killCrawl(run)}
+                                disabled={cancellingJob === run.id}
+                                title="Stop this crawl after its current chunk"
+                              >
+                                {cancellingJob === run.id ? "Killing…" : "Kill crawl"}
+                              </button>
+                            ) : (
+                              "—"
+                            )}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -1216,8 +1379,8 @@ export default function ObservePage() {
           )}
 
           <p className="ds-field__hint" style={{ marginTop: "var(--space-4)" }}>
-            Read-only. Nothing on this screen writes, retries or repairs — a monitor that
-            changes the system is not a monitor. Snapshot built in {snapshot.duration_ms} ms at{" "}
+            Read-only except for killing a job or crawl. Nothing here retries, repairs or edits
+            content — a monitor that changes the system is not a monitor. Snapshot built in {snapshot.duration_ms} ms at{" "}
             {new Date(snapshot.generated_at).toLocaleTimeString()}.
             {snapshot.health.database.size_bytes ? ` Instance database: ${bytes(snapshot.health.database.size_bytes)}.` : ""}
           </p>

@@ -91,11 +91,13 @@ re-extract just that document after tuning.
 | POST | `/instances/{id}/sites/{site_id}/discover` | Start a background discovery run |
 | GET | `/instances/{id}/discovery-runs` | Run history with outcomes |
 | GET | `/instances/{id}/discovery-runs/{run_id}` | One run's full report |
+| POST | `…/discovery-runs/{run_id}/cancel` | Kill a queued/running crawl (its author or an administrator); stops after the current chunk |
 | GET | `/instances/{id}/documents` | The registry. `?site_id=` restricts to one source (`site_id=none` for documents with no source) |
 | POST | `…/documents/upload` | Upload files or a zip as candidates (multipart: `files`, optional `source_name` / `source_id`). Returns **202** with a `job_id` |
 | GET | `…/documents/upload-limits` | What this deployment accepts, so a UI can state it before an upload starts |
 | GET | `…/jobs/{job_id}` | Progress of one long operation. `detail.dispatched_to` says whether it went to the queue or ran in-process |
 | GET | `…/jobs` | Recent jobs, newest first |
+| POST | `…/jobs/{job_id}/cancel` | Kill a queued/running job. The job's author or an administrator (`job.cancel`); optional `{"reason": "…"}`. The row is marked `cancelled` at once and the work unwinds at its next checkpoint |
 | GET/PATCH/DELETE | `/instances/{id}/documents/{document_id}` | Read / decide / remove |
 | PATCH | `…/documents/{document_id}/content` | Correct the source text (new version) |
 | GET | `…/documents/{document_id}/versions` | Version history |
@@ -335,7 +337,7 @@ deltas, and only runs a significance test when the sample supports one.
 | Group | Paths | Purpose |
 |---|---|---|
 | `auth` | 9 | Session, password, OAuth discovery |
-| `system` | 4 | Deployment status (`/api/v1/system/info`); the documented settings catalogue (`GET /api/v1/system/settings`); setting updates (`PATCH /api/v1/system/settings` with `{"values": {"KEY": value-or-null}}`, `PUT /api/v1/system/settings/{key}` with `{"value": …}`). Overrides are stored in `app_settings.override_value`; secrets are write-only. Instance settings use the existing `/kb/instances/{id}/settings/search|governance` endpoints |
+| `system` | 5 | Deployment status (`/api/v1/system/info`); active jobs across every knowledge base with kill (`GET /api/v1/system/jobs`, administrators); the documented settings catalogue (`GET /api/v1/system/settings`); setting updates (`PATCH /api/v1/system/settings` with `{"values": {"KEY": value-or-null}}`, `PUT /api/v1/system/settings/{key}` with `{"value": …}`). Overrides are stored in `app_settings.override_value`; secrets are write-only. Instance settings use the existing `/kb/instances/{id}/settings/search|governance` endpoints |
 
 The retired single-tenant surfaces (websites, topics, legacy cards, legacy graph,
 vector store, analytics, alerts, agentic content, sources, trust, curation,

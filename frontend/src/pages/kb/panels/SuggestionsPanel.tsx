@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { kbGet, kbPost, statusTone, formatDate } from "../kbApi";
+import { useFeedback } from "../../../components/Feedback";
 import type { KBInstance } from "../WorkspacePage";
 
 interface Suggestion {
@@ -81,6 +82,9 @@ export default function SuggestionsPanel({ instance, onChanged }: { instance: KB
   const [statusFilter, setStatusFilter] = useState(() => readStatus(statusParam));
   const [typeFilter, setTypeFilter] = useState(() => readType(typeParam));
   const [chosen, setChosen] = useState<Record<string, string>>({});
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [pendingId, setPendingId] = useState<string | null>(null);
+  const feedback = useFeedback();
 
   const load = async () => {
     setLoading(true);
@@ -91,6 +95,10 @@ export default function SuggestionsPanel({ instance, onChanged }: { instance: KB
       setSuggestions(data.suggestions);
       setGrouped(data.grouped);
       setError(null);
+      const firstPending = data.suggestions.find((item) => item.status === "pending");
+      if (firstPending) {
+        setExpanded((current) => (Object.keys(current).length ? current : { [firstPending.id]: true }));
+      }
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -159,6 +167,24 @@ export default function SuggestionsPanel({ instance, onChanged }: { instance: KB
     }
   };
 
+  // Per-suggestion pending state: one decision in flight must not disable the
+  // rest of the queue or look like a global freeze.
+  const runItem = async (id: string, fn: () => Promise<any>, success: string) => {
+    setPendingId(id);
+    setError(null);
+    setNotice(null);
+    try {
+      await fn();
+      setNotice(success);
+      await load();
+      await onChanged();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setPendingId(null);
+    }
+  };
+
   const summariseNewCard = async (pageId: string, title: string) => {
     try {
       const page = await kbGet<{ sections: Record<string, { name: string }> }>(
@@ -193,31 +219,49 @@ export default function SuggestionsPanel({ instance, onChanged }: { instance: KB
       body.reason = `Arbitrated in favour of ${value}`;
     }
     const isNewCard = suggestion.suggestion_type === "new_card";
-    run(async () => {
-      const result = await kbPost<any>(
-        `/instances/${instance.id}/suggestions/${suggestion.id}/accept`,
-        body
-      );
-      const pageId = result?.suggestion?.payload?.page_id;
-      if (isNewCard && pageId) {
-        await summariseNewCard(pageId, suggestion.title);
-      }
-      return result;
-    }, "Suggestion accepted.");
+    runItem(
+      suggestion.id,
+      async () => {
+        const result = await kbPost<any>(
+          `/instances/${instance.id}/suggestions/${suggestion.id}/accept`,
+          body
+        );
+        const pageId = result?.suggestion?.payload?.page_id;
+        if (isNewCard && pageId) {
+          await summariseNewCard(pageId, suggestion.title);
+        }
+        return result;
+      },
+      "Suggestion accepted."
+    );
   };
 
-  const dismiss = (suggestion: Suggestion) => {
-    const reason = window.prompt("Reason for dismissal (recorded with the suggestion and not re-proposed for the same evidence):");
+  const dismiss = async (suggestion: Suggestion) => {
+    const reason = await feedback.prompt({
+      title: "Dismiss this suggestion?",
+      body: "The reason is recorded with the suggestion and it is not re-proposed for the same evidence.",
+      label: "Reason for dismissal",
+      required: true,
+      multiline: true,
+    });
     if (reason === null) return;
-    run(
+    runItem(
+      suggestion.id,
       () => kbPost(`/instances/${instance.id}/suggestions/${suggestion.id}/dismiss`, { reason }),
       "Suggestion dismissed."
     );
   };
 
-  const revert = (suggestion: Suggestion) => {
-    if (!window.confirm("Revert this applied suggestion? The card change, merge, or ontology patch will be undone and the action logged.")) return;
-    run(
+  const revert = async (suggestion: Suggestion) => {
+    const ok = await feedback.confirm({
+      title: "Revert this applied suggestion?",
+      body: "The card change, merge, or ontology patch will be undone and the action logged.",
+      confirmLabel: "Revert",
+      danger: true,
+    });
+    if (!ok) return;
+    runItem(
+      suggestion.id,
       () => kbPost(`/instances/${instance.id}/suggestions/${suggestion.id}/revert`, { reason: "Reverted from the review queue" }),
       "Suggestion reverted."
     );
@@ -226,6 +270,15 @@ export default function SuggestionsPanel({ instance, onChanged }: { instance: KB
   if (loading) return <div className="ds-skeleton" style={{ height: "10rem" }} />;
 
   const pendingCount = suggestions.filter((s) => s.status === "pending").length;
+
+  const countBy = (pick: (s: Suggestion) => string) =>
+    suggestions.reduce<Record<string, number>>((acc, item) => {
+      const key = pick(item);
+      acc[key] = (acc[key] || 0) + 1;
+      return acc;
+    }, {});
+  const statusCounts = countBy((s) => s.status);
+  const typeCounts = countBy((s) => s.suggestion_type);
 
   return (
     <div>
@@ -258,7 +311,7 @@ export default function SuggestionsPanel({ instance, onChanged }: { instance: KB
               disabled={busy}
               onClick={() => run(() => kbPost(`/instances/${instance.id}/suggestions/generate`), "Suggestion scan complete.")}
             >
-              Scan for suggestions
+              Generate suggestions
             </button>
             <button
               type="button"
@@ -266,20 +319,42 @@ export default function SuggestionsPanel({ instance, onChanged }: { instance: KB
               disabled={busy}
               onClick={() => run(() => kbPost(`/instances/${instance.id}/suggestions/auto-accept`), "Auto-accept pass complete.")}
             >
-              Apply auto-accept
+              Auto-accept
             </button>
           </div>
         </div>
 
-        <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap", marginTop: "var(--space-3)" }}>
-          <select value={statusFilter} onChange={(e) => updateFilters({ status: e.target.value })} aria-label="Filter by status">
-            <option value="all">All statuses</option>
-            {STATUSES.map((s) => <option key={s} value={s}>{s.replace("_", " ")}</option>)}
-          </select>
-          <select value={typeFilter} onChange={(e) => updateFilters({ type: e.target.value })} aria-label="Filter by type">
-            <option value="all">All types</option>
-            {TYPES.map((t) => <option key={t} value={t}>{t.replace("_", " ")}</option>)}
-          </select>
+        <div style={{ display: "grid", gap: "var(--space-2)", marginTop: "var(--space-3)" }}>
+          <div className="ds-chip-row" role="group" aria-label="Filter by status">
+            <span className="ds-field__hint" style={{ margin: 0 }}>Status</span>
+            {["all", ...STATUSES].map((status) => (
+              <button
+                key={status}
+                type="button"
+                className="ds-chip"
+                aria-pressed={statusFilter === status}
+                onClick={() => updateFilters({ status })}
+              >
+                {status === "all" ? "all statuses" : status.replace("_", " ")}
+                <span className="ds-badge">{status === "all" ? suggestions.length : statusCounts[status] || 0}</span>
+              </button>
+            ))}
+          </div>
+          <div className="ds-chip-row" role="group" aria-label="Filter by type">
+            <span className="ds-field__hint" style={{ margin: 0 }}>Type</span>
+            {["all", ...TYPES].map((type) => (
+              <button
+                key={type}
+                type="button"
+                className="ds-chip"
+                aria-pressed={typeFilter === type}
+                onClick={() => updateFilters({ type })}
+              >
+                {type === "all" ? "all types" : type.replace("_", " ")}
+                <span className="ds-badge">{type === "all" ? suggestions.length : typeCounts[type] || 0}</span>
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -287,7 +362,26 @@ export default function SuggestionsPanel({ instance, onChanged }: { instance: KB
         <div className="ds-empty">
           <i className="fa-solid fa-inbox" aria-hidden="true" />
           <p>No suggestions match this filter.</p>
-          <p>Run a scan after ingesting a document, or clear the filters.</p>
+          <p>Generate suggestions after ingesting a document, or clear the filters.</p>
+          <div style={{ display: "flex", gap: "var(--space-2)", justifyContent: "center", flexWrap: "wrap", marginTop: "var(--space-2)" }}>
+            {(statusFilter !== DEFAULT_STATUS || typeFilter !== "all") && (
+              <button
+                type="button"
+                className="ds-btn ds-btn--secondary ds-btn--sm"
+                onClick={() => updateFilters({ status: DEFAULT_STATUS, type: "all" })}
+              >
+                Clear filters
+              </button>
+            )}
+            <button
+              type="button"
+              className="ds-btn ds-btn--primary ds-btn--sm"
+              disabled={busy}
+              onClick={() => run(() => kbPost(`/instances/${instance.id}/suggestions/generate`), "Suggestion scan complete.")}
+            >
+              <i className="fa-solid fa-wand-magic-sparkles" aria-hidden="true" /> Generate suggestions
+            </button>
+          </div>
         </div>
       ) : (
         Object.entries(filteredGroups).map(([group, rows]) => (
@@ -300,10 +394,14 @@ export default function SuggestionsPanel({ instance, onChanged }: { instance: KB
               {rows.map((suggestion) => {
                 const options = (suggestion.payload?.options || []).map((v: any) => String(v));
                 const canRevert = ["applied", "auto_accepted"].includes(suggestion.status);
+                const itemBusy = pendingId === suggestion.id;
+                const isOpen = Boolean(expanded[suggestion.id]);
+                const evidenceCount = suggestion.reasoning?.evidence?.length ?? 0;
+                const selectedOption = chosen[suggestion.id] || options[0] || "";
                 return (
                   <article key={suggestion.id} style={{ border: "var(--border-width) solid var(--color-border)", padding: "var(--space-3)" }}>
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)", justifyContent: "space-between" }}>
-                      <div style={{ flex: "1 1 20rem" }}>
+                    <div className="kb-suggestion-summary">
+                      <div style={{ flex: "1 1 22rem", minWidth: 0 }}>
                         <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-1)", marginBottom: "var(--space-1)" }}>
                           <span className="ds-badge ds-badge--info">{suggestion.suggestion_type.replace("_", " ")}</span>
                           <span className={`ds-badge ${confidenceTone(suggestion.confidence)}`}>
@@ -314,13 +412,98 @@ export default function SuggestionsPanel({ instance, onChanged }: { instance: KB
                         </div>
                         <h4 style={{ margin: "0 0 var(--space-1)" }}>{suggestion.title}</h4>
                         {suggestion.summary && <p style={{ margin: "0 0 var(--space-2)", color: "var(--color-text-secondary)" }}>{suggestion.summary}</p>}
+                        {suggestion.suggestion_type === "contradiction" && options.length > 0 && (
+                          <fieldset style={{ border: 0, padding: 0, margin: "0 0 var(--space-2)" }}>
+                            <legend className="ds-field__hint" style={{ marginBottom: "var(--space-1)" }}>
+                              Which value should the graph keep?
+                            </legend>
+                            <div style={{ display: "grid", gap: "var(--space-1)" }}>
+                              {options.map((option: string) => (
+                                <label
+                                  key={option}
+                                  style={{
+                                    display: "flex",
+                                    gap: "var(--space-2)",
+                                    alignItems: "center",
+                                    padding: "var(--space-1) var(--space-2)",
+                                    border: "var(--border-width) solid var(--color-border)",
+                                    cursor: "pointer",
+                                  }}
+                                >
+                                  <input
+                                    type="radio"
+                                    name={`contradiction-${suggestion.id}`}
+                                    checked={selectedOption === option}
+                                    onChange={() => setChosen({ ...chosen, [suggestion.id]: option })}
+                                    disabled={itemBusy || suggestion.status !== "pending"}
+                                  />
+                                  <span>{option}</span>
+                                </label>
+                              ))}
+                            </div>
+                          </fieldset>
+                        )}
+                        {suggestion.suggestion_type === "entity_merge" && (
+                          <p className="ds-field__hint" style={{ margin: "0 0 var(--space-1)" }}>
+                            Merge “{suggestion.payload?.source_name}” into “{suggestion.payload?.target_name}”.
+                          </p>
+                        )}
+                        {suggestion.suggestion_type === "ontology_refinement" && suggestion.payload?.patch && (
+                          <p className="ds-field__hint" style={{ margin: "0 0 var(--space-1)" }}>
+                            Patch: {suggestion.payload.patch.op} {suggestion.payload.patch.name}
+                            {suggestion.payload.patch.entity_type ? ` on ${suggestion.payload.patch.entity_type}` : ""}
+                          </p>
+                        )}
+                        {suggestion.resolution_reason && (
+                          <p className="ds-field__hint" style={{ margin: "var(--space-1) 0 0" }}>Resolution: {suggestion.resolution_reason}</p>
+                        )}
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: "12rem" }}>
+                        {suggestion.status === "pending" && (
+                          <>
+                            <button
+                              type="button"
+                              className="ds-btn ds-btn--primary ds-btn--sm"
+                              onClick={() => accept(suggestion)}
+                              disabled={busy || itemBusy}
+                            >
+                              {itemBusy ? "Applying…" : "Accept"}
+                            </button>
+                            <button
+                              type="button"
+                              className="ds-btn ds-btn--secondary ds-btn--sm"
+                              onClick={() => dismiss(suggestion)}
+                              disabled={busy || itemBusy}
+                            >
+                              Dismiss with reason
+                            </button>
+                          </>
+                        )}
+                        {canRevert && (
+                          <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => revert(suggestion)} disabled={busy || itemBusy}>
+                            {itemBusy ? "Reverting…" : "Revert"}
+                          </button>
+                        )}
+                        <span className="ds-field__hint">Created {formatDate(suggestion.created_at)}</span>
+                      </div>
+                    </div>
 
-                        {/* The decision needs reasons, evidence and consequences,
-                            not a one-line justification. Everything here comes
-                            from the server's reasoning block, which is computed
-                            from the graph rather than asserted. */}
-                        {suggestion.reasoning ? (
-                          <div>
+                    {suggestion.reasoning ? (
+                      <>
+                        <button
+                          type="button"
+                          className="ds-btn ds-btn--ghost ds-btn--sm"
+                          style={{ marginTop: "var(--space-2)" }}
+                          aria-expanded={isOpen}
+                          onClick={() => setExpanded((current) => ({ ...current, [suggestion.id]: !isOpen }))}
+                        >
+                          <i className={`fa-solid ${isOpen ? "fa-chevron-up" : "fa-chevron-down"}`} aria-hidden="true" />{" "}
+                          {isOpen
+                            ? "Hide reasoning & evidence"
+                            : `Show reasoning & evidence${evidenceCount ? ` (${evidenceCount})` : ""}`}
+                        </button>
+                        {isOpen && (
+                          <div style={{ marginTop: "var(--space-2)" }}>
                             <dl
                               style={{
                                 display: "grid",
@@ -444,59 +627,14 @@ export default function SuggestionsPanel({ instance, onChanged }: { instance: KB
                                 </ul>
                               </div>
                             )}
-
-                            {suggestion.suggestion_type === "ontology_refinement" && suggestion.payload?.patch && (
-                              <p className="ds-field__hint" style={{ margin: "0 0 var(--space-1)" }}>
-                                Patch: {suggestion.payload.patch.op} {suggestion.payload.patch.name}
-                                {suggestion.payload.patch.entity_type ? ` on ${suggestion.payload.patch.entity_type}` : ""}
-                              </p>
-                            )}
-                            {suggestion.suggestion_type === "entity_merge" && (
-                              <p className="ds-field__hint" style={{ margin: "0 0 var(--space-1)" }}>
-                                Merge “{suggestion.payload?.source_name}” into “{suggestion.payload?.target_name}”.
-                              </p>
-                            )}
                           </div>
-                        ) : (
-                          suggestion.justification && (
-                            <p className="ds-field__hint" style={{ margin: 0 }}>{suggestion.justification}</p>
-                          )
                         )}
-                        {suggestion.resolution_reason && (
-                          <p className="ds-field__hint" style={{ margin: "var(--space-1) 0 0" }}>Resolution: {suggestion.resolution_reason}</p>
-                        )}
-                      </div>
-                      <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: "12rem" }}>
-                        {suggestion.status === "pending" && (
-                          <>
-                            {suggestion.suggestion_type === "contradiction" && options.length > 0 && (
-                              <label className="ds-field__hint" style={{ display: "block" }}>
-                                Keep
-                                <select
-                                  value={chosen[suggestion.id] || options[0]}
-                                  onChange={(e) => setChosen({ ...chosen, [suggestion.id]: e.target.value })}
-                                  style={{ display: "block", width: "100%" }}
-                                >
-                                  {options.map((option: string) => <option key={option} value={option}>{option}</option>)}
-                                </select>
-                              </label>
-                            )}
-                            <button type="button" className="ds-btn ds-btn--primary ds-btn--sm" onClick={() => accept(suggestion)} disabled={busy}>
-                              Accept
-                            </button>
-                            <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => dismiss(suggestion)} disabled={busy}>
-                              Dismiss with reason
-                            </button>
-                          </>
-                        )}
-                        {canRevert && (
-                          <button type="button" className="ds-btn ds-btn--danger ds-btn--sm" onClick={() => revert(suggestion)} disabled={busy}>
-                            Revert
-                          </button>
-                        )}
-                        <span className="ds-field__hint">Created {formatDate(suggestion.created_at)}</span>
-                      </div>
-                    </div>
+                      </>
+                    ) : (
+                      suggestion.justification && (
+                        <p className="ds-field__hint" style={{ margin: "var(--space-1) 0 0" }}>{suggestion.justification}</p>
+                      )
+                    )}
                   </article>
                 );
               })}

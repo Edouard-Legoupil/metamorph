@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { useFeedback } from "../../../components/Feedback";
 import { formatDate, kbDelete, kbDownload, kbGet, kbPatch, kbPost, readFileText, statusTone } from "../kbApi";
 import type { KBInstance } from "../WorkspacePage";
 
@@ -177,6 +179,25 @@ export default function FrameworksPanel({
     component: FrameworkComponent;
     mappings: DocumentMapping[];
   } | null>(null);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const feedback = useFeedback();
+  const tabParam = searchParams.get("fw_tab");
+  const [tab, setTab] = useState<"frameworks" | "score" | "runs">(
+    tabParam === "score" || tabParam === "runs" ? tabParam : "frameworks"
+  );
+  const selectTab = (next: "frameworks" | "score" | "runs") => {
+    setTab(next);
+    const params = new URLSearchParams(searchParams);
+    if (next === "frameworks") params.delete("fw_tab");
+    else params.set("fw_tab", next);
+    setSearchParams(params, { replace: true });
+  };
+  const selectFramework = (id: string) => {
+    setSelectedId(id);
+    const params = new URLSearchParams(searchParams);
+    params.set("fw", id);
+    setSearchParams(params, { replace: true });
+  };
 
   const documentTitles = useMemo(() => {
     const map: Record<string, string> = {};
@@ -217,12 +238,18 @@ export default function FrameworksPanel({
     const data = await kbGet<{ frameworks: Framework[] }>(`/instances/${instance.id}/frameworks`);
     const list = data.frameworks || [];
     setFrameworks(list);
+    const fromUrl = new URLSearchParams(window.location.search).get("fw");
     setSelectedId((current) => {
       if (preferId && list.some((fw) => fw.id === preferId)) return preferId;
       if (current && list.some((fw) => fw.id === current)) return current;
+      if (fromUrl && list.some((fw) => fw.id === fromUrl)) return fromUrl;
       return list[0]?.id || null;
     });
   };
+
+  useEffect(() => {
+    setTab(tabParam === "score" || tabParam === "runs" ? tabParam : "frameworks");
+  }, [tabParam]);
 
   const loadDocuments = async () => {
     const data = await kbGet<{ documents: DocOption[] }>(
@@ -349,7 +376,7 @@ export default function FrameworksPanel({
         `/instances/${instance.id}/frameworks/${detail.id}/new-version`
       );
       await loadFrameworks(data.framework.id);
-      setSelectedId(data.framework.id);
+      selectFramework(data.framework.id);
       setNotice(
         data.framework.cloned === false
           ? `A draft version of “${data.framework.name}” already exists — opening it.`
@@ -449,13 +476,13 @@ export default function FrameworksPanel({
 
   const deleteComponent = async (component: FrameworkComponent) => {
     if (!detail) return;
-    if (
-      !window.confirm(
-        `Delete component ${component.code} — ${component.title}? Its descendants and links are deleted too.`
-      )
-    ) {
-      return;
-    }
+    const ok = await feedback.confirm({
+      title: `Delete component ${component.code} — ${component.title}?`,
+      body: "Its descendants and links are deleted too.",
+      confirmLabel: "Delete",
+      danger: true,
+    });
+    if (!ok) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -535,14 +562,12 @@ export default function FrameworksPanel({
 
   const publishFramework = async () => {
     if (!detail) return;
-    if (
-      !window.confirm(
-        `Publish “${detail.name}” v${detail.version}? A published version is immutable — ` +
-          "further edits create a new version, because scores stay attributable to this wording."
-      )
-    ) {
-      return;
-    }
+    const ok = await feedback.confirm({
+      title: `Publish “${detail.name}” v${detail.version}?`,
+      body: "A published version is immutable — further edits create a new version, because scores stay attributable to this wording.",
+      confirmLabel: "Publish",
+    });
+    if (!ok) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -635,7 +660,7 @@ export default function FrameworksPanel({
         if (forDetail) setSelectedRunId(forDetail.run.id);
       } else if (last) {
         await loadFrameworks(last.framework.id);
-        setSelectedId(last.framework.id);
+        selectFramework(last.framework.id);
       }
       setNotice(
         failed.length > 0
@@ -644,6 +669,7 @@ export default function FrameworksPanel({
           : `Scored ${selectedDocIds.length} document(s) against ${outcomes.length} framework(s): ` +
               `${totalScores} score(s), ${totalUnverified} unverified quote(s).`
       );
+      selectTab("runs");
       await onChanged();
     } catch (err: any) {
       setError(err.message);
@@ -682,6 +708,25 @@ export default function FrameworksPanel({
         </p>
       </div>
 
+      <div className="ds-tabs" role="tablist" aria-label="Framework workflow" style={{ marginBottom: "var(--space-3)" }}>
+        {([
+          ["frameworks", "Frameworks & components"],
+          ["score", "Score documents"],
+          ["runs", "Mapping runs"],
+        ] as Array<[typeof tab, string]>).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            className="ds-tab"
+            aria-selected={tab === key}
+            onClick={() => selectTab(key)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
       {error && (
         <div className="ds-alert ds-alert--danger" role="alert">
           <i className="fa-solid fa-triangle-exclamation" aria-hidden="true" />
@@ -706,6 +751,8 @@ export default function FrameworksPanel({
       {/* ---------------------------------------------------------------- */}
       {/* Frameworks                                                        */}
       {/* ---------------------------------------------------------------- */}
+      {tab === "frameworks" && (
+        <>
       <section className="ds-card" style={{ marginBottom: "var(--space-4)" }}>
         <div className="ds-card__header" style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
           <div>
@@ -729,7 +776,7 @@ export default function FrameworksPanel({
               onClick={() => setShowImport((value) => !value)}
               disabled={busy}
             >
-              <i className="fa-solid fa-file-import" aria-hidden="true" /> Import vocabulary
+              <i className="fa-solid fa-file-import" aria-hidden="true" /> Import framework
             </button>
           </div>
         </div>
@@ -931,7 +978,7 @@ export default function FrameworksPanel({
                         type="button"
                         className="ds-btn ds-btn--ghost ds-btn--sm"
                         aria-pressed={framework.id === selectedId}
-                        onClick={() => setSelectedId(framework.id)}
+                        onClick={() => selectFramework(framework.id)}
                       >
                         {framework.id === selectedId ? "Selected" : "Open"}
                       </button>
@@ -1259,6 +1306,12 @@ export default function FrameworksPanel({
             </section>
           )}
 
+        </>
+      )}
+        </>
+      )}
+      {tab === "score" && (
+        <>
           {/* ------------------------------------------------------------ */}
           {/* Scoring                                                      */}
           {/* ------------------------------------------------------------ */}
@@ -1343,7 +1396,12 @@ export default function FrameworksPanel({
                 : `Score ${selectedDocIds.length || ""} document(s) against ${targetFrameworks.length || ""} framework(s)`}
             </button>
 
-            <div style={{ marginTop: "var(--space-4)" }}>
+          </section>
+        </>
+      )}
+      {tab === "runs" && (
+        <section className="ds-card" style={{ marginBottom: "var(--space-4)" }}>
+            <div style={{ marginTop: 0 }}>
               <h4 style={{ marginTop: 0 }}>Mapping runs</h4>
               {runs.length === 0 ? (
                 <p className="ds-field__hint">No scoring run yet for this framework version.</p>
@@ -1449,8 +1507,7 @@ export default function FrameworksPanel({
                 </div>
               )}
             </div>
-          </section>
-        </>
+        </section>
       )}
     </div>
   );

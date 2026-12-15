@@ -9,6 +9,7 @@
 
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import React from "react";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const kbGet = vi.fn();
@@ -30,6 +31,10 @@ vi.mock("../kbApi", () => ({
 }));
 
 import FrameworksPanel from "./FrameworksPanel";
+
+function renderPanel(node: React.ReactElement) {
+  return render(<MemoryRouter>{node}</MemoryRouter>);
+}
 
 const instance = { id: "kbi_test", name: "KB" } as any;
 
@@ -233,7 +238,7 @@ beforeEach(() => {
 
 describe("FrameworksPanel", () => {
   it("explains what a framework is and lists the frameworks", async () => {
-    render(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
+    renderPanel(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
     expect(await screen.findByRole("heading", { name: /Frameworks & document mapping/i })).toBeInTheDocument();
     expect(screen.getByText(/separate from the ontology/i)).toBeInTheDocument();
     expect((await screen.findAllByText("GCM Objectives")).length).toBeGreaterThan(0);
@@ -242,7 +247,7 @@ describe("FrameworksPanel", () => {
   });
 
   it("opens a framework, shows its components and asks which documents are evidence", async () => {
-    render(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
+    renderPanel(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
     expect(await screen.findByText("Components of GCM Objectives v1")).toBeInTheDocument();
     expect(screen.getByText("Asylum access")).toBeInTheDocument();
 
@@ -261,7 +266,11 @@ describe("FrameworksPanel", () => {
   });
 
   it("shows an existing run summary with bands and per-document top components", async () => {
-    render(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
+    renderPanel(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
+    const runsTab = await screen.findByRole("tab", { name: /Mapping runs/i });
+    await act(async () => {
+      fireEvent.click(runsTab);
+    });
     expect(await screen.findByText("Run summary")).toBeInTheDocument();
     expect(screen.getByText("documents: 1")).toBeInTheDocument();
     expect(screen.getByText("scores: 2")).toBeInTheDocument();
@@ -272,7 +281,11 @@ describe("FrameworksPanel", () => {
 
   it("scores selected ingested documents through a new mapping run", async () => {
     const onChanged = vi.fn().mockResolvedValue(undefined);
-    render(<FrameworksPanel instance={instance} onChanged={onChanged} />);
+    renderPanel(<FrameworksPanel instance={instance} onChanged={onChanged} />);
+    const scoreTab = await screen.findByRole("tab", { name: /Score documents/i });
+    await act(async () => {
+      fireEvent.click(scoreTab);
+    });
     const doc = await screen.findByLabelText("Annual Results Report 2025");
     // Only ingested documents are selectable.
     expect(screen.queryByLabelText("Unvalidated brief")).not.toBeInTheDocument();
@@ -304,7 +317,7 @@ describe("FrameworksPanel", () => {
   });
 
   it("publishes a draft framework after confirmation", async () => {
-    render(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
+    renderPanel(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
     await screen.findAllByText("GCM Objectives");
     const openButtons = screen.getAllByRole("button", { name: /^Open$/ });
     await act(async () => {
@@ -324,7 +337,7 @@ describe("FrameworksPanel", () => {
   });
 
   it("adds components parsed from the textarea", async () => {
-    render(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
+    renderPanel(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
     await screen.findAllByText("GCM Objectives");
     const openButtons = screen.getAllByRole("button", { name: /^Open$/ });
     await act(async () => {
@@ -380,14 +393,18 @@ describe("FrameworksPanel", () => {
         : baseGet(path)
     );
 
-    render(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
+    renderPanel(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
+    const scoreTab = await screen.findByRole("tab", { name: /Score documents/i });
+    await act(async () => {
+      fireEvent.click(scoreTab);
+    });
     const doc = await screen.findByLabelText("Annual Results Report 2025");
     await act(async () => {
       fireEvent.click(doc);
     });
 
-    const gcm = screen.getAllByLabelText("Score against GCM Objectives v1")[0];
-    const results = screen.getByLabelText("Score against Results Framework v1");
+    const gcm = screen.getByLabelText("Use GCM Objectives v1 for scoring");
+    const results = screen.getByLabelText("Use Results Framework v1 for scoring");
     await act(async () => {
       fireEvent.click(gcm);
       fireEvent.click(results);
@@ -414,7 +431,7 @@ describe("FrameworksPanel", () => {
   });
 
   it("edits a draft framework's details", async () => {
-    render(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
+    renderPanel(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
     await screen.findAllByText("GCM Objectives");
     await act(async () => {
       fireEvent.click(screen.getAllByRole("button", { name: /^Open$/ })[0]);
@@ -441,7 +458,7 @@ describe("FrameworksPanel", () => {
   });
 
   it("clones a published framework into a new draft version", async () => {
-    render(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
+    renderPanel(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
     expect(await screen.findByRole("button", { name: /New version to edit/i })).toBeInTheDocument();
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: /New version to edit/i }));
@@ -453,7 +470,7 @@ describe("FrameworksPanel", () => {
   });
 
   it("exports the selected framework as JSON and YAML", async () => {
-    render(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
+    renderPanel(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
     await screen.findByRole("button", { name: /Export JSON/i });
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: /Export JSON/i }));
@@ -476,10 +493,10 @@ describe("FrameworksPanel", () => {
   });
 
   it("imports a framework definition file as a draft", async () => {
-    render(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
+    renderPanel(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
     await screen.findAllByText("GCM Objectives");
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /Import vocabulary/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Import framework/i }));
     });
     const fileInput = screen.getByLabelText(/Framework file/i);
     const file = new File(['{"format":"metamorph.framework/v1"}'], "framework.json", {
@@ -502,7 +519,7 @@ describe("FrameworksPanel", () => {
   });
 
   it("edits and deletes a component in a draft", async () => {
-    render(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
+    renderPanel(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
     await screen.findAllByText("GCM Objectives");
     await act(async () => {
       fireEvent.click(screen.getAllByRole("button", { name: /^Open$/ })[0]);
@@ -537,7 +554,7 @@ describe("FrameworksPanel", () => {
   });
 
   it("creates a draft framework from the form", async () => {
-    render(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
+    renderPanel(<FrameworksPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} />);
     await screen.findAllByText("GCM Objectives");
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: /New framework/i }));

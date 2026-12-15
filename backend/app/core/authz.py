@@ -46,6 +46,7 @@ SUGGESTION_RESOLVE = "suggestion.resolve"
 RELATION_MANAGE = "relation.manage"
 SEARCH_READ = "search.read"
 PULSE_READ = "pulse.read"
+JOB_CANCEL = "job.cancel"
 
 ALL_PERMISSIONS: tuple = (
     INSTANCE_READ,
@@ -66,6 +67,7 @@ ALL_PERMISSIONS: tuple = (
     RELATION_MANAGE,
     SEARCH_READ,
     PULSE_READ,
+    JOB_CANCEL,
 )
 
 _VIEWER: Set[str] = {
@@ -82,6 +84,7 @@ _EDITOR: Set[str] = _VIEWER | {
     CARD_EDIT,
     CARD_LOCK,
     RELATION_MANAGE,
+    JOB_CANCEL,
 }
 
 _ADMIN: Set[str] = _EDITOR | {

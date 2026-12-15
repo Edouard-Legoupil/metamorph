@@ -61,10 +61,12 @@ export default function OverviewPanel({
   instance,
   journey,
   onChanged,
+  onGoToTab,
 }: {
   instance: KBInstance;
   journey: Journey;
   onChanged: () => Promise<void>;
+  onGoToTab?: (tab: string) => void;
 }) {
   const [metrics, setMetrics] = useState<Metrics | null>(null);
   const [audit, setAudit] = useState<AuditEvent[]>([]);
@@ -110,31 +112,90 @@ export default function OverviewPanel({
   }
 
   const next = journey.next_phase;
+  // Every phase maps to a destination the user can actually reach. The old
+  // mapping returned `action: null` for registry/validation, so the banner
+  // told the user what to do and rendered no button.
   const nextAction = (() => {
-    if (!next) return { label: "Open the wiki", action: null as null | (() => void) };
+    const go = (tab: string, label: string) => ({
+      label,
+      action: onGoToTab ? () => onGoToTab(tab) : null,
+    });
+    if (!next) return { label: "Open the cards", action: onGoToTab ? () => onGoToTab("wiki") : null };
     switch (next.key) {
       case "ontology":
-        return { label: "Apply the UNHCR ontology preset", action: () => run("preset") };
+        return go("ontology", "Open ontology");
       case "templates":
-        return { label: "Generate default card templates", action: () => run("defaults") };
+        return go("templates", "Open card templates");
       case "registry":
+        return go("sites", "Open sources");
       case "validation":
-        return { label: "Open the registry", action: null };
+        return go("candidates", "Review candidates");
       case "ingestion":
       case "indexing":
-        return { label: "Run the pipeline", action: () => run("pipeline") };
+        return { label: busy ? "Working…" : "Ingest & index", action: () => run("pipeline") };
       case "refinement":
+        return go("ontology", "Review ontology proposals");
       case "suggestions":
-        return { label: "Generate suggestions", action: () => run("suggestions") };
+        return go("suggestions", "Open suggestion queue");
+      case "consumption":
+        return go("wiki", "Open cards");
       default:
-        return { label: "Continue", action: null };
+        return { label: "Continue", action: onGoToTab ? () => onGoToTab("registry") : null };
     }
   })();
+
+  const attention: Array<{ label: string; detail: string; tab: string; cta: string; tone: string }> = [];
+  const candidatesPending = metrics.registry.by_status?.candidate ?? 0;
+  if (candidatesPending > 0) {
+    attention.push({
+      label: `${candidatesPending} candidate document(s) await review`,
+      detail: "Nothing enters the knowledge base until you validate or reject them.",
+      tab: "candidates",
+      cta: "Review candidates",
+      tone: "ds-alert--info",
+    });
+  }
+  if (metrics.suggestions.pending > 0) {
+    attention.push({
+      label: `${metrics.suggestions.pending} suggestion(s) await a decision`,
+      detail: "Accept, dismiss with a reason, or resolve contradictions.",
+      tab: "suggestions",
+      cta: "Open suggestion queue",
+      tone: "ds-alert--info",
+    });
+  }
+  if (metrics.wiki.stale > 0) {
+    attention.push({
+      label: `${metrics.wiki.stale} card(s) predate the documents that inform them`,
+      detail: "Drafts can be regenerated; approved cards need a curator's review.",
+      tab: "wiki",
+      cta: "Open cards",
+      tone: "ds-alert--warning",
+    });
+  }
+  if ((metrics.registry.ingestion_failures ?? 0) + (metrics.registry.indexing_failures ?? 0) > 0) {
+    attention.push({
+      label: `${(metrics.registry.ingestion_failures ?? 0) + (metrics.registry.indexing_failures ?? 0)} ingestion or indexing failure(s)`,
+      detail: "Open a document to read its extraction record and tune parameters per document.",
+      tab: "registry",
+      cta: "Open documents",
+      tone: "ds-alert--warning",
+    });
+  }
+  if (metrics.ontology.zero_population_types.length > 0) {
+    attention.push({
+      label: `${metrics.ontology.zero_population_types.length} ontology type(s) have no populated entity`,
+      detail: "Candidates for removal — or for a document that actually populates them.",
+      tab: "ontology",
+      cta: "Open ontology",
+      tone: "ds-alert--warning",
+    });
+  }
 
   return (
     <div>
       {error && (
-        <div className="ds-alert ds-alert--danger">
+        <div className="ds-alert ds-alert--danger" role="alert">
           <i className="fa-solid fa-triangle-exclamation" aria-hidden="true" />
           <p className="ds-alert__body">{error}</p>
         </div>
@@ -149,49 +210,99 @@ export default function OverviewPanel({
           </div>
           {nextAction.action && (
             <button type="button" className="ds-btn ds-btn--brand ds-btn--sm" onClick={nextAction.action} disabled={busy}>
-              {busy ? "Working…" : nextAction.label}
+              {nextAction.label}
             </button>
           )}
         </div>
       )}
 
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(13rem, 1fr))", gap: "var(--space-3)", marginBottom: "var(--space-4)" }}>
-        <Metric
-          label="Suggestion acceptance"
-          value={`${number(metrics.suggestions.acceptance_rate)}%`}
-          hint={`${metrics.suggestions.accepted} accepted · ${metrics.suggestions.dismissed} dismissed · ${metrics.suggestions.pending} pending`}
-        />
-        <Metric
-          label="Auto-accept precision"
-          value={`${number(metrics.auto_accept.precision)}%`}
-          hint={`${metrics.auto_accept.accepted} auto-accepted · ${metrics.auto_accept.reverted} reverted · threshold ${metrics.auto_accept.threshold}`}
-        />
-        <Metric
-          label="Entity-resolution precision"
-          value={`${number(metrics.entity_resolution.precision)}%`}
-          hint={`${metrics.entity_resolution.merges} merges · ${metrics.entity_resolution.low_confidence_nodes} low-confidence nodes`}
-        />
-        <Metric
-          label="Graph tiers"
-          value={String(metrics.entity_resolution.asserted ?? 0)}
-          hint={`asserted · ${metrics.entity_resolution.mentioned ?? 0} mentioned (names seen, no claim) · ${metrics.entity_resolution.rejected ?? 0} rejected`}
-        />
-        <Metric
-          label="Ontology coverage"
-          value={`${number(metrics.ontology.coverage)}%`}
-          hint={`${metrics.ontology.populated_types}/${metrics.ontology.entity_types} types populated · ${metrics.ontology.unmapped_signals} unmapped signals`}
-        />
-        <Metric
-          label="Registry"
-          value={String(metrics.registry.documents)}
-          hint={Object.entries(metrics.registry.by_status).map(([k, v]) => `${k} ${v}`).join(" · ")}
-        />
-        <Metric
-          label="Wiki cards"
-          value={String(metrics.wiki.pages)}
-          hint={`${metrics.wiki.approved} approved · ${metrics.wiki.stale} stale · ${metrics.wiki.user_edited} with manual edits`}
-        />
-      </div>
+      {attention.length > 0 && (
+        <section className="ds-card" aria-label="Needs attention">
+          <div className="ds-card__header">
+            <h2 className="ds-card__title">Needs attention</h2>
+            <p className="ds-card__description">Work waiting on a person, first.</p>
+          </div>
+          <div style={{ display: "grid", gap: "var(--space-2)" }}>
+            {attention.map((item) => (
+              <div key={item.label} className={`ds-alert ${item.tone}`} style={{ marginBottom: 0, alignItems: "center" }}>
+                <i className="fa-solid fa-circle-exclamation" aria-hidden="true" />
+                <div style={{ flex: 1 }}>
+                  <p className="ds-alert__title" style={{ marginBottom: 0 }}>{item.label}</p>
+                  <p className="ds-alert__body">{item.detail}</p>
+                </div>
+                {onGoToTab && (
+                  <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => onGoToTab(item.tab)}>
+                    {item.cta}
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <section style={{ marginBottom: "var(--space-4)" }} aria-label="Work to do">
+        <h2 style={{ fontSize: "var(--text-h4)", margin: "0 0 var(--space-2)" }}>Work to do</h2>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(13rem, 1fr))", gap: "var(--space-3)" }}>
+          <Metric
+            label="Pending suggestions"
+            value={String(metrics.suggestions.pending)}
+            hint={`${metrics.suggestions.accepted} accepted · ${metrics.suggestions.dismissed} dismissed`}
+          />
+          <Metric
+            label="Candidates awaiting review"
+            value={String(candidatesPending)}
+            hint={`${metrics.registry.documents} document(s) in the registry`}
+          />
+          <Metric
+            label="Auto-accept precision"
+            value={`${number(metrics.auto_accept.precision)}%`}
+            hint={`${metrics.auto_accept.accepted} auto-accepted · ${metrics.auto_accept.reverted} reverted · threshold ${metrics.auto_accept.threshold}`}
+          />
+        </div>
+      </section>
+
+      <section style={{ marginBottom: "var(--space-4)" }} aria-label="Quality">
+        <h2 style={{ fontSize: "var(--text-h4)", margin: "0 0 var(--space-2)" }}>Quality</h2>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(13rem, 1fr))", gap: "var(--space-3)" }}>
+          <Metric
+            label="Suggestion acceptance"
+            value={`${number(metrics.suggestions.acceptance_rate)}%`}
+            hint={`${metrics.suggestions.accepted} accepted · ${metrics.suggestions.dismissed} dismissed`}
+          />
+          <Metric
+            label="Entity-resolution precision"
+            value={`${number(metrics.entity_resolution.precision)}%`}
+            hint={`${metrics.entity_resolution.merges} merges · ${metrics.entity_resolution.low_confidence_nodes} low-confidence nodes`}
+          />
+          <Metric
+            label="Graph tiers"
+            value={String(metrics.entity_resolution.asserted ?? 0)}
+            hint={`asserted · ${metrics.entity_resolution.mentioned ?? 0} mentioned (names seen, no claim) · ${metrics.entity_resolution.rejected ?? 0} rejected`}
+          />
+          <Metric
+            label="Ontology coverage"
+            value={`${number(metrics.ontology.coverage)}%`}
+            hint={`${metrics.ontology.populated_types}/${metrics.ontology.entity_types} types populated · ${metrics.ontology.unmapped_signals} unmapped signals`}
+          />
+        </div>
+      </section>
+
+      <section style={{ marginBottom: "var(--space-4)" }} aria-label="Content">
+        <h2 style={{ fontSize: "var(--text-h4)", margin: "0 0 var(--space-2)" }}>Content</h2>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(13rem, 1fr))", gap: "var(--space-3)" }}>
+          <Metric
+            label="Registry"
+            value={String(metrics.registry.documents)}
+            hint={Object.entries(metrics.registry.by_status).map(([k, v]) => `${k} ${v}`).join(" · ")}
+          />
+          <Metric
+            label="Cards"
+            value={String(metrics.wiki.pages)}
+            hint={`${metrics.wiki.approved} approved · ${metrics.wiki.stale} stale · ${metrics.wiki.user_edited} with manual edits`}
+          />
+        </div>
+      </section>
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(20rem, 1fr))", gap: "var(--space-3)" }}>
         <section className="ds-card">
@@ -233,22 +344,25 @@ export default function OverviewPanel({
             <h2 className="ds-card__title">Recent activity</h2>
             <p className="ds-card__description">Every transition is logged with actor and provenance.</p>
           </div>
-          <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>
-            {audit.map((event) => (
-              <li key={event.id} style={{ padding: "var(--space-2) 0", borderBottom: "var(--border-width) solid var(--color-border)" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", gap: "var(--space-2)" }}>
-                  <strong style={{ fontSize: "var(--text-caption)" }}>{event.event_type.replace(/_/g, " ")}</strong>
-                  <span style={{ fontSize: "var(--text-caption)", color: "var(--color-text-muted)" }}>{formatDate(event.created_at)}</span>
-                </div>
-                <span style={{ fontSize: "var(--text-caption)", color: "var(--color-text-secondary)" }}>
-                  by {event.actor}
-                  {event.detail?.type ? ` · ${event.detail.type}` : ""}
-                  {event.detail?.reason ? ` · ${event.detail.reason}` : ""}
-                </span>
-              </li>
-            ))}
-            {audit.length === 0 && <li style={{ color: "var(--color-text-muted)" }}>No activity yet.</li>}
-          </ul>
+          <details>
+            <summary style={{ cursor: "pointer" }}>Show the last {audit.length} event(s)</summary>
+            <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>
+              {audit.map((event) => (
+                <li key={event.id} style={{ padding: "var(--space-2) 0", borderBottom: "var(--border-width) solid var(--color-border)" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: "var(--space-2)" }}>
+                    <strong style={{ fontSize: "var(--text-caption)" }}>{event.event_type.replace(/_/g, " ")}</strong>
+                    <span style={{ fontSize: "var(--text-caption)", color: "var(--color-text-muted)" }}>{formatDate(event.created_at)}</span>
+                  </div>
+                  <span style={{ fontSize: "var(--text-caption)", color: "var(--color-text-secondary)" }}>
+                    by {event.actor}
+                    {event.detail?.type ? ` · ${event.detail.type}` : ""}
+                    {event.detail?.reason ? ` · ${event.detail.reason}` : ""}
+                  </span>
+                </li>
+              ))}
+              {audit.length === 0 && <li style={{ color: "var(--color-text-muted)" }}>No activity yet.</li>}
+            </ul>
+          </details>
         </section>
       </div>
 

@@ -345,6 +345,79 @@ describe("DocumentDetailModal", () => {
     expect(screen.getAllByText("Raise the chunk ceiling for this document").length).toBeGreaterThan(0);
   });
 
+  it("lets a running job move to the background and be reopened", async () => {
+    await renderModal(
+      {},
+      {
+        jobs: [
+          {
+            id: "kbj_3",
+            status: "running",
+            stage: "embedding chunk 4 of 12",
+            done: 33,
+            total: 100,
+          },
+        ],
+      }
+    );
+    kbPost.mockResolvedValue({ job_id: "kbj_3" });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Re-ingest & re-index/i }));
+    });
+    expect(await screen.findByRole("progressbar")).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Run in background/i }));
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(await screen.findByText(/embedding chunk 4 of 12/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show" })).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Show" }));
+    });
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("offers Kill job while a job is running and calls the cancel endpoint", async () => {
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    await renderModal(
+      {},
+      {
+        jobs: [
+          {
+            id: "kbj_kill",
+            status: "running",
+            stage: "extracting facts",
+            done: 20,
+            total: 100,
+            can_cancel: true,
+          },
+        ],
+      }
+    );
+    kbPost.mockImplementation((path: string) => {
+      if (path.endsWith("/reingest")) return Promise.resolve({ job_id: "kbj_kill" });
+      if (path.endsWith("/cancel")) return Promise.resolve({ job: { id: "kbj_kill", status: "cancelled" } });
+      return Promise.resolve({});
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Re-ingest & re-index/i }));
+    });
+    const kill = await screen.findByRole("button", { name: /Kill job/i });
+    await act(async () => {
+      fireEvent.click(kill);
+    });
+    await waitFor(() =>
+      expect(kbPost).toHaveBeenCalledWith(
+        "/instances/kbi_test/jobs/kbj_kill/cancel",
+        { reason: "Killed from the document progress dialog" }
+      )
+    );
+    expect(confirmSpy).toHaveBeenCalled();
+    confirmSpy.mockRestore();
+  });
+
   it("restores a rejected candidate into the graph", async () => {
     await renderModal();
     kbPost.mockResolvedValueOnce({ kind: "entity", name: "Standard indicators" });

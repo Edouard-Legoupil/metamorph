@@ -5,6 +5,7 @@ import PageDiscussion from "./PageDiscussion";
 import CardGraphNodes, { type CardGraphNode } from "./CardGraphNodes";
 import SectionLinksEditor, { type ResolvedSectionLink } from "./SectionLinksEditor";
 import type { KBInstance } from "../WorkspacePage";
+import { useFeedback } from "../../../components/Feedback";
 
 interface EvidenceItem {
   n: number;
@@ -121,6 +122,7 @@ export default function WikiPanel({
   focusView?: string | null;
   onFocus?: (pageId: string | null, sectionKey?: string | null) => void;
 }) {
+  const feedback = useFeedback();
   const [pages, setPages] = useState<Page[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(focusPageId);
   const [page, setPage] = useState<Page | null>(null);
@@ -130,6 +132,7 @@ export default function WikiPanel({
   const [busy, setBusy] = useState(false);
   const [regenerating, setRegenerating] = useState<string | null>(null);
   const [regenerateReport, setRegenerateReport] = useState<string | null>(null);
+  const [regenerateJobId, setRegenerateJobId] = useState<string | null>(null);
   // Which cards predate the evidence they are built on. Computed server-side from
   // "documents informing this entity ⊄ documents this card cites", not guessed.
   const [staleness, setStaleness] = useState<{
@@ -138,7 +141,8 @@ export default function WikiPanel({
     needs_review: number;
   } | null>(null);
   const [search, setSearch] = useState("");
-  const [view, setView] = useState<"cards" | "graph" | "search">("cards");
+  const [view, setView] = useState<"cards" | "graph">("cards");
+  const [flatList, setFlatList] = useState(false);
   const [editing, setEditing] = useState<{ key: string; content: string } | null>(null);
   const [pageTab, setPageTab] = useState<"content" | "history" | "discussion">(
     focusView === "history" || focusView === "discussion" ? focusView : "content"
@@ -174,9 +178,6 @@ export default function WikiPanel({
   }, []);
   const showListPane = wideEnough && listOpen;
   const [graph, setGraph] = useState<{ entities: GraphEntity[]; relationships: GraphRelationship[] } | null>(null);
-  const [query, setQuery] = useState("");
-  const [results, setResults] = useState<Array<any>>([]);
-  const [degraded, setDegraded] = useState<string | null>(null);
 
   const load = async (options?: { silent?: boolean }) => {
     // ``silent`` keeps the current card on screen while counts refresh. The
@@ -350,13 +351,13 @@ export default function WikiPanel({
     if (!page) return;
     const section = page.sections[key];
     const isManual = page.user_edited_sections?.includes(key);
-    if (
-      isManual &&
-      !window.confirm(
-        `“${section.name}” was edited by hand. Regenerating replaces that text with a summary built from the current evidence. Continue?`
-      )
-    ) {
-      return;
+    if (isManual) {
+      const ok = await feedback.confirm({
+        title: `Regenerate “${section.name}”?`,
+        body: "This section was edited by hand. Regenerating replaces that text with a summary built from the current evidence.",
+        confirmLabel: "Regenerate",
+      });
+      if (!ok) return;
     }
     // Hold the reader's place. Replacing the panel with a skeleton and resetting
     // scroll was what made regeneration feel like a page reload; the section is
@@ -408,19 +409,39 @@ export default function WikiPanel({
    * said. The server now does the whole card in one job, reports each section as
    * it finishes, and finishes whether or not a tab is open.
    */
+  const killRegenerateJob = async () => {
+    if (!regenerateJobId) return;
+    const ok = await feedback.confirm({
+      title: "Kill this regeneration job?",
+      body: "It stops at its next checkpoint. Sections already written stay; the section in flight rolls back.",
+      confirmLabel: "Kill job",
+      danger: true,
+    });
+    if (!ok) return;
+    setError(null);
+    setNotice(null);
+    try {
+      await kbPost(`/instances/${instance.id}/jobs/${regenerateJobId}/cancel`, {
+        reason: "Killed from the cards panel",
+      });
+      setNotice("Job killed. It stops at its next checkpoint.");
+    } catch (err: any) {
+      setError(err.message);
+    }
+  };
+
   const regenerateAll = async () => {
     if (!page) return;
     const keys = Object.keys(page.sections);
     const manual = page.user_edited_sections?.length ?? 0;
-    if (
-      !window.confirm(
-        manual
-          ? `Regenerate the whole card from the current evidence? ${manual} hand-edited section(s) will be kept as they are.`
-          : `Regenerate all ${keys.length} sections from the current evidence? This runs on the server and takes a minute or two; you can leave this page.`
-      )
-    ) {
-      return;
-    }
+    const ok = await feedback.confirm({
+      title: manual ? "Regenerate the whole card?" : `Regenerate all ${keys.length} sections?`,
+      body: manual
+        ? `${manual} hand-edited section(s) will be kept as they are.`
+        : "This runs on the server and takes a minute or two; you can leave this page.",
+      confirmLabel: "Regenerate",
+    });
+    if (!ok) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -431,6 +452,7 @@ export default function WikiPanel({
         `/instances/${instance.id}/pages/${page.id}/regenerate?background=true`,
         { force: false }
       );
+      setRegenerateJobId(started.job_id);
       const deadline = Date.now() + 60 * 60 * 1000;
       for (;;) {
         const { job } = await kbGet<{ job: any }>(
@@ -447,7 +469,9 @@ export default function WikiPanel({
           );
           break;
         }
-        if (job.status === "failed") throw new Error(job.error || "The job failed.");
+        if (job.status === "failed" || job.status === "cancelled") {
+          throw new Error(job.error || (job.status === "cancelled" ? "Job cancelled." : "The job failed."));
+        }
         if (Date.now() > deadline) {
           throw new Error(
             "Still running on the server. Leaving this page will not stop it — come back to see the result."
@@ -461,6 +485,7 @@ export default function WikiPanel({
     } catch (err: any) {
       setError(err.message);
     } finally {
+      setRegenerateJobId(null);
       setBusy(false);
     }
   };
@@ -481,6 +506,7 @@ export default function WikiPanel({
       const started = await kbPost<{ job_id: string }>(
         `/instances/${instance.id}/cards/refresh?background=true`
       );
+      setRegenerateJobId(started.job_id);
       const deadline = Date.now() + 2 * 60 * 60 * 1000;
       for (;;) {
         const { job } = await kbGet<{ job: any }>(
@@ -497,7 +523,9 @@ export default function WikiPanel({
           );
           break;
         }
-        if (job.status === "failed") throw new Error(job.error || "The job failed.");
+        if (job.status === "failed" || job.status === "cancelled") {
+          throw new Error(job.error || (job.status === "cancelled" ? "Job cancelled." : "The job failed."));
+        }
         if (Date.now() > deadline) {
           setRegenerateReport("Still running on the server — reload to see the progress.");
           break;
@@ -509,6 +537,7 @@ export default function WikiPanel({
     } catch (err: any) {
       setError(err.message);
     } finally {
+      setRegenerateJobId(null);
       setBusy(false);
     }
   };
@@ -530,13 +559,13 @@ export default function WikiPanel({
    * it might take the knowledge with it.
    */
   const deleteCard = async (target: Page) => {
-    if (
-      !window.confirm(
-        `Delete “${target.title}”?\n\nThe card is removed. The ${target.entity_type} it describes, its facts and its sources stay in the knowledge base, and the card is not proposed again.`
-      )
-    ) {
-      return;
-    }
+    const ok = await feedback.confirm({
+      title: `Delete “${target.title}”?`,
+      body: `The card is removed. The ${target.entity_type} it describes, its facts and its sources stay in the knowledge base, and the card is not proposed again.`,
+      confirmLabel: "Delete",
+      danger: true,
+    });
+    if (!ok) return;
     setDeleting(true);
     setError(null);
     setNotice(null);
@@ -561,13 +590,13 @@ export default function WikiPanel({
   const deleteSelected = async () => {
     const ids = pages.filter((row) => selected.has(row.id));
     if (ids.length === 0) return;
-    if (
-      !window.confirm(
-        `Delete ${ids.length} card(s)?\n\nThey are removed from the knowledge base. The entities and facts they were built from stay, and these cards are not proposed again.`
-      )
-    ) {
-      return;
-    }
+    const ok = await feedback.confirm({
+      title: `Delete ${ids.length} card(s)?`,
+      body: "They are removed from the knowledge base. The entities and facts they were built from stay, and these cards are not proposed again.",
+      confirmLabel: "Delete",
+      danger: true,
+    });
+    if (!ok) return;
     setDeleting(true);
     setError(null);
     setNotice(null);
@@ -599,14 +628,14 @@ export default function WikiPanel({
    */
   const regenerateEveryCard = async () => {
     const approved = pages.filter((row) => row.status === "approved").length;
-    if (
-      !window.confirm(
-        `Regenerate every card from the current evidence?\n\nThis rewrites ${pages.length - approved} card(s) on the server and can take a while; you can leave this page.` +
-          (approved ? ` ${approved} approved card(s) are skipped unless you include them.` : "")
-      )
-    ) {
-      return;
-    }
+    const ok = await feedback.confirm({
+      title: "Regenerate every card from the current evidence?",
+      body:
+        `This rewrites ${pages.length - approved} card(s) on the server and can take a while; you can leave this page.` +
+        (approved ? ` ${approved} approved card(s) are skipped unless you include them.` : ""),
+      confirmLabel: "Regenerate",
+    });
+    if (!ok) return;
     setRegeneratingEveryCard(true);
     setBusy(true);
     setError(null);
@@ -617,6 +646,7 @@ export default function WikiPanel({
         `/instances/${instance.id}/cards/regenerate-all?background=true`,
         { force: false }
       );
+      setRegenerateJobId(started.job_id);
       const deadline = Date.now() + 6 * 60 * 60 * 1000;
       for (;;) {
         const { job } = await kbGet<{ job: any }>(`/instances/${instance.id}/jobs/${started.job_id}`);
@@ -632,7 +662,9 @@ export default function WikiPanel({
           );
           break;
         }
-        if (job.status === "failed") throw new Error(job.error || "The job failed.");
+        if (job.status === "failed" || job.status === "cancelled") {
+          throw new Error(job.error || (job.status === "cancelled" ? "Job cancelled." : "The job failed."));
+        }
         if (Date.now() > deadline) {
           setRegenerateReport("Still running on the server — come back to see the result.");
           break;
@@ -644,6 +676,7 @@ export default function WikiPanel({
     } catch (err: any) {
       setError(err.message);
     } finally {
+      setRegenerateJobId(null);
       setRegeneratingEveryCard(false);
       setBusy(false);
     }
@@ -666,23 +699,6 @@ export default function WikiPanel({
     }
   };
 
-  const runSearch = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (!query.trim()) return;
-    setBusy(true);
-    setDegraded(null);
-    try {
-      const data = await kbGet<{ results: any[]; degraded: string | null }>(
-        `/instances/${instance.id}/search?q=${encodeURIComponent(query)}&limit=10`
-      );
-      setResults(data.results);
-      setDegraded(data.degraded);
-    } catch (err: any) {
-      setError(err.message);
-    } finally {
-      setBusy(false);
-    }
-  };
 
   if (loading) return <div className="ds-skeleton" style={{ height: "10rem" }} />;
 
@@ -711,16 +727,20 @@ export default function WikiPanel({
         </div>
       )}
 
-      <div className="ds-tabs" role="tablist" aria-label="Wiki view">
-        {[
-          { key: "cards", label: "Cards" },
-          { key: "graph", label: "Knowledge graph" },
-          { key: "search", label: "Semantic search" },
-        ].map((item) => (
-          <button key={item.key} type="button" className="ds-tab" aria-selected={view === item.key} onClick={() => setView(item.key as any)}>
-            {item.label}
-          </button>
-        ))}
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)", alignItems: "center", justifyContent: "space-between" }}>
+        <div className="ds-tabs" role="tablist" aria-label="Wiki view">
+          {[
+            { key: "cards", label: "Cards" },
+            { key: "graph", label: "Knowledge graph" },
+          ].map((item) => (
+            <button key={item.key} type="button" className="ds-tab" aria-selected={view === item.key} onClick={() => setView(item.key as any)}>
+              {item.label}
+            </button>
+          ))}
+        </div>
+        <a href="/search" className="ds-btn ds-btn--ghost ds-btn--sm" title="Search this knowledge base">
+          <i className="fa-solid fa-magnifying-glass" aria-hidden="true" /> Search
+        </a>
       </div>
 
       {view === "cards" && (
@@ -742,6 +762,14 @@ export default function WikiPanel({
                 </button>
               </div>
               <p className="ds-card__description">{pages.length} page(s) across {Object.keys(groups).length} entity type(s).</p>
+              <div className="ds-chip-row" role="group" aria-label="Card list grouping" style={{ marginTop: "var(--space-2)" }}>
+                <button type="button" className="ds-chip" aria-pressed={!flatList} onClick={() => setFlatList(false)}>
+                  Group by type
+                </button>
+                <button type="button" className="ds-chip" aria-pressed={flatList} onClick={() => setFlatList(true)}>
+                  Flat list
+                </button>
+              </div>
             </div>
             <div id="kb-card-list">
             <input placeholder="Filter pages…" value={search} onChange={(e) => setSearch(e.target.value)} style={{ marginBottom: "var(--space-2)" }} />
@@ -782,7 +810,10 @@ export default function WikiPanel({
               )}
             </div>
             {Object.keys(groups).length === 0 && <p className="ds-field__hint">No pages yet. Accept a card suggestion first.</p>}
-            {Object.entries(groups).map(([type, rows]) => (
+            {(flatList
+              ? [["All cards", [...filteredPages].sort((a, b) => a.title.localeCompare(b.title))] as [string, Page[]]]
+              : Object.entries(groups)
+            ).map(([type, rows]) => (
               <div key={type} style={{ marginBottom: "var(--space-3)" }}>
                 <p className="ds-field__hint" style={{ textTransform: "uppercase", letterSpacing: "0.04em" }}>{type}</p>
                 <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>
@@ -951,7 +982,14 @@ export default function WikiPanel({
                     </div>
                   </div>
                   {regenerateReport && (
-                    <p className="ds-field__hint" style={{ marginTop: "var(--space-2)" }}>{regenerateReport}</p>
+                    <div style={{ display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap", marginTop: "var(--space-2)" }}>
+                      <p className="ds-field__hint" style={{ margin: 0 }}>{regenerateReport}</p>
+                      {regenerateJobId && (
+                        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={killRegenerateJob}>
+                          Kill job
+                        </button>
+                      )}
+                    </div>
                   )}
                   <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-1)", marginTop: "var(--space-2)" }}>
                     {Object.entries(page.sections).map(([key, section]) => (
@@ -1228,39 +1266,6 @@ export default function WikiPanel({
         </div>
       )}
 
-      {view === "search" && (
-        <div className="ds-card">
-          <div className="ds-card__header">
-            <h2 className="ds-card__title">Semantic search</h2>
-            <p className="ds-card__description">
-              Searches this instance's derived vector index. The knowledge graph remains the source of truth; the
-              index can be rebuilt from it and the registry.
-            </p>
-          </div>
-          <form onSubmit={runSearch} style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap" }}>
-            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="e.g. sanitation coverage Kakuma" style={{ flex: "1 1 18rem" }} />
-            <button type="submit" className="ds-btn ds-btn--primary" disabled={busy}>Search</button>
-          </form>
-          {degraded && (
-            <div className="ds-alert ds-alert--warning" style={{ marginTop: "var(--space-3)" }}>
-              <i className="fa-solid fa-plug" aria-hidden="true" />
-              <p className="ds-alert__body">Search degraded: {degraded}. The graph and cards remain available.</p>
-            </div>
-          )}
-          <div style={{ marginTop: "var(--space-3)" }}>
-            {results.length === 0 && query && !degraded && <p className="ds-field__hint">No matches.</p>}
-            {results.map((result, index) => (
-              <div key={`${result.document_id}-${result.chunk_index}-${index}`} style={{ borderBottom: "var(--border-width) solid var(--color-border)", padding: "var(--space-2) 0" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", gap: "var(--space-2)" }}>
-                  <a href={result.url} target="_blank" rel="noreferrer"><strong>{result.title}</strong></a>
-                  <span className="ds-badge">similarity {result.similarity}</span>
-                </div>
-                <p style={{ margin: "var(--space-1) 0 0", color: "var(--color-text-secondary)" }}>{result.snippet}</p>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
     </div>
   );
 }

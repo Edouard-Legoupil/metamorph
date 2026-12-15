@@ -554,8 +554,9 @@ BODY = """
           <h3>Exposes contradictions</h3>
           <p>
             Conflicting claims are detected and shown instead of being silently
-            averaged over. Every conflict becomes an explicit decision point rather
-            than a smooth sentence that hides a disagreement.
+            averaged over — the failure mode of retrieval that blends the top chunks
+            at answer time. Every conflict becomes an explicit decision point, and
+            the ruling becomes the harmonised answer agents later receive.
           </p>
         </article>
         <article class="card">
@@ -584,6 +585,11 @@ BODY = """
       <p class="measure">
         Captured from the running application. Choose a view; each is a real
         screenshot of a knowledge base holding a handful of programme documents.
+        The workspace leads with the work waiting on a person, keeps reasoning
+        behind a disclosure until it is asked for, confirms consequential actions
+        in an in-app dialog rather than a browser popup, and keeps the address
+        bar in step with the tab, filters and open document so any view can be
+        sent to a colleague as a permalink.
       </p>
 
       <div class="carousel">
@@ -596,24 +602,24 @@ BODY = """
         <div class="carousel__viewport">
           <div class="carousel__track">
             <figure class="carousel__slide">
-              <div class="carousel__shot"><img src="__IMG_UPLOAD__" alt="The upload card: a file or zip picker, an optional source name, and a confirm action labelled “Upload and create the source”."></div>
-              <figcaption><strong>Bringing documents in.</strong> A source can be crawled or uploaded; either way the documents arrive as candidates, never straight into the knowledge base.</figcaption>
+              <div class="carousel__shot"><img src="__IMG_UPLOAD__" alt="Sources, File uploads tab: a chosen file shows its size and the confirm action labelled Upload 1 file(s) and create the source."></div>
+              <figcaption><strong>Bringing documents in.</strong> Sources holds both website declarations and file uploads. A chosen file shows its size and the exact confirm action before anything is sent; either route lands as candidates, never straight into the knowledge base.</figcaption>
             </figure>
             <figure class="carousel__slide">
-              <div class="carousel__shot"><img src="__IMG_REGISTRY__" alt="Document registry table with sortable columns for document, type, status, hash and publication, and filters by status and source."></div>
-              <figcaption><strong>The registry.</strong> Every document with its lifecycle state, content hash and source; sortable, filterable, and honest about what is not yet reviewed.</figcaption>
+              <div class="carousel__shot"><img src="__IMG_REGISTRY__" alt="Document registry: status tabs with counts, a source filter, and rows with type, status, publication and Details or Reject actions."></div>
+              <figcaption><strong>The registry.</strong> Every document with its lifecycle state, type and source. Status tabs carry counts, the source filter is accurate across pages, and Details opens the extraction record, hash and per-document parameters.</figcaption>
             </figure>
             <figure class="carousel__slide">
-              <div class="carousel__shot"><img src="__IMG_ONTOLOGY__" alt="Ontology editor showing 24 entity types, 12 relationships and the population of each type."></div>
-              <figcaption><strong>The ontology.</strong> A small starter vocabulary, editable in place, with per-type population so unused types are visible rather than assumed.</figcaption>
+              <div class="carousel__shot"><img src="__IMG_ONTOLOGY__" alt="Ontology workspace: header with 24 entity types, 12 relationships and 13% populated, a Replace with preset disclosure, Turtle import and export, and the Add to the ontology form."></div>
+              <figcaption><strong>The ontology.</strong> A small starter vocabulary, editable in place, with per-type population so unused types are visible rather than assumed. Presets sit behind a disclosure; Turtle validation and export stay one click away.</figcaption>
             </figure>
             <figure class="carousel__slide">
-              <div class="carousel__shot"><img src="__IMG_CARDS__" alt="Card workspace showing generated templates per entity type, with the cards instantiated from each."></div>
-              <figcaption><strong>Cards.</strong> One template per entity type; each section is prose with citations, and each card carries its own status.</figcaption>
+              <div class="carousel__shot"><img src="__IMG_CARDS__" alt="Knowledge cards: generated templates per entity type, with one instantiated Evaluation Card."></div>
+              <figcaption><strong>Cards.</strong> One template per entity type; each instantiated card links to its own status and version. The card queue groups by type or flattens into one searchable list.</figcaption>
             </figure>
             <figure class="carousel__slide">
-              <div class="carousel__shot"><img src="__IMG_CARD__" alt="A single card showing its sections, the source count behind each section, and whether the text is narrative or facts only."></div>
-              <figcaption><strong>One card.</strong> Sections disclose their provenance and say plainly when they hold only facts — never a blank that reads as “nothing here”.</figcaption>
+              <div class="carousel__shot"><img src="__IMG_CARD__" alt="One card: Evaluation Card Water access evaluation 2024, showing its sections, source counts and draft status."></div>
+              <figcaption><strong>One card.</strong> Sections disclose their provenance and say plainly when they hold only facts — never a blank that reads as “nothing here”. Approval, history and discussion live beside the content.</figcaption>
             </figure>
           </div>
         </div>
@@ -675,6 +681,13 @@ BODY = """
             citations, a diff-style history and section-anchored discussion. The graph
             proposes; a person approves, and every decision is audited.
           </p>
+          <p>
+            The approved card is the context an agent should receive:
+            <strong>Context Augmented Generation</strong>. Fetched by key and injected
+            into the prompt as a bounded, cited object instead of being re-retrieved
+            and averaged on every question. On a contested topic the card carries one
+            harmonised position, decided once and recorded.
+          </p>
         </article>
         <article class="card">
           <span class="num">05 — Retrieve</span>
@@ -682,7 +695,9 @@ BODY = """
           <p>
             Lexical and semantic retrieval, fused by reciprocal rank. The answer says
             which retriever found each hit and whether the semantic arm was degraded —
-            so an empty result reads as “nothing here”, not “unknown”.
+            so an empty result reads as “nothing here”, not “unknown”. Search is for
+            discovery — finding what exists; for answering, the curated card is the
+            context to inject (<a href="#cards">why cards at all</a>).
           </p>
         </article>
         <article class="card">
@@ -691,7 +706,10 @@ BODY = """
           <p>
             Every knowledge base is also an MCP server. An agent can search, read
             cards, traverse the graph and ask for a component's evidence — without
-            any write access, by construction rather than by policy.
+            any write access, by construction rather than by policy. An agent that
+            calls <code>kb_get_card</code> and injects the card is doing
+            context-augmented generation: one lookup, bounded context, a cited
+            position.
           </p>
         </article>
       </div>
@@ -833,6 +851,19 @@ BODY = """
             can rely on the shape it receives. Without that shape, every query invents
             its own answer and no two answers can be checked against each other.
           </p>
+          <p class="measure">
+            For an agent, the card is not a summary to browse — it is the context to
+            inject. This is <strong>Context Augmented Generation</strong>: the
+            organisation&rsquo;s position on a subject is assembled, cited and approved
+            ahead of time, then fetched by key and handed to the model as one bounded
+            object. Traditional retrieval-augmented generation instead re-derives
+            context on every query from top-k chunks — embedding the question,
+            searching, reranking, stitching fragments — which averages the corpus at
+            the moment of answering. Conflicting claims are blended into a smooth
+            middle, a less frequent but more accurate claim is diluted by volume, and
+            a genuinely controversial topic gets a plausible non-answer instead of the
+            organisation&rsquo;s actual position.
+          </p>
         </div>
         <div>
           <h3 style="margin-top:0">What a card gives you that a document cannot</h3>
@@ -843,10 +874,14 @@ BODY = """
               evidence behind it and the person who accepted it.</li>
             <li><strong>A unit of review.</strong> One section can be corrected,
               regenerated, verified or rejected without rewriting the whole.</li>
-            <li><strong>An interface for agents.</strong> An agent reading a card gets
-              a bounded, cited answer instead of a plausible paragraph.</li>
+            <li><strong>A context to inject.</strong> For an agent, the card is the
+              context to inject — a bounded, cited, already-decided answer instead of
+              a pile of fragments re-searched and averaged per question.</li>
             <li><strong>A place for disagreement.</strong> When two documents conflict,
               the card records the conflict where a person will see it.</li>
+            <li><strong>A harmonised stance.</strong> A contradiction is resolved once
+              by a person; every agent reading the card repeats the same position
+              instead of drifting with whichever chunks ranked highest.</li>
           </ul>
           <p class="note" style="margin-top:var(--space-4)">
             Templates are generated per entity type from the ontology, then edited in
@@ -856,6 +891,57 @@ BODY = """
           </p>
         </div>
       </div>
+
+      <p class="eyebrow" style="margin-top:var(--space-6)">Retrieval vs curation</p>
+      <h2 style="font-size:var(--text-h3)">RAG re-reads the pile. CAG injects the decision.</h2>
+      <p class="measure">
+        Retrieval-augmented generation asks the model to rediscover the context for
+        every question. Context-augmented generation hands it context that has
+        already been curated and resolved.
+      </p>
+      <div class="grid grid--3" style="margin-top:var(--space-4)">
+        <article class="card">
+          <span class="num">Retrieval-augmented generation</span>
+          <h3>Answers by averaging the corpus</h3>
+          <p>
+            Every question is embedded, searched against chunks, reranked and
+            stitched from the top-k passages. The context is re-derived each time, so
+            the answer moves with the ranking: repeated sources outvote the better
+            one, conflicting figures are blended into a smooth middle, and a
+            controversial topic receives a plausible non-answer rather than the
+            organisation&rsquo;s position. Context is large, noisy and undecided.
+          </p>
+        </article>
+        <article class="card">
+          <span class="num">Context-augmented generation</span>
+          <h3>Answers from context already resolved</h3>
+          <p>
+            One card is fetched by key: the fixed questions for that subject, the
+            decided answer, per-claim citations, the winning value and the recorded
+            disagreement. A contradiction scan and a person&rsquo;s ruling resolved it
+            before generation, so the model receives a bounded, versioned object — not
+            fragments. Contested topics get a harmonised, attributable answer.
+          </p>
+        </article>
+        <article class="card">
+          <span class="num">Why it is faster and cheaper</span>
+          <h3>One lookup, fewer tokens, stable answers</h3>
+          <p>
+            CAG replaces embed, vector search, rerank and stitch on every call with a
+            single index lookup of a few hundred distilled words. No repeated source
+            text, no retrieval round-trips, cacheable context — and the same input
+            yields the same answer across agents and runs. Less compute per question,
+            shorter prompts, answers that stay harmonised.
+          </p>
+        </article>
+      </div>
+      <p class="note" style="margin-top:var(--space-4)">
+        Hybrid search remains for exploration — finding what exists in the corpus.
+        The card is what should be put in front of the model when the question is
+        about a subject the organisation has already curated. Cards are versioned and
+        expire, so a stale position is visible rather than silently averaged into an
+        answer.
+      </p>
     </div>
   </section>
 
@@ -881,6 +967,11 @@ BODY = """
             unverified quote is a lead and not a fact, and an empty result means nothing
             scored above the band — widen it or ingest more, rather than reading the
             empty answer as certainty.
+          </p>
+          <p class="measure">
+            <code>kb_get_card</code> is the context-augmented path: one lookup returns
+            the curated card with its citations and resolved position, ready to inject.
+            <code>kb_search</code> remains for discovery.
           </p>
         </div>
         <div>
@@ -1170,6 +1261,7 @@ __CSS__
         <a href="#interface">Interface</a>
         <a href="#what">Capabilities</a>
         <a href="#mapping">Mapping</a>
+        <a href="#cards">Cards</a>
         <a href="#trust">Trust</a>
         <a href="#agents">Agents</a>
       </nav>

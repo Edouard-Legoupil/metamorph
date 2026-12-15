@@ -9,6 +9,7 @@ import {
   DialogTitle,
 } from "../../../components/ui/dialog";
 import type { KBInstance } from "../WorkspacePage";
+import { useFeedback } from "../../../components/Feedback";
 
 /**
  * Document ingestion details.
@@ -758,6 +759,8 @@ export default function DocumentDetailModal({
   onClose: () => void;
   onChanged: () => Promise<void>;
 }) {
+  const feedback = useFeedback();
+  const [minimized, setMinimized] = useState(false);
   const [detail, setDetail] = useState<DocumentDetailResponse | null>(null);
   const [mappings, setMappings] = useState<DocumentMappingRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -767,14 +770,17 @@ export default function DocumentDetailModal({
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [editing, setEditing] = useState<{ title: string; text: string } | null>(null);
   const [restoringIndex, setRestoringIndex] = useState<number | "all" | null>(null);
+  const [killingJob, setKillingJob] = useState(false);
   const [jobState, setJobState] = useState<{
     action: "ingest" | "extract";
     title: string;
-    status: "starting" | "running" | "complete" | "failed";
+    status: "starting" | "running" | "complete" | "failed" | "cancelled";
     stage?: string;
     done?: number;
     total?: number;
     error?: string | null;
+    jobId?: string;
+    canCancel?: boolean;
     result?: DocumentProcessResult;
   } | null>(null);
 
@@ -876,14 +882,12 @@ export default function DocumentDetailModal({
       .filter(({ item }) => item.restorable ?? !!item.candidate)
       .map(({ index }) => index);
     if (indices.length === 0) return;
-    if (
-      !window.confirm(
-        `Restore ${indices.length} rejected candidate(s) into the graph? ` +
-          "They will be accepted again on future extractions. This does not change the ontology."
-      )
-    ) {
-      return;
-    }
+    const ok = await feedback.confirm({
+      title: `Restore ${indices.length} rejected candidate(s) into the graph?`,
+      body: "They will be accepted again on future extractions. This does not change the ontology.",
+      confirmLabel: "Restore",
+    });
+    if (!ok) return;
     setRestoringIndex("all");
     setError(null);
     setNotice(null);
@@ -924,6 +928,11 @@ export default function DocumentDetailModal({
     const deadline = Date.now() + 60 * 60 * 1000;
     for (;;) {
       const { job } = await kbGet<{ job: any }>(`/instances/${instance.id}/jobs/${jobId}`);
+      if (job.status === "cancelled") {
+        const cancelled: any = new Error(job.error || "Job cancelled.");
+        cancelled.cancelled = true;
+        throw cancelled;
+      }
       onTick(job);
       if (job.status === "complete") return job;
       if (job.status === "failed") throw new Error(job.error || "The job failed.");
@@ -961,11 +970,16 @@ export default function DocumentDetailModal({
           reindex: true,
         }
       );
+      setJobState((prev) =>
+        prev ? { ...prev, jobId: started.job_id } : prev
+      );
       const job = await pollDocumentJob(started.job_id, (update) => {
         setJobState((prev) =>
           prev
             ? {
                 ...prev,
+                jobId: started.job_id,
+                canCancel: Boolean(update.can_cancel),
                 status: update.status === "queued" ? "starting" : "running",
                 stage: update.stage || prev.stage,
                 done: update.done ?? prev.done,
@@ -995,14 +1009,38 @@ export default function DocumentDetailModal({
       setJobState((prev) => ({
         action,
         title: prev?.title || title,
-        status: "failed",
+        status: err?.cancelled ? "cancelled" : "failed",
         stage: prev?.stage,
         done: prev?.done,
         total: prev?.total,
+        jobId: prev?.jobId,
+        canCancel: false,
         error: err.message,
       }));
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const killDocumentJob = async (jobId: string) => {
+    const ok = await feedback.confirm({
+      title: "Kill this job?",
+      body: "It stops at its next checkpoint. Work already committed (for example chunks or facts from earlier steps) stays; the step in flight rolls back.",
+      confirmLabel: "Kill job",
+      danger: true,
+    });
+    if (!ok) return;
+    setKillingJob(true);
+    setError(null);
+    try {
+      await kbPost(`/instances/${instance.id}/jobs/${jobId}/cancel`, {
+        reason: "Killed from the document progress dialog",
+      });
+      setNotice("Job killed. It stops at the next checkpoint.");
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setKillingJob(false);
     }
   };
 
@@ -1043,6 +1081,7 @@ export default function DocumentDetailModal({
   const busy = busyAction !== null;
 
   const docInfo = detail?.document;
+  const jobActive = jobState?.status === "starting" || jobState?.status === "running";
   const hasOverrides = Object.keys(extraction?.overrides || {}).length > 0;
   const draftChanged = useMemo(() => {
     const current = buildParams();
@@ -1052,9 +1091,16 @@ export default function DocumentDetailModal({
 
   return (
     <>
-    <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
+    <Dialog
+      open={!minimized && !jobActive}
+      onOpenChange={(open) => {
+        if (open) return;
+        if (busy) setMinimized(true);
+        else onClose();
+      }}
+    >
       <DialogContent className="ds-modal--wide" aria-label="Document ingestion details">
-        <DialogHeader>
+        <DialogHeader className="ds-sticky-head">
           <DialogTitle>
             {docInfo?.title || "Document ingestion details"}{" "}
             {docInfo?.status && (
@@ -1068,6 +1114,41 @@ export default function DocumentDetailModal({
               {docInfo.canonical_url ? ` · ${docInfo.canonical_url}` : ""}
             </p>
           )}
+          {extraction && (
+            <p style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)", margin: "var(--space-2) 0 0" }}>
+              <StatChip label="Triples" value={extraction.stats?.triples ?? triples.length} />
+              <StatChip label="Entities" value={extraction.stats?.entities ?? entities.length} />
+              <StatChip label="Rejected" value={extraction.stats?.rejected ?? rejected.length} />
+              {coverage.chunks !== undefined && (
+                <StatChip label="Read" value={`${coverage.chunks_read ?? 0}/${coverage.chunks} chunks`} />
+              )}
+              <StatChip
+                label="Graph"
+                value={extraction.indexed ? "indexed" : "not indexed"}
+                tone={extraction.indexed ? "ds-badge--success" : "ds-badge--warning"}
+              />
+            </p>
+          )}
+          {detail && (
+            <div className="ds-chip-row" style={{ marginTop: "var(--space-2)" }} role="navigation" aria-label="Document sections">
+              {[
+                ["doc-section-extraction", "Extraction"],
+                ["doc-section-mapping", "Mapping"],
+                ["doc-section-advice", "Recommendations"],
+                ["doc-section-parameters", "Parameters"],
+                ["doc-section-content", "Content"],
+              ].map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className="ds-chip"
+                  onClick={() => document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
         </DialogHeader>
 
         <ErrorOrNotice error={error} notice={notice} />
@@ -1076,7 +1157,7 @@ export default function DocumentDetailModal({
           <div className="ds-skeleton" style={{ height: "10rem" }} />
         ) : detail ? (
           <>
-            <section style={{ marginBottom: "var(--space-4)" }}>
+            <section id="doc-section-extraction" style={{ marginBottom: "var(--space-4)" }}>
               <h3 style={{ marginTop: 0 }}>Extraction record</h3>
               {extraction ? (
                 <>
@@ -1265,7 +1346,7 @@ export default function DocumentDetailModal({
             </section>
 
             {mappings.length > 0 && (
-              <section style={{ marginBottom: "var(--space-4)" }} aria-label="Framework mapping">
+              <section id="doc-section-mapping" style={{ marginBottom: "var(--space-4)" }} aria-label="Framework mapping">
                 <h3 style={{ marginTop: 0 }}>Framework mapping</h3>
                 <p className="ds-field__hint">
                   How this document scores against the strategic framework components it has been
@@ -1304,7 +1385,7 @@ export default function DocumentDetailModal({
             )}
 
             {detail.advice && (
-              <section style={{ marginBottom: "var(--space-4)" }}>
+              <section id="doc-section-advice" style={{ marginBottom: "var(--space-4)" }}>
                 <AdviceReport
                   advice={detail.advice}
                   onApplyParams={applyRecommendedParams}
@@ -1313,7 +1394,7 @@ export default function DocumentDetailModal({
               </section>
             )}
 
-            <section style={{ marginBottom: "var(--space-4)" }}>
+            <section id="doc-section-parameters" style={{ marginBottom: "var(--space-4)" }}>
               <h3 style={{ marginTop: 0 }}>Per-document extraction parameters</h3>
               <p className="ds-field__hint" style={{ marginTop: 0 }}>
                 The deployment defaults are in parentheses. An override here applies to this document
@@ -1371,7 +1452,7 @@ export default function DocumentDetailModal({
             </section>
 
             {docInfo?.content_text && (
-              <section style={{ marginBottom: "var(--space-4)" }}>
+              <section id="doc-section-content" style={{ marginBottom: "var(--space-4)" }}>
                 <h3 style={{ marginTop: 0 }}>Extracted content</h3>
                 {editing ? (
                   <>
@@ -1421,11 +1502,7 @@ export default function DocumentDetailModal({
                       >
                         <i className="fa-solid fa-pen" aria-hidden="true" /> Edit source text
                       </button>
-                      {(docInfo.status === "validated" || docInfo.status === "ingested" || docInfo.status === "stale") && (
-                        <button type="button" className="ds-btn ds-btn--brand ds-btn--sm" onClick={reingest} disabled={busy}>
-                          {busyAction === "ingest" ? "Re-ingesting…" : "Re-ingest & re-index"}
-                        </button>
-                      )}
+
                     </div>
                   </>
                 )}
@@ -1438,19 +1515,48 @@ export default function DocumentDetailModal({
           </>
         ) : null}
 
-        <DialogFooter>
-          <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={onClose} disabled={busy}>
-            Close
+        <DialogFooter className="ds-sticky-foot">
+          {docInfo && (docInfo.status === "validated" || docInfo.status === "ingested" || docInfo.status === "stale") && (
+            <button type="button" className="ds-btn ds-btn--brand ds-btn--sm" onClick={reingest} disabled={busy}>
+              {busyAction === "ingest" ? "Re-ingesting…" : "Re-ingest & re-index"}
+            </button>
+          )}
+          <button
+            type="button"
+            className="ds-btn ds-btn--ghost ds-btn--sm"
+            onClick={() => {
+              if (busy) setMinimized(true);
+              else onClose();
+            }}
+          >
+            {busy ? "Run in background" : "Close"}
           </button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
 
+    {minimized && (
+      <div className="ds-progress-pill" role="status" aria-live="polite">
+        <i className={`fa-solid ${busy ? "fa-circle-notch fa-spin" : "fa-circle-check"}`} aria-hidden="true" />
+        <span>
+          {busy
+            ? `${jobState?.title || "Document run"} — ${jobState?.stage || "running"}${jobState?.total ? ` (${jobState?.done ?? 0}/${jobState.total})` : ""}`
+            : `${jobState?.title || "Document run"} finished`}
+        </span>
+        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setMinimized(false)}>
+          Show
+        </button>
+      </div>
+    )}
+
     {jobState && (
       <Dialog
-        open
+        open={!minimized}
         onOpenChange={(open) => {
-          if (!open && jobState.status !== "starting" && jobState.status !== "running") {
+          if (open) return;
+          if (jobState.status === "starting" || jobState.status === "running") {
+            setMinimized(true);
+          } else {
             setJobState(null);
           }
         }}
@@ -1487,7 +1593,16 @@ export default function DocumentDetailModal({
                 {jobState.action === "ingest"
                   ? " splitting text, embedding each chunk, extracting facts, then indexing the graph."
                   : " extracting facts, then indexing the graph."}{" "}
-                Keep this window open to follow it; closing the page does not stop it.
+                Send it to the background to keep working; it continues on the server.
+              </p>
+            </div>
+          )}
+
+          {jobState.status === "cancelled" && (
+            <div className="ds-alert ds-alert--warning" role="status">
+              <i className="fa-solid fa-circle-stop" aria-hidden="true" />
+              <p className="ds-alert__body">
+                {jobState.error || "Job cancelled."} Work already committed before the checkpoint stays.
               </p>
             </div>
           )}
@@ -1531,7 +1646,25 @@ export default function DocumentDetailModal({
 
           <DialogFooter>
             {(jobState.status === "starting" || jobState.status === "running") ? (
-              <span className="ds-field__hint">Processing — this dialog closes when the job finishes.</span>
+              <>
+                {jobState.jobId && jobState.canCancel && (
+                  <button
+                    type="button"
+                    className="ds-btn ds-btn--danger ds-btn--sm"
+                    onClick={() => killDocumentJob(jobState.jobId!)}
+                    disabled={killingJob}
+                  >
+                    {killingJob ? "Killing…" : "Kill job"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="ds-btn ds-btn--secondary ds-btn--sm"
+                  onClick={() => setMinimized(true)}
+                >
+                  Run in background
+                </button>
+              </>
             ) : (
               <button
                 type="button"

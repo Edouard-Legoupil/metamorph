@@ -5,6 +5,7 @@
 
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import React from "react";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const kbGet = vi.fn();
@@ -92,7 +93,11 @@ describe("RegistryPanel document modal", () => {
 
   it("opens the extraction record in a modal when Details is clicked", async () => {
     await act(async () => {
-      render(<RegistryPanel instance={instance} onChanged={async () => {}} view="registry" />);
+      render(
+        <MemoryRouter>
+          <RegistryPanel instance={instance} onChanged={async () => {}} view="registry" />
+        </MemoryRouter>
+      );
     });
     await waitFor(() => expect(screen.getByText("CERF Standard indicators")).toBeInTheDocument());
     await act(async () => {

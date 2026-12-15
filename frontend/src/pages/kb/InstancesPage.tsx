@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { kbDelete, kbGet, kbPatch, kbPost, readFileText, statusTone } from "./kbApi";
 import InstanceDetailsForm from "./InstanceDetailsForm";
+import { useFeedback } from "../../components/Feedback";
 
 interface InstanceRow {
   id: string;
@@ -77,6 +78,7 @@ function absolute(path: string): string {
 
 export default function KBInstancesPage() {
   const navigate = useNavigate();
+  const feedback = useFeedback();
   const [instances, setInstances] = useState<InstanceRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -238,9 +240,13 @@ export default function KBInstancesPage() {
   };
 
   const remove = async (row: InstanceRow) => {
-    if (!window.confirm(`Delete “${row.name}” and every document, graph node, suggestion and card it owns? This cannot be undone.`)) {
-      return;
-    }
+    const ok = await feedback.confirm({
+      title: `Delete “${row.name}”?`,
+      body: "This deletes every document, graph node, suggestion and card it owns. This cannot be undone.",
+      confirmLabel: "Delete permanently",
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await kbDelete(`/instances/${row.id}?hard=true`);
       await load();

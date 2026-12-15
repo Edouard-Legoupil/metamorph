@@ -64,6 +64,21 @@ QUEUED = "queued"
 RUNNING = "running"
 COMPLETE = "complete"
 FAILED = "failed"
+CANCELLED = "cancelled"
+
+
+class JobCancelled(Exception):
+    """Raised inside a running job when its row has been cancelled.
+
+    Python threads cannot be killed safely, so cancellation is cooperative: the
+    job checks its row at each progress report (and when it starts) and unwinds
+    when the row says ``cancelled``. Work already committed stays committed; the
+    job's current step is rolled back.
+    """
+
+    def __init__(self, job_id: str = ""):
+        self.job_id = job_id
+        super().__init__(f"job {job_id} cancelled" if job_id else "job cancelled")
 
 # A Celery job belongs to the broker, not to the web process. A queued message is
 # still in Redis and a running task lives in another container, so marking either
@@ -153,6 +168,12 @@ def progress(
             job = db.get(KBJob, job_id)
             if job is None:
                 return
+            # Cooperative cancellation: a cancelled row is terminal, and the next
+            # progress call is the checkpoint where the work unwinds.
+            if job.status == CANCELLED:
+                raise JobCancelled(job_id)
+            if job.status in (COMPLETE, FAILED):
+                return
             if stage is not None:
                 job.stage = stage[:120]
             if done is not None:
@@ -165,6 +186,9 @@ def progress(
                 job.status = RUNNING
                 job.started_at = job.started_at or _now()
             db.commit()
+    except JobCancelled:
+        # Cancellation is the one progress outcome that must reach the work.
+        raise
     except Exception as exc:  # noqa: BLE001 - progress is not the work
         log.warning("job %s: progress update failed: %s", job_id, exc)
 
@@ -185,6 +209,106 @@ def recent(db: Session, instance_id: str, *, limit: int = 20) -> list:
         .all()
     )
     return [row.as_dict() for row in rows]
+
+
+def may_cancel(
+    created_by: Optional[str],
+    *,
+    role: Optional[str],
+    label: str,
+    email: Optional[str] = None,
+    is_service: bool = False,
+) -> bool:
+    """Whether this caller may kill a job started by ``created_by``.
+
+    The author of the job may kill it. A deployment or instance administrator
+    (and the service principal) may kill any job. A viewer may kill nothing.
+    """
+    from app.core import authz
+
+    if is_service or authz.rank(role) >= authz.rank("admin"):
+        return True
+    if not authz.can(role or "", authz.JOB_CANCEL):
+        return False
+    candidates = {label}
+    if email:
+        candidates.update({email, f"user:{email}"})
+    return str(created_by or "") in candidates
+
+
+def cancel(
+    db: Session,
+    instance_id: str,
+    job_id: str,
+    *,
+    actor: str = "system",
+    reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Kill a queued or running job.
+
+    The row is marked ``cancelled`` immediately, so every poll and every worker
+    sees it at once. The running task then unwinds at its next progress
+    checkpoint (``JobCancelled``) and a Celery task that has not started is
+    revoked. Work already committed stays; the step in flight rolls back.
+    """
+    job = db.get(KBJob, job_id)
+    if job is None or job.instance_id != instance_id:
+        raise KeyError("Job not found")
+    if job.status not in (QUEUED, RUNNING):
+        raise ValueError(
+            f"Job is {job.status}; only queued or running jobs can be cancelled"
+        )
+    previous = job.status
+    now = _now()
+    detail = {**(job.detail or {}), "cancelled_by": actor, "cancelled_at": now.isoformat()}
+    if reason:
+        detail["cancellation_reason"] = reason
+    job.status = CANCELLED
+    job.stage = "cancelled"
+    job.finished_at = now
+    job.error = f"Cancelled by {actor}" + (f": {reason}" if reason else "")
+    job.detail = detail
+    try:
+        from app.services.kb import service as service_module
+
+        service_module._audit(
+            db,
+            instance_id,
+            "job_cancelled",
+            actor=actor,
+            target_type="job",
+            target_id=job_id,
+            detail={
+                "kind": job.kind,
+                "previous_status": previous,
+                "reason": reason,
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 - the cancellation itself stands
+        log.warning("job %s: could not audit cancellation: %s", job_id, exc)
+    result = job.as_dict()
+    db.commit()
+    _revoke_celery(job_id, detail)
+    return result
+
+
+def _revoke_celery(job_id: str, detail: Dict[str, Any]) -> None:
+    """Best-effort broker revoke for a Celery-owned job.
+
+    A queued message is revoked so a worker discards it; a running task is
+    stopped cooperatively at its next progress checkpoint (the deployment uses
+    the threads pool, which cannot be terminated by signal). The row is already
+    cancelled, so a worker that does pick the task up skips it.
+    """
+    if (detail or {}).get("dispatched_to") != "celery":
+        return
+    task_id = (detail or {}).get("celery_task_id") or job_id
+    try:
+        from app.worker.celery_app import celery_app
+
+        celery_app.control.revoke(task_id, terminate=False)
+    except Exception as exc:  # noqa: BLE001 - the row is the source of truth
+        log.warning("job %s: could not revoke celery task %s: %s", job_id, task_id, exc)
 
 
 def backend() -> str:
@@ -225,12 +349,14 @@ def submit(
             # apply_async, not delay: the queue is part of the routing decision
             # (model work is serial), so it is chosen here rather than left to a
             # default that a future task might fall into by accident.
+            task_id = f"kbjob-{job_id}"
             celery_app.send_task(
                 "kb.run_job",
                 args=[instance_id, job_id, task, params],
                 queue=queue,
+                task_id=task_id,
             )
-            _note_dispatch(instance_id, job_id, "celery", queue=queue)
+            _note_dispatch(instance_id, job_id, "celery", queue=queue, task_id=task_id)
             return {"backend": "celery", "queue": queue}
         except Exception as exc:  # broker down, celery not importable
             log.warning(
@@ -251,7 +377,13 @@ def submit(
 
 
 def _note_dispatch(
-    instance_id: str, job_id: str, how: str, *, queue: Optional[str] = None, reason: Optional[str] = None
+    instance_id: str,
+    job_id: str,
+    how: str,
+    *,
+    queue: Optional[str] = None,
+    reason: Optional[str] = None,
+    task_id: Optional[str] = None,
 ) -> None:
     """Record where a job was sent, on the job row.
 
@@ -263,7 +395,13 @@ def _note_dispatch(
         detail["queue"] = queue
     if reason:
         detail["dispatch_note"] = reason
-    progress(instance_id, job_id, detail=detail)
+    if task_id:
+        detail["celery_task_id"] = task_id
+    try:
+        progress(instance_id, job_id, detail=detail)
+    except JobCancelled:
+        # Cancelled between creation and dispatch: the worker will skip the row.
+        log.info("job %s cancelled before dispatch was recorded", job_id)
 
 
 def run_registered(instance_id: str, job_id: str, task: str, params: Dict[str, Any]) -> None:
@@ -317,7 +455,7 @@ def _run(
             # arrive twice — a retry, a redelivery after a worker restart. Running
             # it again would duplicate an import or rewrite a card under a
             # curator, so a job that already finished is left alone.
-            if job.status in (COMPLETE, FAILED):
+            if job.status in (COMPLETE, FAILED, CANCELLED):
                 log.info("job %s already %s; skipping", job_id, job.status)
                 return
             job.status = RUNNING
@@ -340,6 +478,20 @@ def _run(
                 job.detail = {**(job.detail or {}), **(result or {})}
                 job.finished_at = _now()
                 db.commit()
+    except JobCancelled:
+        # The row already says cancelled (cancel() wrote it); make sure a race
+        # that raised before that write still records the terminal state.
+        log.info("job %s stopped: cancelled", job_id)
+        try:
+            with instance_session(instance_id) as (_local, db):
+                job = db.get(KBJob, job_id)
+                if job is not None and job.status != CANCELLED:
+                    job.status = CANCELLED
+                    job.stage = "cancelled"
+                    job.finished_at = _now()
+                    db.commit()
+        except Exception:  # noqa: BLE001
+            log.exception("job %s: could not record cancellation", job_id)
     except Exception as exc:  # noqa: BLE001 - the failure is the job's outcome
         log.exception("job %s failed", job_id)
         try:

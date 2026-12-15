@@ -334,7 +334,7 @@ a published version stays immutable — **New version to edit** clones it into t
 next draft version (components, parents and crosswalk links included) for the
 next round of edits. **Export JSON** / **Export YAML** download a portable
 `metamorph.framework/v1` definition keyed by component code (no database ids);
-**Import vocabulary → Import as draft** reads that file back in any knowledge
+**Import framework → Import as draft** reads that file back in any knowledge
 base, landing as an editable draft and creating the next version when the slug
 already exists.
 

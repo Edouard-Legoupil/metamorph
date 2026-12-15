@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import NavBar from "./components/NavBar";
 import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { AppSettingsProvider, useSettings } from "./settings/AppSettings";
+import { FeedbackProvider } from "./components/Feedback";
 import Login from "./pages/Login";
 import About from "./pages/About";
 import SearchPage from "./pages/SearchPage";
@@ -142,7 +143,9 @@ function Shell() {
 export default function App() {
   return (
     <AppSettingsProvider>
-      <Shell />
+      <FeedbackProvider>
+        <Shell />
+      </FeedbackProvider>
     </AppSettingsProvider>
   );
 }

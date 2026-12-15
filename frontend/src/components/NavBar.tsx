@@ -26,19 +26,25 @@ export default function NavBar() {
   // configuration from the workspace, platform functions from /admin. A flat list
   // of eleven links was itself the information-architecture problem.
   const items = [
-    { to: "/kb", label: t("nav.knowledgeBases") },
-    { to: "/cards", label: t("nav.cards") },
-    { to: "/curate", label: t("nav.curate") },
-    { to: "/search", label: t("nav.search") },
-    // Observe sits next to Curate in the daily loop: the queue is what to do
-    // next, the observation screen is what is going wrong. Both are per
-    // knowledge base, so both get the instance switcher.
-    { to: "/observe", label: t("nav.observe") },
-    { to: "/admin", label: t("nav.admin") },
+    { to: "/kb", label: t("nav.knowledgeBases"), icon: "fa-database" },
+    { to: "/cards", label: t("nav.cards"), icon: "fa-book-open" },
+    { to: "/search", label: t("nav.search"), icon: "fa-magnifying-glass" },
+    // The workspace's own navigation owns review (suggestions, candidates,
+    // documents); /curate remains only as a bookmarkable redirect.
+    { to: "/observe", label: t("nav.observe"), icon: "fa-satellite-dish" },
+    { to: "/admin", label: t("nav.admin"), icon: "fa-gear" },
   ];
 
-  // Close the mobile panel on navigation.
+  // Close the mobile panel on navigation and on Escape.
   useEffect(() => setOpen(false), [loc.pathname]);
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [open]);
 
   // Reflect auth changes without a reload (login/logout elsewhere).
   useEffect(() => {
@@ -133,7 +139,7 @@ export default function NavBar() {
               className="ds-nav__panel-link"
               aria-current={isActive(item.to) ? "page" : undefined}
             >
-              {item.label}
+              <i className={`fa-solid ${item.icon}`} aria-hidden="true" /> {item.label}
             </Link>
           ))}
         </nav>

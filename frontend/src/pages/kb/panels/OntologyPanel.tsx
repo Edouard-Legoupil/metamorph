@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { kbDownload, kbGet, kbPost, kbPut, readFileText, statusTone } from "../kbApi";
 import DesignAssistantPanel from "./DesignAssistantPanel";
 import {
@@ -10,6 +11,7 @@ import {
   DialogTitle,
 } from "../../../components/ui/dialog";
 import type { KBInstance } from "../WorkspacePage";
+import { useFeedback } from "../../../components/Feedback";
 
 interface Population {
   ontology_version: number;
@@ -100,6 +102,7 @@ interface EntityRecordsResponse {
 const emptyDoc = () => ({ entity_types: [] as any[], relationships: [] as any[], global_properties: [] as any[], concept_schemes: [] as any[] });
 
 export default function OntologyPanel({ instance, onChanged }: { instance: KBInstance; onChanged: () => Promise<void> }) {
+  const feedback = useFeedback();
   const [data, setData] = useState<OntologyResponse | null>(null);
   const [doc, setDoc] = useState<any>(emptyDoc());
   const [dirty, setDirty] = useState(false);
@@ -120,7 +123,18 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
   const [recordPage, setRecordPage] = useState(0);
   const RECORD_PAGE_SIZE = 25;
 
-  const [kind, setKind] = useState<"type" | "property" | "relationship">("type");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const kindParam = searchParams.get("ont_add");
+  const [kind, setKind] = useState<"type" | "property" | "relationship">(
+    kindParam === "property" || kindParam === "relationship" ? kindParam : "type"
+  );
+  const chooseKind = (next: "type" | "property" | "relationship") => {
+    setKind(next);
+    const params = new URLSearchParams(searchParams);
+    if (next === "type") params.delete("ont_add");
+    else params.set("ont_add", next);
+    setSearchParams(params, { replace: true });
+  };
   const [typeForm, setTypeForm] = useState({ name: "", label: "", parent: "", description: "" });
   const [propForm, setPropForm] = useState({ entity_type: "", name: "", label: "", datatype: "string" });
   const [relForm, setRelForm] = useState({ name: "", label: "", from: "", to: "" });
@@ -222,14 +236,13 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
         : chosen === "empty"
         ? "a blank ontology (no entity types and no card templates)"
         : "the Core starter ontology and its generated card templates";
-    if (
-      !window.confirm(
-        `Replace the current ontology with ${label}?\n\n` +
-          "This publishes a new version. Documents and entities already extracted are kept, " +
-          "but a type the new vocabulary does not declare becomes an unmapped signal."
-      )
-    )
-      return;
+    const ok = await feedback.confirm({
+      title: `Replace the current ontology with ${label}?`,
+      body: "This publishes a new version. Documents and entities already extracted are kept, but a type the new vocabulary does not declare becomes an unmapped signal.",
+      confirmLabel: "Replace ontology",
+      danger: true,
+    });
+    if (!ok) return;
     setBusy(true);
     setError(null);
     try {
@@ -283,15 +296,13 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
         return;
       }
       const name = report.summary?.name || file.name;
-      if (
-        !window.confirm(
-          `Replace the current ontology with “${name}” (${report.stats.entity_types ?? 0} entity types, ` +
-            `${report.stats.relationships ?? 0} relationships)?\n\n` +
-            "This publishes a new version. Card templates are not generated automatically — " +
-            "create them in Card templates afterwards (guided with AI or as defaults)."
-        )
-      )
-        return;
+      const ok = await feedback.confirm({
+        title: `Replace the current ontology with “${name}”?`,
+        body: `${report.stats.entity_types ?? 0} entity types, ${report.stats.relationships ?? 0} relationships. This publishes a new version. Card templates are not generated automatically — create them in Card templates afterwards (guided with AI or as defaults).`,
+        confirmLabel: "Replace ontology",
+        danger: true,
+      });
+      if (!ok) return;
       const result = await kbPost<{ templates?: number; template_types?: string[] }>(
         `/instances/${instance.id}/ontology/import-ttl`,
         { ttl: text, filename: file.name }
@@ -409,6 +420,11 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
             </p>
           </div>
           <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap" }}>
+            <details style={{ position: "relative" }}>
+              <summary className="ds-btn ds-btn--ghost ds-btn--sm" style={{ listStyle: "none", cursor: "pointer" }}>
+                <i className="fa-solid fa-rotate" aria-hidden="true" /> Replace with preset…
+              </summary>
+              <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap", marginTop: "var(--space-2)" }}>
             {(data?.preset === "core" || data?.preset === "unhcr") && (
               <button
                 type="button"
@@ -442,6 +458,8 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
                 Use UNHCR ontology
               </button>
             )}
+              </div>
+            </details>
             <input
               id="ontology-ttl-input"
               type="file"
@@ -503,7 +521,7 @@ export default function OntologyPanel({ instance, onChanged }: { instance: KBIns
             { key: "property", label: "Property" },
             { key: "relationship", label: "Relationship" },
           ].map((item) => (
-            <button key={item.key} type="button" className="ds-tab" aria-selected={kind === item.key} onClick={() => setKind(item.key as any)}>
+            <button key={item.key} type="button" className="ds-tab" aria-selected={kind === item.key} onClick={() => chooseKind(item.key as any)}>
               {item.label}
             </button>
           ))}

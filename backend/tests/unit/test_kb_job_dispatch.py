@@ -137,8 +137,8 @@ def test_the_celery_backend_uses_the_declared_queue(monkeypatch):
     sent = []
 
     class FakeApp:
-        def send_task(self, name, args=None, queue=None):
-            sent.append({"name": name, "args": args, "queue": queue})
+        def send_task(self, name, args=None, queue=None, task_id=None, **kwargs):
+            sent.append({"name": name, "args": args, "queue": queue, "task_id": task_id})
 
     monkeypatch.setenv("KB_JOB_BACKEND", "celery")
     monkeypatch.setattr(celery_module, "celery_app", FakeApp())
@@ -149,6 +149,8 @@ def test_the_celery_backend_uses_the_declared_queue(monkeypatch):
     assert sent[0]["name"] == "kb.run_job"
     assert sent[0]["queue"] == "kb-model"
     assert sent[0]["args"][:3] == ["kbi_1", "kbj_1", "regenerate_all_cards"]
+    # The task id is recorded so a cancellation can revoke the queued message.
+    assert sent[0]["task_id"] == "kbjob-kbj_1"
 
 
 # ----------------------------------------------------------------------

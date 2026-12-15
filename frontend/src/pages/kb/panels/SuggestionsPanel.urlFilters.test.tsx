@@ -7,7 +7,7 @@
  * string, not only in component state.
  */
 
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import React from "react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -94,14 +94,16 @@ describe("suggestion queue URL filters", () => {
 
     expect(await screen.findByText("Contradiction on Example · budget")).toBeTruthy();
     expect(screen.queryByText("Create Organisation card for Example")).toBeNull();
-    expect((screen.getByLabelText("Filter by type") as HTMLSelectElement).value).toBe("contradiction");
+    const typeGroup = screen.getByRole("group", { name: "Filter by type" });
+    expect(within(typeGroup).getByRole("button", { name: /^contradiction/i })).toHaveAttribute("aria-pressed", "true");
   });
 
   it("writes a changed type filter back to the URL", async () => {
     await renderAt("?tab=suggestions&type=contradiction");
 
+    const typeGroup = screen.getByRole("group", { name: "Filter by type" });
     await act(async () => {
-      fireEvent.change(screen.getByLabelText("Filter by type"), { target: { value: "new_card" } });
+      fireEvent.click(within(typeGroup).getByRole("button", { name: /^new card/i }));
     });
 
     const search = screen.getByTestId("location-search").textContent || "";
@@ -116,8 +118,9 @@ describe("suggestion queue URL filters", () => {
     let search = screen.getByTestId("location-search").textContent || "";
     expect(search).not.toContain("status=");
 
+    const statusGroup = screen.getByRole("group", { name: "Filter by status" });
     await act(async () => {
-      fireEvent.change(screen.getByLabelText("Filter by status"), { target: { value: "all" } });
+      fireEvent.click(within(statusGroup).getByRole("button", { name: /^all statuses/i }));
     });
 
     search = screen.getByTestId("location-search").textContent || "";
@@ -129,6 +132,7 @@ describe("suggestion queue URL filters", () => {
     await renderAt("?tab=suggestions&type=not_a_type");
 
     expect(await screen.findByText("Contradiction on Example · budget")).toBeTruthy();
-    expect((screen.getByLabelText("Filter by type") as HTMLSelectElement).value).toBe("all");
+    const typeGroup = screen.getByRole("group", { name: "Filter by type" });
+    expect(within(typeGroup).getByRole("button", { name: /^all types/i })).toHaveAttribute("aria-pressed", "true");
   });
 });

@@ -303,7 +303,7 @@ export default function TemplatesPanel({ instance, onChanged }: { instance: KBIn
             </button>
             <button
               type="button"
-              className="ds-btn ds-btn--secondary ds-btn--sm"
+              className="ds-btn ds-btn--primary ds-btn--sm"
               onClick={() => {
                 setShowWizard((value) => !value);
                 setShowCreate(false);
@@ -314,7 +314,7 @@ export default function TemplatesPanel({ instance, onChanged }: { instance: KBIn
             </button>
             <button
               type="button"
-              className="ds-btn ds-btn--primary ds-btn--sm"
+              className="ds-btn ds-btn--secondary ds-btn--sm"
               onClick={() => {
                 setShowCreate((value) => !value);
                 setShowWizard(false);

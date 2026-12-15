@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { kbGet, statusTone } from "./kbApi";
+import { useFeedback } from "../../components/Feedback";
+import { setActiveInstanceId } from "./activeInstance";
 import OverviewPanel from "./panels/OverviewPanel";
 import OntologyPanel from "./panels/OntologyPanel";
 import TemplatesPanel from "./panels/TemplatesPanel";
@@ -88,8 +90,8 @@ const NAV: Array<{
     group: "Manage",
     hint: "Curate the content",
     items: [
-      { key: "registry", label: "Document registry", icon: "fa-folder-tree", count: (c) => c.documents },
-      { key: "candidates", label: "Candidate review", icon: "fa-list-check", count: (c) => c.documents_by_status?.candidate || 0 },
+      { key: "registry", label: "Documents", icon: "fa-folder-tree" },
+      { key: "candidates", label: "Review candidates", icon: "fa-list-check", count: (c) => c.documents_by_status?.candidate || 0 },
       { key: "suggestions", label: "Suggestion queue", icon: "fa-inbox", count: (c) => c.pending_suggestions },
       { key: "frameworks", label: "Frameworks", icon: "fa-bullseye" },
     ],
@@ -98,9 +100,9 @@ const NAV: Array<{
     group: "Configure",
     hint: "Define the instance",
     items: [
-      { key: "sites", label: "References", icon: "fa-globe", count: (c) => c.sites },
-      { key: "ontology", label: "Ontology", icon: "fa-diagram-project", count: (c) => c.unmapped_signals },
-      { key: "templates", label: "Card templates", icon: "fa-table-columns", count: (c) => c.templates },
+      { key: "sites", label: "Sources", icon: "fa-globe" },
+      { key: "ontology", label: "Ontology", icon: "fa-diagram-project" },
+      { key: "templates", label: "Card templates", icon: "fa-table-columns" },
       { key: "settings", label: "Settings", icon: "fa-sliders" },
     ],
   },
@@ -130,6 +132,7 @@ export default function KBWorkspacePage() {
   // collapsed to an icon rail the card gets ~692px and the 70-character measure
   // applies. "Full" stays available for readers who prefer labels.
   const [copied, setCopied] = useState(false);
+  const { toast } = useFeedback();
   const [layout, setLayout] = useState<"full" | "nav" | "focus">(() => {
     if (typeof window === "undefined") return "nav";
     const stored = localStorage.getItem("metamorph_kb_layout");
@@ -168,6 +171,13 @@ export default function KBWorkspacePage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  // The workspace is the strongest statement of which knowledge base the user
+  // is looking at; keep the global active instance in step so /search, /cards
+  // and /observe follow when the user leaves the workspace.
+  useEffect(() => {
+    if (instanceId) setActiveInstanceId(instanceId);
+  }, [instanceId]);
 
   // Keep the panel in step with the URL so back/forward and pasted deep links
   // land on the section they name, instead of only on first mount.
@@ -256,7 +266,7 @@ export default function KBWorkspacePage() {
                 setCopied(true);
                 window.setTimeout(() => setCopied(false), 2000);
               } catch {
-                window.prompt("Copy this link", url);
+                toast(`Copy failed — link: ${url}`, "warning");
               }
             }}
           >
@@ -359,7 +369,9 @@ export default function KBWorkspacePage() {
               </span>
             </div>
           )}
-          {tab === "overview" && <OverviewPanel instance={instance} journey={journey} onChanged={load} />}
+          {tab === "overview" && (
+            <OverviewPanel instance={instance} journey={journey} onChanged={load} onGoToTab={selectTab} />
+          )}
           {tab === "wiki" && (
             <WikiPanel
               instance={instance}

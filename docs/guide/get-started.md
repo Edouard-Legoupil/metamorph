@@ -171,7 +171,7 @@ loopback port. The payload includes `mcp_url`.
 
 Inside the workspace (`/kb/<instance>`):
 
-1. **Configure → Reference sites** → add a URL. Set the crawl depth (0 = seed page
+1. **Configure → Sources → Websites** → add a URL. Set the crawl depth (0 = seed page
    only), and a `Document hosts` allowlist if PDFs are served from a CDN or a data
    subdomain.
 2. **Refresh discovery.** The request returns immediately with a run id; the crawl
@@ -184,7 +184,7 @@ Inside the workspace (`/kb/<instance>`):
 Discovery never ingests on its own — that separation is deliberate, so a crawl
 cannot silently fill the corpus.
 
-**Registry file.** The Reference websites view has **Export registry** and
+**Registry file.** The Sources → Websites view has **Export registry** and
 **Import registry** controls. Export downloads every website reference as a
 portable JSON file (`metamorph.site-registry/v1`) — upload references are
 excluded, and Cloudflare client secrets are never written, so a protected site

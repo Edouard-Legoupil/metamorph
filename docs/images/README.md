@@ -6,9 +6,9 @@ without recapturing anything.
 
 | File | Screen |
 |---|---|
-| `screen-upload.jpg` | The upload card, with its confirm action |
-| `screen-registry.jpg` | The document registry: sortable columns, status and source filters |
-| `screen-ontology.jpg` | The ontology workspace: types, relationships, population |
+| `screen-upload.jpg` | Sources → File uploads, with a file chosen and its confirm action |
+| `screen-registry.jpg` | The document registry: status tabs with counts, source filter, per-row actions |
+| `screen-ontology.jpg` | The ontology workspace: header summary, add form, types and population |
 | `screen-cards.jpg` | Card templates per entity type, with their instantiated cards |
 | `screen-card.jpg` | One card: sections, provenance, narrative-or-facts flag |
 

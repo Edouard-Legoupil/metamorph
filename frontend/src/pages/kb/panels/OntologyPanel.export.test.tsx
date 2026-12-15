@@ -8,6 +8,7 @@
 
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import React from "react";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const kbGet = vi.fn();
@@ -91,7 +92,11 @@ describe("ontology Turtle export", () => {
 
   it("downloads the instance's ontology as a .ttl file and reports it", async () => {
     await act(async () => {
-      render(<OntologyPanel instance={instance} onChanged={async () => {}} />);
+      render(
+        <MemoryRouter>
+          <OntologyPanel instance={instance} onChanged={async () => {}} />
+        </MemoryRouter>
+      );
     });
 
     await waitFor(() => expect(screen.getByText(/Ontology v3/)).toBeInTheDocument());
@@ -112,7 +117,11 @@ describe("ontology Turtle export", () => {
   it("shows the error when the download fails", async () => {
     kbDownload.mockRejectedValue(new Error("Download failed (403)"));
     await act(async () => {
-      render(<OntologyPanel instance={instance} onChanged={async () => {}} />);
+      render(
+        <MemoryRouter>
+          <OntologyPanel instance={instance} onChanged={async () => {}} />
+        </MemoryRouter>
+      );
     });
     await waitFor(() => expect(screen.getByText(/Ontology v3/)).toBeInTheDocument());
     await act(async () => {

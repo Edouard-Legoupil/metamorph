@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { useFeedback } from "../../../components/Feedback";
 import { kbDelete, kbDownload, kbGet, kbPatch, kbPost, kbOpenOriginal, kbUploadWithProgress, readFileText, statusTone, shortHash, formatDate } from "../kbApi";
 import { initialDirection, sortRows, typeLabel, type SortKey } from "../candidates";
 import type { KBInstance } from "../WorkspacePage";
@@ -160,10 +162,20 @@ export default function RegistryPanel({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [statusFilter, setStatusFilter] = useState(view === "candidates" ? "candidate" : "all");
+  const feedback = useFeedback();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const paramStatus = searchParams.get("doc_status");
+  const [statusFilter, setStatusFilter] = useState(
+    paramStatus && STATUS_FILTERS.includes(paramStatus)
+      ? paramStatus
+      : view === "candidates"
+        ? "candidate"
+        : "all"
+  );
   // Which source the table is restricted to. "" is every source; "none" is the
   // documents with no source at all, which is a different question.
-  const [siteFilter, setSiteFilter] = useState<string>("");
+  const [siteFilter, setSiteFilter] = useState<string>(searchParams.get("source") || "");
+  const [showAddSite, setShowAddSite] = useState(false);
   // A reference is either a crawled website or a set of uploaded files. They
   // share a table but not their settings, so the tab chooses which form and
   // which metadata are shown rather than interleaving both in one page.
@@ -184,20 +196,31 @@ export default function RegistryPanel({
   const registryInputRef = React.useRef<HTMLInputElement | null>(null);
   // Two-phase progress: bytes sent by the browser, then the server job's stage.
   const [uploadProgress, setUploadProgress] = useState<
-    | { sent: number; total: number; phase: "sending" | "processing"; stage?: string; done?: number; total_items?: number }
+    | {
+        sent: number;
+        total: number;
+        phase: "sending" | "processing";
+        stage?: string;
+        done?: number;
+        total_items?: number;
+        jobId?: string;
+        canCancel?: boolean;
+      }
     | null
   >(null);
   const [selected, setSelected] = useState<string[]>([]);
   // Which column the candidate table is ordered by. Default is newest-first,
   // which is what a curator opening a fresh crawl wants to look at.
-  const [sort, setSort] = useState<{ key: SortKey; dir: "asc" | "desc" }>({
-    key: "discovered_at",
-    dir: "desc",
+  const [sort, setSort] = useState<{ key: SortKey; dir: "asc" | "desc" }>(() => {
+    const key = searchParams.get("sort") as SortKey | null;
+    const dir = searchParams.get("dir");
+    if (key) return { key, dir: dir === "asc" ? "asc" : "desc" };
+    return { key: "discovered_at" as SortKey, dir: "desc" as const };
   });
   const [reason, setReason] = useState("");
   // Document ingestion details open in a modal; the modal fetches the full
   // detail (extraction record, triples, parameters) for this id.
-  const [detailDocId, setDetailDocId] = useState<string | null>(null);
+  const [detailDocId, setDetailDocId] = useState<string | null>(searchParams.get("doc"));
   const [siteForm, setSiteForm] = useState({
     name: "", url: "", discovery_mode: "one_shot", schedule: "", patterns: "", scope_depth: 2,
     document_hosts: "",
@@ -224,7 +247,10 @@ export default function RegistryPanel({
     stage: string;
     done?: number;
     total?: number;
+    jobId?: string;
+    canCancel?: boolean;
   } | null>(null);
+  const [killingJob, setKillingJob] = useState(false);
 
   // Paging and server-side ordering. The list used to be fetched once, capped at
   // 200 server-side, and filtered and sorted in the browser — so a queue of 1494
@@ -232,7 +258,7 @@ export default function RegistryPanel({
   // only those 200. Both are now the server's job, and the header states how many
   // of how many are on screen.
   const PAGE_SIZE = 100;
-  const [page, setPage] = useState(0);
+  const [page, setPage] = useState(() => Math.max(0, Number(searchParams.get("page") || 0) || 0));
   const [documentTotal, setDocumentTotal] = useState(0);
   const [corpus, setCorpus] = useState<{
     documents: number;
@@ -307,7 +333,14 @@ export default function RegistryPanel({
   }, [instance.id]);
 
   useEffect(() => {
-    setStatusFilter(view === "candidates" ? "candidate" : "all");
+    const fromUrl = searchParams.get("doc_status");
+    setStatusFilter(
+      fromUrl && STATUS_FILTERS.includes(fromUrl)
+        ? fromUrl
+        : view === "candidates"
+          ? "candidate"
+          : "all"
+    );
   }, [view]);
 
   // Filters, ordering and paging are all server-side now, so each change refetches
@@ -379,13 +412,54 @@ export default function RegistryPanel({
     }
   };
 
+  const updateParams = (patch: Record<string, string | null>) => {
+    const next = new URLSearchParams(searchParams);
+    Object.entries(patch).forEach(([key, value]) => {
+      if (value === null) next.delete(key);
+      else next.set(key, value);
+    });
+    setSearchParams(next, { replace: true });
+  };
+
+  const chooseStatus = (status: string) => {
+    setPage(0);
+    setStatusFilter(status);
+    const defaultStatus = view === "candidates" ? "candidate" : "all";
+    updateParams({ doc_status: status === defaultStatus ? null : status, page: null });
+  };
+
+  const chooseSource = (source: string) => {
+    setPage(0);
+    setSiteFilter(source);
+    updateParams({ source: source || null, page: null });
+  };
+
+  const choosePage = (next: number) => {
+    const value = Math.max(0, next);
+    setPage(value);
+    updateParams({ page: value > 0 ? String(value) : null });
+  };
+
+  const openDocument = (id: string) => {
+    setDetailDocId(id);
+    updateParams({ doc: id });
+  };
+
+  const closeDocument = () => {
+    setDetailDocId(null);
+    updateParams({ doc: null });
+  };
+
   const toggleSort = (key: SortKey) => {
     setPage(0);
-    setSort((prev) =>
-      prev.key === key
-        ? { key, dir: prev.dir === "asc" ? "desc" : "asc" }
-        : { key, dir: initialDirection(key) }
-    );
+    setSort((prev) => {
+      const next =
+        prev.key === key
+          ? { key, dir: prev.dir === "asc" ? ("desc" as const) : ("asc" as const) }
+          : { key, dir: initialDirection(key) };
+      updateParams({ sort: next.key, dir: next.dir, page: null });
+      return next;
+    });
   };
 
   const toggleAll = () =>
@@ -473,6 +547,7 @@ export default function RegistryPanel({
         `/instances/${instance.id}/pipeline?background=true`,
         {}
       );
+      setPipelineProgress({ stage: "starting", jobId: started.job_id });
       const job = await pollJob(
         started.job_id,
         (update) =>
@@ -480,6 +555,8 @@ export default function RegistryPanel({
             stage: update.stage || "working",
             done: update.done,
             total: update.total,
+            jobId: started.job_id,
+            canCancel: Boolean(update.can_cancel),
           }),
         LONG_RUN
       );
@@ -537,7 +614,12 @@ export default function RegistryPanel({
       }>(`/instances/${instance.id}/documents/upload`, form, (sent, total) =>
         setUploadProgress({ sent, total, phase: "sending" })
       );
-      setUploadProgress({ sent: started.bytes_received, total: started.bytes_received, phase: "processing" });
+      setUploadProgress({
+        sent: started.bytes_received,
+        total: started.bytes_received,
+        phase: "processing",
+        jobId: started.job_id,
+      });
 
       const finished = await pollJob(started.job_id, (job) =>
         setUploadProgress({
@@ -547,6 +629,8 @@ export default function RegistryPanel({
           stage: job.stage || "processing",
           done: job.done,
           total_items: job.total,
+          jobId: started.job_id,
+          canCancel: Boolean(job.can_cancel),
         })
       );
 
@@ -598,6 +682,7 @@ export default function RegistryPanel({
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       const { job } = await kbGet<{ job: any }>(`/instances/${instance.id}/jobs/${jobId}`);
+      if (job.status === "cancelled") throw new Error(job.error || "Job cancelled.");
       onTick?.(job);
       if (job.status === "complete") return job;
       if (job.status === "failed") throw new Error(job.error || "The job failed.");
@@ -607,6 +692,29 @@ export default function RegistryPanel({
         );
       }
       await new Promise((resolve) => window.setTimeout(resolve, intervalMs));
+    }
+  };
+
+  const killJob = async (jobId: string) => {
+    const ok = await feedback.confirm({
+      title: "Kill this job?",
+      body: "It stops at its next checkpoint. Work already committed stays; the step in flight rolls back.",
+      confirmLabel: "Kill job",
+      danger: true,
+    });
+    if (!ok) return;
+    setKillingJob(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await kbPost(`/instances/${instance.id}/jobs/${jobId}/cancel`, {
+        reason: "Killed from the progress bar",
+      });
+      setNotice("Job killed. It stops at its next checkpoint.");
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setKillingJob(false);
     }
   };
 
@@ -632,7 +740,13 @@ export default function RegistryPanel({
           (job) => job.status === "running" || job.status === "queued"
         );
         if (!live || cancelled) return;
-        setPipelineProgress({ stage: live.stage || "running", done: live.done, total: live.total });
+        setPipelineProgress({
+          stage: live.stage || "running",
+          done: live.done,
+          total: live.total,
+          jobId: live.id,
+          canCancel: Boolean(live.can_cancel),
+        });
         await pollJob(
           live.id,
           (job) =>
@@ -640,6 +754,8 @@ export default function RegistryPanel({
               stage: job.stage || "running",
               done: job.done,
               total: job.total,
+              jobId: live.id,
+              canCancel: Boolean(job.can_cancel),
             }),
           LONG_RUN
         );
@@ -809,16 +925,20 @@ export default function RegistryPanel({
         }
         return;
       }
-      if (
-        !window.confirm(
-          `Import “${file.name}”: ${preview.created} new website(s)` +
-            (preview.skipped ? `, ${preview.skipped} already declared (skipped)` : "") +
-            (preview.failed ? `, ${preview.failed} invalid entr${preview.failed === 1 ? "y" : "ies"} (ignored)` : "") +
-            ". Continue?"
-        )
-      ) {
-        return;
-      }
+      const ok = await feedback.confirm({
+        title: `Import “${file.name}”?`,
+        body: (
+          <>
+            {preview.created} new website(s)
+            {preview.skipped ? `, ${preview.skipped} already declared (skipped)` : ""}
+            {preview.failed
+              ? `, ${preview.failed} invalid entr${preview.failed === 1 ? "y" : "ies"} (ignored)`
+              : ""}.
+          </>
+        ),
+        confirmLabel: "Import",
+      });
+      if (!ok) return;
       const result = await kbPost<{
         created: number;
         skipped: number;
@@ -848,8 +968,17 @@ export default function RegistryPanel({
   };
 
   const decide = async (doc: Document, decision: "validated" | "rejected" | "candidate") => {
-    const why = decision === "rejected" ? window.prompt("Reason for rejection (kept in the registry history):", reason) : null;
-    if (decision === "rejected" && why === null) return;
+    let why: string | null = null;
+    if (decision === "rejected") {
+      why = await feedback.prompt({
+        title: "Reject this document?",
+        body: "The reason is kept in the registry history and the document is excluded from ingestion.",
+        label: "Reason for rejection",
+        defaultValue: reason,
+        multiline: true,
+      });
+      if (why === null) return;
+    }
     await run(
       () => kbPatch(`/instances/${instance.id}/documents/${doc.id}`, { decision, reason: why || undefined }),
       `Document marked ${decision}.`
@@ -861,8 +990,17 @@ export default function RegistryPanel({
       setError("Select at least one candidate first.");
       return;
     }
-    const why = decision === "rejected" ? window.prompt("Reason for rejecting the selected documents:", reason) : null;
-    if (decision === "rejected" && why === null) return;
+    let why: string | null = null;
+    if (decision === "rejected") {
+      why = await feedback.prompt({
+        title: `Reject ${selected.length} selected document(s)?`,
+        body: "The reason is kept in the registry history and the documents are excluded from ingestion.",
+        label: "Reason for rejection",
+        defaultValue: reason,
+        multiline: true,
+      });
+      if (why === null) return;
+    }
     await run(
       () =>
         kbPost(`/instances/${instance.id}/documents/bulk`, {
@@ -937,7 +1075,7 @@ export default function RegistryPanel({
               aria-selected={refKind === "upload"}
               onClick={() => setRefKind("upload")}
             >
-              <i className="fa-solid fa-file-arrow-up" aria-hidden="true" /> File dumps{" "}
+              <i className="fa-solid fa-file-arrow-up" aria-hidden="true" /> File uploads{" "}
               <span className="ds-field__hint">
                 {sites.filter((item) => kindOf(item) === "upload").length}
               </span>
@@ -947,7 +1085,18 @@ export default function RegistryPanel({
           {refKind === "site" && (
           <form className="ds-card" onSubmit={addSite}>
             <div className="ds-card__header">
-              <h2 className="ds-card__title">Reference websites</h2>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)", alignItems: "center", justifyContent: "space-between" }}>
+                <h2 className="ds-card__title">Website sources</h2>
+                <button
+                  type="button"
+                  className="ds-btn ds-btn--secondary ds-btn--sm"
+                  onClick={() => setShowAddSite((value) => !value)}
+                  aria-expanded={showAddSite}
+                >
+                  <i className={`fa-solid ${showAddSite ? "fa-xmark" : "fa-plus"}`} aria-hidden="true" />{" "}
+                  {showAddSite ? "Close form" : "Add website"}
+                </button>
+              </div>
               <p className="ds-card__description">
                 Step one of the registry wizard: declare a trusted source. Discovery can run once or on a
                 recurring schedule; duplicates are detected by content hash, never by URL.
@@ -994,6 +1143,8 @@ export default function RegistryPanel({
                 </span>
               </div>
             </div>
+            {showAddSite && (
+            <>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(14rem, 1fr))", gap: "var(--space-2)" }}>
               <div className="ds-field">
                 <label>Name</label>
@@ -1113,13 +1264,15 @@ export default function RegistryPanel({
             <button type="submit" className="ds-btn ds-btn--primary" disabled={busy}>
               <i className="fa-solid fa-plus" aria-hidden="true" /> Add website
             </button>
+            </>
+            )}
           </form>
           )}
 
           {refKind === "upload" && (
           <section className="ds-card">
             <div className="ds-card__header">
-              <h2 className="ds-card__title">Upload a file dump</h2>
+              <h2 className="ds-card__title">Upload files</h2>
               <p className="ds-card__description">
                 The alternative when you already hold the files: a single report, a batch, or a zip of
                 many. Uploaded files enter the registry as <strong>candidates</strong> against one
@@ -1291,6 +1444,17 @@ export default function RegistryPanel({
                                 : ""
                             }`}
                       </span>
+                      {!sending && uploadProgress.jobId && uploadProgress.canCancel && (
+                        <button
+                          type="button"
+                          className="ds-btn ds-btn--secondary ds-btn--sm"
+                          onClick={() => killJob(uploadProgress.jobId!)}
+                          disabled={killingJob}
+                          style={{ marginTop: "var(--space-2)" }}
+                        >
+                          {killingJob ? "Killing…" : "Kill job"}
+                        </button>
+                      )}
                     </>
                   );
                 })()}
@@ -1302,7 +1466,7 @@ export default function RegistryPanel({
           <section className="ds-card">
             <div className="ds-card__header">
               <h2 className="ds-card__title">
-                {refKind === "site" ? "Declared websites" : "Declared file dumps"}
+                {refKind === "site" ? "Declared websites" : "Uploaded file batches"}
               </h2>
               <p className="ds-card__description">
                 {refKind === "site"
@@ -1333,11 +1497,15 @@ export default function RegistryPanel({
               </p>
             </div>
             {references.length === 0 ? (
-              <p className="ds-field__hint">
-                {refKind === "site"
-                  ? "No reference website declared yet."
-                  : "No file dump uploaded yet."}
-              </p>
+              <div className="ds-empty">
+                <i className="fa-solid fa-globe" aria-hidden="true" />
+                <p>{refKind === "site" ? "No website source declared yet." : "No file upload yet."}</p>
+                {refKind === "site" ? (
+                  <button type="button" className="ds-btn ds-btn--primary ds-btn--sm" onClick={() => setShowAddSite(true)}>
+                    <i className="fa-solid fa-plus" aria-hidden="true" /> Add the first website
+                  </button>
+                ) : null}
+              </div>
             ) : (
               <div className="ds-table-wrap">
                 <table className="ds-table ds-table--stack">
@@ -1442,7 +1610,7 @@ export default function RegistryPanel({
                                   onClick={() => startDiscovery(site)}
                                   disabled={busy || activeRun !== null}
                                 >
-                                  {activeRun ? "Crawling…" : "Refresh discovery"}
+                                  {activeRun ? "Crawling…" : "Discover"}
                                 </button>
                               )}
                               <button
@@ -1474,8 +1642,20 @@ export default function RegistryPanel({
                               </button>
                               <button
                                 type="button"
-                                className="ds-btn ds-btn--danger ds-btn--sm"
-                                onClick={() => run(() => kbDelete(`/instances/${instance.id}/sites/${site.id}`), "Reference removed. Its documents are kept.")}
+                                className="ds-btn ds-btn--secondary ds-btn--sm"
+                                onClick={async () => {
+                                  const ok = await feedback.confirm({
+                                    title: `Remove “${site.name}”?`,
+                                    body: "The declaration is removed; its documents are kept in the registry.",
+                                    confirmLabel: "Remove",
+                                    danger: true,
+                                  });
+                                  if (!ok) return;
+                                  await run(
+                                    () => kbDelete(`/instances/${instance.id}/sites/${site.id}`),
+                                    "Source removed. Its documents are kept."
+                                  );
+                                }}
                               >
                                 Remove
                               </button>
@@ -1747,7 +1927,7 @@ export default function RegistryPanel({
                 <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => bulk("validated")} disabled={busy}>
                   Validate selected
                 </button>
-                <button type="button" className="ds-btn ds-btn--danger ds-btn--sm" onClick={() => bulk("rejected")} disabled={busy}>
+                <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => bulk("rejected")} disabled={busy}>
                   Reject selected
                 </button>
                 <button
@@ -1781,7 +1961,7 @@ export default function RegistryPanel({
                     })
                   }
                 >
-                  {busy ? "Fetching…" : "Refresh all sites"}
+                  {busy ? "Fetching…" : "Discover all"}
                 </button>
                 <button
                   type="button"
@@ -1789,21 +1969,18 @@ export default function RegistryPanel({
                   onClick={runPipeline}
                   disabled={busy}
                 >
-                  {pipelineProgress ? "Running…" : "Run ingestion + indexing"}
+                  {pipelineProgress ? "Running…" : "Ingest & index"}
                 </button>
               </>
             )}
-            <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Filter by status">
-              {STATUS_FILTERS.map((status) => <option key={status} value={status}>{status === "all" ? "All statuses" : status}</option>)}
-            </select>
             <select
               value={siteFilter}
-              onChange={(e) => setSiteFilter(e.target.value)}
+              onChange={(e) => chooseSource(e.target.value)}
               aria-label="Filter by source"
             >
               <option value="">All sources</option>
               {sites.map((site) => {
-                const count = documents.filter((doc) => doc.site_id === site.id).length;
+                const count = site.counts?.documents ?? 0;
                 const isUpload = (site.url || "").startsWith("upload:");
                 return (
                   <option key={site.id} value={site.id}>
@@ -1812,7 +1989,7 @@ export default function RegistryPanel({
                 );
               })}
               <option value="none">
-                No source ({documents.filter((doc) => !doc.site_id).length})
+                No source ({corpus?.unlinked_documents ?? 0})
               </option>
             </select>
           </div>
@@ -1837,6 +2014,17 @@ export default function RegistryPanel({
                 ? ` — ${pipelineProgress.done ?? 0} of ${pipelineProgress.total}`
                 : ""}
             </span>
+            {pipelineProgress.jobId && pipelineProgress.canCancel && (
+              <button
+                type="button"
+                className="ds-btn ds-btn--secondary ds-btn--sm"
+                onClick={() => killJob(pipelineProgress.jobId!)}
+                disabled={killingJob}
+                style={{ marginTop: "var(--space-2)" }}
+              >
+                {killingJob ? "Killing…" : "Kill job"}
+              </button>
+            )}
           </div>
         )}
 
@@ -1850,12 +2038,12 @@ export default function RegistryPanel({
               corpus && siteFilter === ""
                 ? status === "all"
                   ? corpus.documents
-                  : corpus.by_status?.[status]
+                  : corpus.by_status?.[status] ?? 0
                 : undefined;
             const count =
               statusFilter === status ? documentTotal : corpusCount;
             return (
-              <button key={status} type="button" className="ds-tab" aria-selected={statusFilter === status} onClick={() => { setPage(0); setStatusFilter(status); }}>
+              <button key={status} type="button" className="ds-tab" aria-selected={statusFilter === status} onClick={() => chooseStatus(status)}>
                 {status} <span className="ds-badge">{count ?? "–"}</span>
               </button>
             );
@@ -1871,18 +2059,37 @@ export default function RegistryPanel({
                 : sites.find((s) => s.id === siteFilter)?.name || "one source"}
             </strong>{" "}
             — {documentTotal} document(s).{" "}
-            <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => { setPage(0); setSiteFilter(""); }}>
+            <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => chooseSource("")}>
               Clear
             </button>
           </p>
         )}
 
         {filtered.length === 0 ? (
-          <p className="ds-field__hint" style={{ marginTop: "var(--space-3)" }}>
-            {statusFilter === "all" && siteFilter === ""
-              ? "No documents yet."
-              : "No documents match this status and source."}
-          </p>
+          <div className="ds-empty" style={{ marginTop: "var(--space-3)" }}>
+            <i className="fa-solid fa-inbox" aria-hidden="true" />
+            <p>
+              {statusFilter === "all" && siteFilter === ""
+                ? "No documents yet."
+                : "No documents match this status and source."}
+            </p>
+            {statusFilter === "all" && siteFilter === "" ? (
+              <button type="button" className="ds-btn ds-btn--primary ds-btn--sm" onClick={() => onGoToTab?.("sites")}>
+                Add a source and discover documents
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="ds-btn ds-btn--secondary ds-btn--sm"
+                onClick={() => {
+                  chooseStatus(view === "candidates" ? "candidate" : "all");
+                  chooseSource("");
+                }}
+              >
+                Clear filters
+              </button>
+            )}
+          </div>
         ) : (
           <div className="ds-table-wrap" style={{ marginTop: "var(--space-3)" }}>
             <table className="ds-table ds-table--stack">
@@ -1918,7 +2125,6 @@ export default function RegistryPanel({
                     ["title", "Document"],
                     ["type", "Type"],
                     ["status", "Status"],
-                    [null, "Hash"],
                     ["publication_date", "Published"],
                     [null, "Actions"],
                   ] as Array<[SortKey | null, string]>).map(([key, label]) =>
@@ -1972,7 +2178,15 @@ export default function RegistryPanel({
                         </td>
                       )}
                       <td data-label="Document">
-                        <strong>{doc.title}</strong>
+                        <button
+                          type="button"
+                          className="ds-btn ds-btn--ghost ds-btn--sm"
+                          style={{ padding: 0, minHeight: 0, justifyItems: "flex-start", fontWeight: 600 }}
+                          onClick={() => openDocument(doc.id)}
+                          title="Open ingestion details"
+                        >
+                          {doc.title}
+                        </button>
                         {doc.snippet && (
                           <div style={{ color: "var(--color-text-secondary)", marginTop: "2px" }}>
                             {doc.snippet.length > 220 ? `${doc.snippet.slice(0, 220)}…` : doc.snippet}
@@ -2044,11 +2258,10 @@ export default function RegistryPanel({
                       <td data-label="Status">
                         <span className={`ds-badge ${statusTone(doc.status)}`}>{doc.status}</span>
                       </td>
-                      <td data-label="Hash"><code>{shortHash(doc.content_hash)}</code></td>
                       <td data-label="Published">{formatDate(doc.publication_date)}</td>
                       <td data-label="Actions">
                         <div style={{ display: "flex", gap: "var(--space-1)", flexWrap: "wrap" }}>
-                          <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => setDetailDocId(doc.id)}>
+                          <button type="button" className="ds-btn ds-btn--ghost ds-btn--sm" onClick={() => openDocument(doc.id)}>
                             <i className="fa-solid fa-circle-info" aria-hidden="true" /> Details
                           </button>
                           {doc.status !== "validated" && doc.status !== "ingested" && (
@@ -2057,7 +2270,7 @@ export default function RegistryPanel({
                             </button>
                           )}
                           {doc.status !== "rejected" && (
-                            <button type="button" className="ds-btn ds-btn--danger ds-btn--sm" onClick={() => decide(doc, "rejected")} disabled={busy}>
+                            <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => decide(doc, "rejected")} disabled={busy}>
                               Reject
                             </button>
                           )}
@@ -2100,7 +2313,7 @@ export default function RegistryPanel({
                   type="button"
                   className="ds-btn ds-btn--secondary ds-btn--sm"
                   disabled={page === 0 || loading}
-                  onClick={() => setPage((prev) => Math.max(0, prev - 1))}
+                  onClick={() => choosePage(page - 1)}
                 >
                   Previous
                 </button>
@@ -2111,7 +2324,7 @@ export default function RegistryPanel({
                   type="button"
                   className="ds-btn ds-btn--secondary ds-btn--sm"
                   disabled={pageEnd >= documentTotal || loading}
-                  onClick={() => setPage((prev) => prev + 1)}
+                  onClick={() => choosePage(page + 1)}
                 >
                   Next
                 </button>
@@ -2137,7 +2350,7 @@ export default function RegistryPanel({
         <DocumentDetailModal
           instance={instance}
           documentId={detailDocId}
-          onClose={() => setDetailDocId(null)}
+          onClose={closeDocument}
           onChanged={async () => {
             await load();
           }}

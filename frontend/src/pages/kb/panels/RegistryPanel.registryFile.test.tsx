@@ -9,6 +9,7 @@
 
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import React from "react";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const kbGet = vi.fn();
@@ -62,7 +63,11 @@ function mockApi() {
 
 async function renderSites() {
   await act(async () => {
-    render(<RegistryPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} view="sites" />);
+    render(
+      <MemoryRouter>
+        <RegistryPanel instance={instance} onChanged={vi.fn().mockResolvedValue(undefined)} view="sites" />
+      </MemoryRouter>
+    );
   });
 }
 
@@ -119,7 +124,7 @@ describe("website registry file", () => {
         dry_run: true,
       })
     );
-    expect(window.confirm).toHaveBeenCalledWith(expect.stringMatching(/2 new website\(s\).*1 already declared.*Continue\?/));
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringMatching(/Import “sites\.json”\?/));
     await waitFor(() =>
       expect(kbPost).toHaveBeenCalledWith("/instances/kbi_test/sites/import-registry", {
         definition_text: '{"format":"metamorph.site-registry/v1","sites":[]}',

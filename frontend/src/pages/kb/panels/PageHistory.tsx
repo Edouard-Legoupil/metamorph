@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { kbGet, kbPost, formatDate } from "../kbApi";
 import { changedSectionKeys, diffLines, diffStats, type DiffLine } from "../diff";
 import type { KBInstance } from "../WorkspacePage";
+import { useFeedback } from "../../../components/Feedback";
 
 /**
  * Card history as a diff.
@@ -92,6 +93,7 @@ export default function PageHistory({
   version: number;
   onRestored: () => Promise<void>;
 }) {
+  const feedback = useFeedback();
   const [revisions, setRevisions] = useState<Revision[]>([]);
   const [selected, setSelected] = useState<number | null>(null);
   const [detail, setDetail] = useState<RevisionDetail | null>(null);
@@ -166,13 +168,12 @@ export default function PageHistory({
   }, [detail, previous]);
 
   const restore = async (revisionVersion: number) => {
-    if (
-      !window.confirm(
-        `Restore the content of version ${revisionVersion}? This creates version ${version + 1}; the current text stays in the history.`
-      )
-    ) {
-      return;
-    }
+    const ok = await feedback.confirm({
+      title: `Restore version ${revisionVersion}?`,
+      body: `This creates version ${version + 1}; the current text stays in the history.`,
+      confirmLabel: "Restore",
+    });
+    if (!ok) return;
     setBusy(true);
     setError(null);
     try {
