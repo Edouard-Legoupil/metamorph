@@ -2234,6 +2234,215 @@ def update_site(
     return site.as_dict()
 
 
+SITE_REGISTRY_FORMAT = "metamorph.site-registry/v1"
+
+
+def export_site_registry(db: Session, instance_id: str) -> Dict[str, Any]:
+    """A portable definition of the website registry for one knowledge base.
+
+    Only website references are exported — upload references point at stored
+    files that are not part of the registry file. Cloudflare client secrets are
+    never included: the file is meant to be shared, and a credential stays in
+    the knowledge base where it was entered. A site behind Cloudflare Access
+    therefore needs its secret re-entered after import; its client id and token
+    URL are carried so only the secret is missing.
+    """
+    rows = (
+        db.query(KBReferenceSite)
+        .filter(KBReferenceSite.instance_id == instance_id)
+        .order_by(KBReferenceSite.created_at.asc())
+        .all()
+    )
+    sites = []
+    for row in rows:
+        if reference_kind(row.url) != "site":
+            continue
+        sites.append(
+            {
+                "name": row.name,
+                "url": row.url,
+                "discovery_mode": row.discovery_mode,
+                "schedule": row.schedule,
+                "scope": row.scope or {},
+                "crawl_profile": row.crawl_profile or "polite",
+                "cf_access_client_id": row.cf_access_client_id,
+                "cf_token_url": row.cf_token_url,
+            }
+        )
+    return {
+        "format": SITE_REGISTRY_FORMAT,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "sites": sites,
+    }
+
+
+def _registry_site_payload(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalise one registry entry into an add_site/update_site payload."""
+    url = str(item.get("url") or "").strip()
+    mode = str(item.get("discovery_mode") or "one_shot").strip() or "one_shot"
+    if mode not in SITE_MODES:
+        raise ValueError(f"discovery mode must be one of {sorted(SITE_MODES)}")
+    scope = item.get("scope")
+    if scope is not None and not isinstance(scope, dict):
+        raise ValueError("scope must be an object")
+    payload: Dict[str, Any] = {
+        "url": url,
+        "discovery_mode": mode,
+        "schedule": (str(item.get("schedule") or "").strip() or None) if mode == "recurring" else None,
+        "scope": scope or {},
+        "crawl_profile": fetch_policy.normalise(item.get("crawl_profile")),
+        "cf_access_client_id": (str(item.get("cf_access_client_id") or "").strip() or None),
+        "cf_token_url": (str(item.get("cf_token_url") or "").strip() or None),
+    }
+    if item.get("name") is not None:
+        payload["name"] = str(item.get("name") or "").strip()[:200] or url
+    secret = str(item.get("cf_access_client_secret") or "").strip()
+    if secret:
+        payload["cf_access_client_secret"] = secret
+    return payload
+
+
+def import_site_registry(
+    db: Session,
+    instance: KBInstance,
+    definition: Any,
+    *,
+    update_existing: bool = False,
+    dry_run: bool = False,
+    actor: str = ACTOR_DEFAULT,
+) -> Dict[str, Any]:
+    """Bulk-import website references from a registry file.
+
+    The file is the ``metamorph.site-registry/v1`` export format (or a plain
+    object with a ``sites`` list, or the list itself). Each entry is added as a
+    new reference; a URL already declared is skipped unless ``update_existing``,
+    in which case its settings are updated in place. Entries are validated one
+    by one so one bad URL does not discard the rest of the batch — every error
+    carries its index and URL. ``dry_run`` reports what would happen without
+    writing anything.
+    """
+    if isinstance(definition, list):
+        raw_sites = definition
+    elif isinstance(definition, dict):
+        raw_sites = definition.get("sites")
+    else:
+        raise ValueError("site registry file must be a JSON/YAML object or list")
+    if not isinstance(raw_sites, list) or not raw_sites:
+        raise ValueError("site registry file has no sites list")
+
+    existing = (
+        db.query(KBReferenceSite)
+        .filter(KBReferenceSite.instance_id == instance.id)
+        .all()
+    )
+    by_url = {row.url: row for row in existing}
+    created: List[Dict[str, Any]] = []
+    updated: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    errors: List[Dict[str, Any]] = []
+
+    for index, item in enumerate(raw_sites):
+        if not isinstance(item, dict):
+            errors.append({"index": index, "url": None, "error": "entry must be an object"})
+            continue
+        url = str(item.get("url") or "").strip()
+        if not url:
+            errors.append({"index": index, "url": None, "error": "missing url"})
+            continue
+        if reference_kind(url) != "site":
+            errors.append(
+                {
+                    "index": index,
+                    "url": url,
+                    "error": "upload references are not part of the website registry",
+                }
+            )
+            continue
+        if not (url.startswith("http://") or url.startswith("https://")):
+            errors.append(
+                {
+                    "index": index,
+                    "url": url,
+                    "error": "a website URL must start with http:// or https://",
+                }
+            )
+            continue
+        try:
+            payload = _registry_site_payload(item)
+        except ValueError as exc:
+            errors.append({"index": index, "url": url, "error": str(exc)})
+            continue
+
+        row = by_url.get(url)
+        if row is not None:
+            if not update_existing:
+                skipped.append({"url": url, "reason": "already declared"})
+                continue
+            # Only the fields the entry actually names are applied, so a sparse
+            # file cannot blank settings of an existing reference.
+            patch_payload = {
+                key: value
+                for key, value in payload.items()
+                if key in item
+                and key not in {"url", "cf_access_client_id", "cf_token_url"}
+            }
+            for key in ("cf_access_client_id", "cf_token_url"):
+                if key in item:
+                    patch_payload[key] = payload[key]
+            if patch_payload.get("discovery_mode") == "one_shot":
+                patch_payload["schedule"] = None
+            if dry_run:
+                updated.append({"url": url, "action": "would update"})
+                continue
+            try:
+                updated.append(update_site(db, instance, row.id, patch_payload, actor=actor))
+            except ValueError as exc:
+                errors.append({"index": index, "url": url, "error": str(exc)})
+            continue
+
+        if dry_run:
+            created.append({"url": url, "name": payload.get("name") or url, "action": "would create"})
+            continue
+        try:
+            site = add_site(db, instance, payload, actor=actor)
+        except ValueError as exc:
+            errors.append({"index": index, "url": url, "error": str(exc)})
+            continue
+        created.append(site)
+        by_url[url] = db.get(KBReferenceSite, site["id"])
+
+    result = {
+        "format": SITE_REGISTRY_FORMAT,
+        "dry_run": bool(dry_run),
+        "created": len(created),
+        "updated": len(updated),
+        "skipped": len(skipped),
+        "failed": len(errors),
+        "sites": created,
+        "updated_sites": updated,
+        "skipped_sites": skipped,
+        "errors": errors,
+    }
+    if not dry_run and (created or updated):
+        _audit(
+            db,
+            instance.id,
+            "reference_sites_imported",
+            actor=actor,
+            target_type="site_registry",
+            target_id=instance.id,
+            detail={
+                "created": len(created),
+                "updated": len(updated),
+                "skipped": len(skipped),
+                "failed": len(errors),
+                "urls": [site.get("url") for site in created[:50]],
+            },
+        )
+        db.commit()
+    return result
+
+
 def edit_document_content(
     db: Session,
     instance: KBInstance,

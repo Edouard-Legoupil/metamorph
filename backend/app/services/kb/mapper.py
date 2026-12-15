@@ -587,9 +587,43 @@ def _chunks_for(db: Session, instance_id: str, document_id: str) -> List[Any]:
 # ----------------------------------------------------------------------
 # Reading results
 # ----------------------------------------------------------------------
+def _document_titles(db: Session, instance_id: str, document_ids: Sequence[str]) -> Dict[str, str]:
+    from app.models.sql.kb import KBRegistryDocument
+
+    ids = [doc_id for doc_id in set(document_ids) if doc_id]
+    if not ids:
+        return {}
+    rows = (
+        db.query(KBRegistryDocument.id, KBRegistryDocument.title)
+        .filter(
+            KBRegistryDocument.instance_id == instance_id,
+            KBRegistryDocument.id.in_(ids),
+        )
+        .all()
+    )
+    return {row.id: row.title for row in rows}
+
+
+def _component_labels(db: Session, component_ids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    ids = [component_id for component_id in set(component_ids) if component_id]
+    if not ids:
+        return {}
+    rows = (
+        db.query(KBFrameworkComponent.id, KBFrameworkComponent.code, KBFrameworkComponent.title)
+        .filter(KBFrameworkComponent.id.in_(ids))
+        .all()
+    )
+    return {row.id: {"code": row.code, "title": row.title} for row in rows}
+
+
 def document_mappings(
     db: Session, instance_id: str, document_id: str, *, run_id: Optional[str] = None
 ) -> List[Dict[str, Any]]:
+    """Scores for one document, enriched with the component it was scored against.
+
+    The raw mapping row holds a component id; a reader of the document needs the
+    component code and title, or the score is a number against an opaque id.
+    """
     query = db.query(KBDocumentMapping).filter(
         KBDocumentMapping.instance_id == instance_id,
         KBDocumentMapping.document_id == document_id,
@@ -597,7 +631,17 @@ def document_mappings(
     if run_id:
         query = query.filter(KBDocumentMapping.run_id == run_id)
     rows = query.order_by(KBDocumentMapping.score.desc()).all()
-    return [row.as_dict() for row in rows]
+    labels = _component_labels(db, [row.component_id for row in rows])
+    titles = _document_titles(db, instance_id, [document_id])
+    out: List[Dict[str, Any]] = []
+    for row in rows:
+        data = row.as_dict()
+        label = labels.get(row.component_id) or {}
+        data["component_code"] = label.get("code")
+        data["component_title"] = label.get("title")
+        data["document_title"] = titles.get(row.document_id)
+        out.append(data)
+    return out
 
 
 def component_documents(
@@ -617,4 +661,10 @@ def component_documents(
         allowed = [b for b in bands.BANDS if bands.at_least(b, min_band)]
         query = query.filter(KBDocumentMapping.band.in_(allowed))
     rows = query.order_by(KBDocumentMapping.score.desc()).limit(limit).all()
-    return [row.as_dict() for row in rows]
+    titles = _document_titles(db, instance_id, [row.document_id for row in rows])
+    out: List[Dict[str, Any]] = []
+    for row in rows:
+        data = row.as_dict()
+        data["document_title"] = titles.get(row.document_id)
+        out.append(data)
+    return out

@@ -226,6 +226,20 @@ class SiteUpdate(BaseModel):
     crawl_profile: Optional[str] = None
 
 
+class SiteRegistryImport(BaseModel):
+    """A website-registry file to import in bulk.
+
+    Accepts the portable JSON/YAML export directly, or raw text from an uploaded
+    file (parsed server-side so the browser needs no YAML dependency). When both
+    are given, ``definition`` wins.
+    """
+
+    definition: Optional[Any] = None
+    definition_text: Optional[str] = None
+    update_existing: bool = False
+    dry_run: bool = False
+
+
 class DocumentContentUpdate(BaseModel):
     content_text: str
     title: Optional[str] = None
@@ -1123,6 +1137,77 @@ def remove_site(
     with instance_session(instance_id) as (local, db):
         _call(service.remove_site, db, local, site_id, actor=api_key)
         return {"removed": True, "site_id": site_id}
+
+
+@router.get("/instances/{instance_id}/sites/export")
+def export_sites(
+    instance_id: str,
+    format: str = Query(default="json", pattern="^(json|yaml)$"),
+    api_key: str = Depends(get_api_key),
+):
+    """Download the website registry as a portable JSON or YAML file.
+
+    Upload references are excluded and Cloudflare client secrets are never
+    written: the registry file carries the declarations, not the credentials.
+    """
+    from fastapi import Response
+    import json as _json
+    import yaml as _yaml
+
+    with instance_session(instance_id) as (local, db):
+        payload = _call(service.export_site_registry, db, local.id)
+        slug = str(getattr(local, "slug", None) or instance_id)
+    if format == "yaml":
+        text = _yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
+        media = "application/x-yaml"
+    else:
+        text = _json.dumps(payload, indent=2, ensure_ascii=False)
+        media = "application/json"
+    filename = f"{slug}-site-registry.{format}"
+    return Response(
+        content=text,
+        media_type=media,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post("/instances/{instance_id}/sites/import-registry")
+def import_sites_registry(
+    instance_id: str,
+    payload: SiteRegistryImport,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Bulk-import website references from a registry file.
+
+    Each entry is validated on its own: a bad URL or an already-declared site
+    does not discard the rest of the batch. A URL already present is skipped
+    unless ``update_existing`` is set.
+    """
+    definition: Any = payload.definition
+    if definition is None and payload.definition_text is not None:
+        import yaml as _yaml
+
+        try:
+            definition = _yaml.safe_load(payload.definition_text)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400, detail=f"Could not parse the registry file: {exc}"
+            )
+    if definition is None:
+        raise HTTPException(
+            status_code=400, detail="Provide a registry definition or definition_text"
+        )
+    with instance_session(instance_id) as (local, db):
+        result = _call(
+            service.import_site_registry,
+            db,
+            local,
+            definition,
+            update_existing=payload.update_existing,
+            dry_run=payload.dry_run,
+            actor=api_key,
+        )
+    return result
 
 
 @router.post("/instances/{instance_id}/sites/{site_id}/discover", status_code=202)
@@ -3202,6 +3287,34 @@ class FrameworkImport(BaseModel):
     slug: Optional[str] = Field(default=None, max_length=120)
 
 
+class FrameworkUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    description: Optional[str] = None
+    source_url: Optional[str] = None
+    settings: Optional[Dict[str, Any]] = None
+
+
+class ComponentUpdate(BaseModel):
+    code: Optional[str] = Field(default=None, min_length=1, max_length=60)
+    title: Optional[str] = Field(default=None, min_length=1, max_length=500)
+    description: Optional[str] = None
+    level: Optional[int] = Field(default=None, ge=1, le=10)
+    parent_code: Optional[str] = Field(default=None, max_length=60)
+    clear_parent: bool = False
+    sort_order: Optional[int] = None
+    metadata: Optional[Dict[str, Any]] = None
+
+
+class FrameworkDefinitionImport(BaseModel):
+    definition: Optional[Dict[str, Any]] = None
+    # Raw JSON or YAML text from an uploaded file; parsed server-side so the
+    # browser needs no YAML dependency. When both are given, `definition` wins.
+    definition_text: Optional[str] = None
+    name: Optional[str] = Field(default=None, max_length=200)
+    slug: Optional[str] = Field(default=None, max_length=120)
+    publish: bool = False
+
+
 class MappingRunCreate(BaseModel):
     framework_id: str
     document_ids: List[str] = Field(default_factory=list)
@@ -3288,6 +3401,52 @@ def import_framework(
         return {"framework": imported}
 
 
+@router.post("/instances/{instance_id}/frameworks/import-definition", status_code=201)
+def import_framework_definition(
+    instance_id: str,
+    payload: FrameworkDefinitionImport,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Import a framework definition (the export format) as a new draft version.
+
+    Unlike the server-directory import, this accepts the portable JSON export
+    directly: components and links are keyed by component code, so a framework
+    exported from one knowledge base can be imported into another.
+    """
+    definition: Optional[Dict[str, Any]] = payload.definition
+    if definition is None and payload.definition_text is not None:
+        import yaml as _yaml
+
+        try:
+            parsed = _yaml.safe_load(payload.definition_text)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400, detail=f"Could not parse the framework file: {exc}"
+            )
+        if not isinstance(parsed, dict):
+            raise HTTPException(
+                status_code=400,
+                detail="The framework file must contain one JSON/YAML object",
+            )
+        definition = parsed
+    if definition is None:
+        raise HTTPException(
+            status_code=400, detail="Supply a framework definition or its JSON/YAML text"
+        )
+    with instance_session(instance_id) as (local, db):
+        imported = _call(
+            frameworks.import_framework_definition,
+            db,
+            local,
+            definition,
+            name=payload.name,
+            slug=payload.slug,
+            publish_now=payload.publish,
+            actor=api_key,
+        )
+        return {"framework": imported}
+
+
 @router.get("/instances/{instance_id}/frameworks/{framework_id}")
 def get_framework(
     instance_id: str,
@@ -3296,6 +3455,123 @@ def get_framework(
 ) -> Dict[str, Any]:
     with instance_session(instance_id) as (local, db):
         return {"framework": _call(frameworks.get_framework, db, local.id, framework_id)}
+
+
+@router.patch("/instances/{instance_id}/frameworks/{framework_id}")
+def update_framework(
+    instance_id: str,
+    framework_id: str,
+    payload: FrameworkUpdate,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Edit a draft framework's metadata (name, description, source URL, settings)."""
+    with instance_session(instance_id) as (local, db):
+        updated = _call(
+            frameworks.update_framework,
+            db,
+            local,
+            framework_id,
+            name=payload.name,
+            description=payload.description,
+            source_url=payload.source_url,
+            settings=payload.settings,
+        )
+        return {"framework": updated}
+
+
+@router.post("/instances/{instance_id}/frameworks/{framework_id}/new-version", status_code=201)
+def clone_framework_version(
+    instance_id: str,
+    framework_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Clone a published framework into the next draft version for editing."""
+    with instance_session(instance_id) as (local, db):
+        cloned = _call(
+            frameworks.clone_as_new_version,
+            db,
+            local,
+            framework_id,
+            actor=api_key,
+        )
+        return {"framework": cloned}
+
+
+@router.get("/instances/{instance_id}/frameworks/{framework_id}/export")
+def export_framework(
+    instance_id: str,
+    framework_id: str,
+    format: str = Query(default="json", pattern="^(json|yaml)$"),
+    api_key: str = Depends(get_api_key),
+):
+    """Download one framework version as a portable definition (JSON or YAML)."""
+    from fastapi import Response
+    import yaml as _yaml
+
+    with instance_session(instance_id) as (local, db):
+        payload = _call(frameworks.export_framework, db, local.id, framework_id)
+    slug = str(payload.get("slug") or "framework")
+    filename = f"{slug}-v{payload.get('version', 1)}.{format}"
+    if format == "yaml":
+        text = _yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
+        media = "application/x-yaml"
+    else:
+        import json as _json
+
+        text = _json.dumps(payload, indent=2, ensure_ascii=False)
+        media = "application/json"
+    return Response(
+        content=text,
+        media_type=media,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.patch("/instances/{instance_id}/frameworks/{framework_id}/components/{component_id}")
+def update_framework_component(
+    instance_id: str,
+    framework_id: str,
+    component_id: str,
+    payload: ComponentUpdate,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Edit one component of a draft framework (code, title, description, level, parent)."""
+    with instance_session(instance_id) as (local, db):
+        updated = _call(
+            frameworks.update_component,
+            db,
+            local,
+            framework_id,
+            component_id,
+            code=payload.code,
+            title=payload.title,
+            description=payload.description,
+            level=payload.level,
+            parent_code=payload.parent_code,
+            clear_parent=payload.clear_parent,
+            sort_order=payload.sort_order,
+            metadata=payload.metadata,
+        )
+        return {"component": updated}
+
+
+@router.delete("/instances/{instance_id}/frameworks/{framework_id}/components/{component_id}")
+def delete_framework_component(
+    instance_id: str,
+    framework_id: str,
+    component_id: str,
+    api_key: str = Depends(get_api_key),
+) -> Dict[str, Any]:
+    """Delete a component and its descendants from a draft framework."""
+    with instance_session(instance_id) as (local, db):
+        result = _call(
+            frameworks.delete_component,
+            db,
+            local,
+            framework_id,
+            component_id,
+        )
+        return result
 
 
 @router.post("/instances/{instance_id}/frameworks/{framework_id}/components", status_code=201)

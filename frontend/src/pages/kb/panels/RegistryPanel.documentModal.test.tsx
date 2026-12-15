@@ -13,6 +13,7 @@ const kbPut = vi.fn();
 const kbPatch = vi.fn();
 const kbDelete = vi.fn();
 const kbUploadWithProgress = vi.fn();
+const kbDownload = vi.fn();
 
 vi.mock("../kbApi", () => ({
   kbGet: (...args: any[]) => kbGet(...args),
@@ -21,6 +22,7 @@ vi.mock("../kbApi", () => ({
   kbPatch: (...args: any[]) => kbPatch(...args),
   kbDelete: (...args: any[]) => kbDelete(...args),
   kbUploadWithProgress: (...args: any[]) => kbUploadWithProgress(...args),
+  kbDownload: (...args: any[]) => kbDownload(...args),
   kbOpenOriginal: vi.fn(),
   readFileText: vi.fn(),
   statusTone: () => "",

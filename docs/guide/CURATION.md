@@ -309,7 +309,36 @@ Three rules make that safe:
 
 ---
 
-## 7. What is audited
+## 7. Frameworks and document mapping
+
+A strategic framework is a versioned vocabulary of objectives used to classify
+documents — separate from the ontology, which describes entities and facts. The
+workspace's **Manage → Frameworks** tab is the interface for it: list or create a
+framework (or import an iomeval vocabulary, or import a framework definition file
+exported from another knowledge base), add nested components, publish the
+version (immutable once published), then select ingested documents and run a
+scoring pass. Each score carries a relevance band derived by code
+(`NOT_RELEVANT` → `FUNDAMENTAL`) and, above `PERIPHERAL`, the quoted passage it
+rests on, marked verified or unverified against the text the model read. The run
+summary reports per-document top components, the band distribution and whether
+inflation is suspected; clicking **Which documents?** on a component lists the
+documents scored against it, strongest first.
+
+Several frameworks can coexist in one knowledge base. Tick more than one
+published framework in the framework list (or in the scoring card) to score the
+same documents against all of them in one pass — each framework gets its own
+mapping run and its own scores, never blended. A framework is edited as a draft:
+**Edit details** renames or describes it, component rows can be edited inline
+(code, title, description, level, parent) or deleted with their descendants, and
+a published version stays immutable — **New version to edit** clones it into the
+next draft version (components, parents and crosswalk links included) for the
+next round of edits. **Export JSON** / **Export YAML** download a portable
+`metamorph.framework/v1` definition keyed by component code (no database ids);
+**Import vocabulary → Import as draft** reads that file back in any knowledge
+base, landing as an editable draft and creating the next version when the slug
+already exists.
+
+## 8. What is audited
 
 `kb_audit_events` is append-only and records every state transition with an actor,
 a target and structured detail — document status changes, extractions, index runs,
@@ -322,7 +351,7 @@ without paginating the whole log.
 
 ---
 
-## 8. What curation is not
+## 9. What curation is not
 
 - **It is not moderation of a feed.** Nothing arrives in a stream to be approved;
   the corpus is finite and the queue is derived from it.

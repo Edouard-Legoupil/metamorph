@@ -296,6 +296,399 @@ def publish(
 
 
 # ----------------------------------------------------------------------
+# Editing, versioning, export and import
+# ----------------------------------------------------------------------
+def update_framework(
+    db: Session,
+    instance: KBInstance,
+    framework_id: str,
+    *,
+    name: Optional[str] = None,
+    description: Optional[str] = None,
+    source_url: Optional[str] = None,
+    settings: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Edit a draft framework's metadata. Published versions are immutable."""
+    framework = _framework(db, instance.id, framework_id)
+    if framework.status != "draft":
+        raise ValueError(
+            f"framework {framework.slug} v{framework.version} is {framework.status}; "
+            "create a new version to change it"
+        )
+    if name is not None:
+        cleaned = str(name).strip()
+        if not cleaned:
+            raise ValueError("framework name cannot be empty")
+        framework.name = cleaned[:200]
+    if description is not None:
+        framework.description = description
+    if source_url is not None:
+        framework.source_url = source_url
+    if settings is not None:
+        framework.settings = {**(framework.settings or {}), **settings}
+    db.commit()
+    db.refresh(framework)
+    return framework.as_dict()
+
+
+def clone_as_new_version(
+    db: Session,
+    instance: KBInstance,
+    framework_id: str,
+    *,
+    actor: str = "system",
+) -> Dict[str, Any]:
+    """Create the next draft version of a framework with all components and links.
+
+    A published version never changes; editing it means cloning it into a new
+    draft version, editing that, and publishing it.
+    """
+    source = _framework(db, instance.id, framework_id)
+    if source.status == "draft":
+        # Nothing to clone from a draft: it is already editable.
+        return {**get_framework(db, instance.id, source.id), "cloned": False}
+    latest = (
+        db.query(KBFramework)
+        .filter(KBFramework.instance_id == instance.id, KBFramework.slug == source.slug)
+        .order_by(KBFramework.version.desc())
+        .first()
+    )
+    draft = (
+        db.query(KBFramework)
+        .filter(
+            KBFramework.instance_id == instance.id,
+            KBFramework.slug == source.slug,
+            KBFramework.status == "draft",
+        )
+        .order_by(KBFramework.version.desc())
+        .first()
+    )
+    if draft is not None:
+        return {**get_framework(db, instance.id, draft.id), "cloned": False}
+    version = (latest.version + 1) if latest else (source.version + 1)
+    new_row = KBFramework(
+        instance_id=instance.id,
+        name=source.name,
+        slug=source.slug,
+        version=version,
+        status="draft",
+        description=source.description,
+        source_url=source.source_url,
+        settings=dict(source.settings or {}),
+        created_by=actor,
+    )
+    db.add(new_row)
+    db.flush()
+
+    by_id: Dict[str, str] = {}
+    rows = (
+        db.query(KBFrameworkComponent)
+        .filter(KBFrameworkComponent.framework_id == source.id)
+        .order_by(KBFrameworkComponent.level, KBFrameworkComponent.sort_order, KBFrameworkComponent.code)
+        .all()
+    )
+    # Insert in level order so a parent exists before its child.
+    for row in rows:
+        parent_new_id = by_id.get(row.parent_id) if row.parent_id else None
+        copy = KBFrameworkComponent(
+            instance_id=instance.id,
+            framework_id=new_row.id,
+            parent_id=parent_new_id,
+            code=row.code,
+            title=row.title,
+            description=row.description,
+            level=row.level,
+            sort_order=row.sort_order,
+            metadata_json=dict(row.metadata_json or {}),
+        )
+        db.add(copy)
+        db.flush()
+        by_id[row.id] = copy.id
+
+    links = (
+        db.query(KBFrameworkLink)
+        .filter(KBFrameworkLink.instance_id == instance.id)
+        .all()
+    )
+    for link in links:
+        from_new = by_id.get(link.from_component_id)
+        to_new = by_id.get(link.to_component_id)
+        if not from_new or not to_new:
+            continue
+        db.add(
+            KBFrameworkLink(
+                instance_id=instance.id,
+                from_component_id=from_new,
+                to_component_id=to_new,
+                link_type=link.link_type,
+            )
+        )
+    db.commit()
+    db.refresh(new_row)
+    return {**get_framework(db, instance.id, new_row.id), "cloned": True}
+
+
+def update_component(
+    db: Session,
+    instance: KBInstance,
+    framework_id: str,
+    component_id: str,
+    *,
+    code: Optional[str] = None,
+    title: Optional[str] = None,
+    description: Optional[str] = None,
+    level: Optional[int] = None,
+    parent_code: Optional[str] = None,
+    clear_parent: bool = False,
+    sort_order: Optional[int] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Edit one component of a DRAFT framework."""
+    framework = _framework(db, instance.id, framework_id)
+    if framework.status != "draft":
+        raise ValueError(
+            f"framework {framework.slug} v{framework.version} is {framework.status}; "
+            "create a new version to change it"
+        )
+    row = db.get(KBFrameworkComponent, component_id)
+    if row is None or row.framework_id != framework.id:
+        raise KeyError("component not found")
+    siblings = (
+        db.query(KBFrameworkComponent)
+        .filter(
+            KBFrameworkComponent.framework_id == framework.id,
+            KBFrameworkComponent.id != row.id,
+        )
+        .all()
+    )
+    by_code = {sibling.code.upper(): sibling for sibling in siblings}
+    if code is not None:
+        cleaned = str(code).strip()
+        if not cleaned:
+            raise ValueError("component code cannot be empty")
+        if cleaned.upper() in by_code:
+            raise ValueError(f"component code {cleaned!r} already exists in this framework")
+        row.code = cleaned[:60]
+    if title is not None:
+        cleaned_title = str(title).strip()
+        if not cleaned_title:
+            raise ValueError("component title cannot be empty")
+        row.title = cleaned_title[:500]
+    if description is not None:
+        row.description = description
+    if level is not None:
+        row.level = max(1, min(10, int(level)))
+    if clear_parent:
+        row.parent_id = None
+    elif parent_code is not None:
+        if parent_code == "":
+            row.parent_id = None
+        else:
+            wanted = str(parent_code).strip()
+            if wanted.upper() == row.code.upper():
+                raise ValueError("a component cannot be its own parent")
+            parent = by_code.get(wanted.upper())
+            if parent is None:
+                raise ValueError(f"parent component {parent_code!r} not found in this framework")
+            if parent.id == row.id:
+                raise ValueError("a component cannot be its own parent")
+            # Refuse a cycle: the parent must not be a descendant of this row.
+            cursor = parent
+            guard = 0
+            while cursor is not None and guard < 50:
+                if cursor.id == row.id:
+                    raise ValueError("component parent would create a cycle")
+                cursor = db.get(KBFrameworkComponent, cursor.parent_id) if cursor.parent_id else None
+                guard += 1
+            row.parent_id = parent.id
+    if sort_order is not None:
+        row.sort_order = int(sort_order)
+    if metadata is not None:
+        row.metadata_json = dict(metadata)
+    db.commit()
+    db.refresh(row)
+    return row.as_dict()
+
+
+def delete_component(
+    db: Session, instance: KBInstance, framework_id: str, component_id: str
+) -> Dict[str, Any]:
+    """Delete a component and its descendants from a DRAFT framework, plus links."""
+    framework = _framework(db, instance.id, framework_id)
+    if framework.status != "draft":
+        raise ValueError(
+            f"framework {framework.slug} v{framework.version} is {framework.status}; "
+            "create a new version to change it"
+        )
+    row = db.get(KBFrameworkComponent, component_id)
+    if row is None or row.framework_id != framework.id:
+        raise KeyError("component not found")
+    removed: List[str] = []
+    queue = [row]
+    while queue:
+        current = queue.pop(0)
+        if current.id in removed:
+            continue
+        children = (
+            db.query(KBFrameworkComponent)
+            .filter(
+                KBFrameworkComponent.framework_id == framework.id,
+                KBFrameworkComponent.parent_id == current.id,
+            )
+            .all()
+        )
+        queue.extend(children)
+        removed.append(current.id)
+    db.query(KBFrameworkLink).filter(
+        KBFrameworkLink.instance_id == instance.id,
+        (KBFrameworkLink.from_component_id.in_(removed))
+        | (KBFrameworkLink.to_component_id.in_(removed)),
+    ).delete(synchronize_session=False)
+    db.query(KBFrameworkComponent).filter(
+        KBFrameworkComponent.id.in_(removed)
+    ).delete(synchronize_session=False)
+    db.commit()
+    return {"deleted": len(removed), "deleted_ids": removed}
+
+
+def export_framework(
+    db: Session, instance_id: str, framework_id: str
+) -> Dict[str, Any]:
+    """A portable JSON definition of one framework version, with its components
+    and crosswalk links keyed by component code (not database ids)."""
+    row = _framework(db, instance_id, framework_id)
+    components = (
+        db.query(KBFrameworkComponent)
+        .filter(KBFrameworkComponent.framework_id == row.id)
+        .order_by(KBFrameworkComponent.level, KBFrameworkComponent.sort_order, KBFrameworkComponent.code)
+        .all()
+    )
+    by_id = {component.id: component for component in components}
+    exported_components = [
+        {
+            "code": component.code,
+            "title": component.title,
+            "description": component.description,
+            "level": component.level,
+            "parent_code": by_id[component.parent_id].code if component.parent_id in by_id else None,
+            "sort_order": component.sort_order,
+            "metadata": dict(component.metadata_json or {}),
+        }
+        for component in components
+    ]
+    links = []
+    if components:
+        ids = [component.id for component in components]
+        rows = (
+            db.query(KBFrameworkLink)
+            .filter(
+                KBFrameworkLink.instance_id == instance_id,
+                KBFrameworkLink.from_component_id.in_(ids),
+                KBFrameworkLink.to_component_id.in_(ids),
+            )
+            .order_by(KBFrameworkLink.created_at)
+            .all()
+        )
+        for link in rows:
+            source = by_id.get(link.from_component_id)
+            target = by_id.get(link.to_component_id)
+            if source and target:
+                links.append(
+                    {"from_code": source.code, "to_code": target.code, "link_type": link.link_type}
+                )
+    return {
+        "format": "metamorph.framework/v1",
+        "name": row.name,
+        "slug": row.slug,
+        "version": row.version,
+        "status": row.status,
+        "description": row.description,
+        "source_url": row.source_url,
+        "settings": dict(row.settings or {}),
+        "components": exported_components,
+        "links": links,
+    }
+
+
+def import_framework_definition(
+    db: Session,
+    instance: KBInstance,
+    definition: Dict[str, Any],
+    *,
+    name: Optional[str] = None,
+    slug: Optional[str] = None,
+    publish_now: bool = False,
+    actor: str = "system",
+) -> Dict[str, Any]:
+    """Import a framework definition (the export format, or a plain mapping).
+
+    Creates a new framework or the next version of the slug's framework; adds
+    components and links by component code. With ``publish_now`` the imported
+    version is immediately published; otherwise it lands as an editable draft.
+    """
+    if not isinstance(definition, dict):
+        raise ValueError("framework definition must be a JSON object")
+    raw_components = definition.get("components")
+    if not isinstance(raw_components, list) or not raw_components:
+        raise ValueError("framework definition has no components list")
+    resolved_name = str(name or definition.get("name") or "").strip()
+    if not resolved_name:
+        raise ValueError("framework definition has no name")
+    resolved_slug = str(slug or definition.get("slug") or resolved_name)
+    created = create_framework(
+        db,
+        instance,
+        name=resolved_name,
+        slug=resolved_slug,
+        description=definition.get("description"),
+        source_url=definition.get("source_url"),
+        actor=actor,
+    )
+    specs: List[ComponentSpec] = []
+    for item in raw_components:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get("code") or "").strip()
+        if not code:
+            continue
+        specs.append(
+            ComponentSpec(
+                code=code,
+                title=str(item.get("title") or code)[:500],
+                description=item.get("description"),
+                level=int(item.get("level") or 1),
+                parent_code=item.get("parent_code") or item.get("parent"),
+                sort_order=int(item.get("sort_order") or 0),
+                metadata=dict(item.get("metadata") or {}),
+            )
+        )
+    if not specs:
+        db.delete(db.get(KBFramework, created["id"]))
+        db.commit()
+        raise ValueError("framework definition components have no codes")
+    raw_links: List[Tuple[str, str, str]] = []
+    for link in definition.get("links") or []:
+        if isinstance(link, dict):
+            from_code = str(link.get("from_code") or link.get("from") or "").strip()
+            to_code = str(link.get("to_code") or link.get("to") or "").strip()
+            link_type = str(link.get("link_type") or "addresses")
+            if from_code and to_code:
+                raw_links.append((from_code, to_code, link_type))
+        elif isinstance(link, (list, tuple)) and len(link) >= 2:
+            raw_links.append((str(link[0]), str(link[1]), str(link[2]) if len(link) > 2 else "addresses"))
+    counts = add_components(db, instance, created["id"], specs, links=raw_links)
+    if definition.get("settings"):
+        draft = db.get(KBFramework, created["id"])
+        draft.settings = {**(draft.settings or {}), **(definition.get("settings") or {})}
+        db.commit()
+    if publish_now:
+        published = publish(db, instance, created["id"])
+        return {**published, **counts, "imported": True}
+    detail = get_framework(db, instance.id, created["id"])
+    return {**detail, **counts, "imported": True, "draft": True}
+
+
+# ----------------------------------------------------------------------
 # Crosswalk traversal (used by coarse-to-fine narrowing)
 # ----------------------------------------------------------------------
 def successors(db: Session, instance_id: str, component_ids: List[str]) -> List[str]:

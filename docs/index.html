@@ -510,9 +510,10 @@ footer.site a:hover { color: var(--color-brand); text-decoration: underline; }
     <h1>Turn a document pile into knowledge an organisation can act on.</h1>
     <p class="lede">
       Metamorph ingests the documents an organisation already has, extracts
-      ontology-bound facts, classifies each document against strategic frameworks,
-      and lets curators turn that into knowledge cards with per-claim citations —
-      readable by people, queryable by agents.
+      ontology-bound facts, classifies each document against strategic frameworks
+      (the workspace&rsquo;s <strong>Frameworks</strong> tab), and lets curators
+      turn that into knowledge cards with per-claim citations — readable by
+      people, queryable by agents.
     </p>
     <div class="actions">
       <a class="btn btn--primary" href="#interface">See the interface</a>
@@ -670,6 +671,22 @@ footer.site a:hover { color: var(--color-brand); text-decoration: underline; }
           <label for="s5">One card</label>
         </div>
       </div>
+
+      <p class="measure" style="margin-top:var(--space-4)">
+        The workspace also carries the strategic-framework step that answers
+        <em>which of our documents are evidence for objective&nbsp;X</em>: the
+        <strong>Frameworks</strong> tab (under <strong>Manage</strong>) lists the
+        versioned frameworks, their nested components and the scoring runs. From
+        there a curator defines, edits, imports or exports a framework (JSON or
+        YAML), publishes it, selects documents to score, reads the run summary
+        (per-document top components, band distribution, unverified quotes) and
+        opens the documents behind a single component with the quoted passage and
+        whether it verified. Several published frameworks can be ticked at once so
+        the same documents are scored against each in one pass; a published version
+        is immutable and cloned into a new draft to edit. The ontology is untouched
+        by this: a framework is a classification vocabulary, not a description of
+        entities.
+      </p>
     </div>
   </section>
 
@@ -716,9 +733,17 @@ footer.site a:hover { color: var(--color-brand); text-decoration: underline; }
           <h3>Which documents are the evidence</h3>
           <p>
             Each document is scored against a versioned strategic framework — a
-            results framework, a policy taxonomy, your own. Every score carries a
-            relevance band and, above a threshold, the passage it rests on. This is
-            the question a search box cannot answer.
+            results framework, a policy taxonomy, your own. In a knowledge base&rsquo;s
+            workspace, <strong>Manage → Frameworks</strong> is where this happens:
+            create, edit or import a framework (definitions export and import as
+            JSON or YAML), add its components, publish the version (immutable once
+            published), then select documents and run a scoring pass — against one
+            framework or several ticked at once.
+            A framework is separate from the ontology: the ontology describes what
+            the corpus talks about, the framework the dimensions a document is
+            classified along. Every score carries a relevance band and, above a
+            threshold, the passage it rests on. This is the question a search box
+            cannot answer.
           </p>
         </article>
         <article class="card">

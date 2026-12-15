@@ -62,6 +62,7 @@ Ported from iomeval, with three properties iomeval does not have. See
 | Deterministic record/replay of model responses | Done |
 | Multilingual extraction (English, French, Spanish) | Done |
 | Human section-label correction that survives re-ingestion | Done |
+| **Mapping screen in the workspace** (Manage → Frameworks) | Done — list/create/import frameworks, components, publish, score documents, run summary, per-component evidence documents |
 | **Gold set and per-band accuracy** | **Deferred** — see below |
 | **Threshold calibration from the gold set** | **Deferred** — see below |
 
@@ -104,9 +105,13 @@ measured while being invented.
 
 ### A mapping screen
 
-The capability is reachable through 12 HTTP routes and 4 MCP tools. A UI panel is
-a separate piece of work and was deferred in the plan; nothing is blocked by its
-absence.
+Built: the **Frameworks** tab in a knowledge base's workspace (Manage group)
+exposes the whole capability — list/create/import versioned frameworks, add
+nested components, publish a version, select ingested documents and run a
+scoring pass, read the run summary (band distribution, unverified quotes,
+per-document top components) and open the documents scored for one component
+with their quoted passage and verification status. The same capability remains
+reachable through the HTTP routes and the four MCP tools.
 
 ### Bulk re-score on a rubric change
 

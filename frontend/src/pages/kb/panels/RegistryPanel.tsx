@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { kbDelete, kbGet, kbPatch, kbPost, kbOpenOriginal, kbUploadWithProgress, statusTone, shortHash, formatDate } from "../kbApi";
+import { kbDelete, kbDownload, kbGet, kbPatch, kbPost, kbOpenOriginal, kbUploadWithProgress, readFileText, statusTone, shortHash, formatDate } from "../kbApi";
 import { initialDirection, sortRows, typeLabel, type SortKey } from "../candidates";
 import type { KBInstance } from "../WorkspacePage";
 import DocumentDetailModal from "./DocumentDetailModal";
@@ -181,6 +181,7 @@ export default function RegistryPanel({
     source: "",
   });
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const registryInputRef = React.useRef<HTMLInputElement | null>(null);
   // Two-phase progress: bytes sent by the browser, then the server job's stage.
   const [uploadProgress, setUploadProgress] = useState<
     | { sent: number; total: number; phase: "sending" | "processing"; stage?: string; done?: number; total_items?: number }
@@ -762,6 +763,90 @@ export default function RegistryPanel({
     setEditingSite(null);
   };
 
+  const exportRegistry = async () => {
+    setError(null);
+    setNotice(null);
+    try {
+      const filename = await kbDownload(
+        `/instances/${instance.id}/sites/export?format=json`,
+        `${instance.slug || instance.id}-site-registry.json`
+      );
+      setNotice(`Exported the website registry as ${filename}.`);
+    } catch (err: any) {
+      setError(err.message);
+    }
+  };
+
+  const importRegistry = async (file: File | undefined) => {
+    if (!file) return;
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const text = await readFileText(file);
+      // Preview first: the curator sees what will be created, what is already
+      // declared and which entries are invalid before anything is written.
+      const preview = await kbPost<{
+        created: number;
+        skipped: number;
+        failed: number;
+        errors?: { index: number; url: string | null; error: string }[];
+      }>(`/instances/${instance.id}/sites/import-registry`, {
+        definition_text: text,
+        dry_run: true,
+      });
+      const detail = (preview.errors || [])
+        .slice(0, 5)
+        .map((entry) => `${entry.url || `entry ${entry.index + 1}`}: ${entry.error}`)
+        .join("; ");
+      if (preview.created === 0) {
+        if (preview.failed > 0) {
+          setError(`No site could be imported from ${file.name}. ${detail}`);
+        } else {
+          setNotice(
+            `Nothing to import from ${file.name} — ${preview.skipped} website(s) are already declared.`
+          );
+        }
+        return;
+      }
+      if (
+        !window.confirm(
+          `Import “${file.name}”: ${preview.created} new website(s)` +
+            (preview.skipped ? `, ${preview.skipped} already declared (skipped)` : "") +
+            (preview.failed ? `, ${preview.failed} invalid entr${preview.failed === 1 ? "y" : "ies"} (ignored)` : "") +
+            ". Continue?"
+        )
+      ) {
+        return;
+      }
+      const result = await kbPost<{
+        created: number;
+        skipped: number;
+        failed: number;
+        errors?: { index: number; url: string | null; error: string }[];
+      }>(`/instances/${instance.id}/sites/import-registry`, { definition_text: text });
+      await load();
+      await onChanged();
+      setNotice(
+        `Imported ${result.created} new website(s)` +
+          (result.skipped ? ` — ${result.skipped} already declared, skipped` : "") +
+          (result.failed ? `; ${result.failed} entry(ies) rejected` : "") +
+          "."
+      );
+      if (result.errors?.length) {
+        const remaining = (result.errors || [])
+          .slice(0, 5)
+          .map((entry) => `${entry.url || `entry ${entry.index + 1}`}: ${entry.error}`)
+          .join("; ");
+        setError(`Some entries were rejected: ${remaining}`);
+      }
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const decide = async (doc: Document, decision: "validated" | "rejected" | "candidate") => {
     const why = decision === "rejected" ? window.prompt("Reason for rejection (kept in the registry history):", reason) : null;
     if (decision === "rejected" && why === null) return;
@@ -872,6 +957,42 @@ export default function RegistryPanel({
                 <strong>candidate</strong> and is never ingested automatically — validation is your decision,
                 on the Candidates tab.
               </p>
+              <div style={{ display: "flex", gap: "var(--space-1)", flexWrap: "wrap", marginTop: "var(--space-2)" }}>
+                <button
+                  type="button"
+                  className="ds-btn ds-btn--secondary ds-btn--sm"
+                  onClick={exportRegistry}
+                  disabled={busy}
+                  title="Download every declared website as a portable registry file (Cloudflare secrets are never exported)"
+                >
+                  <i className="fa-solid fa-download" aria-hidden="true" /> Export registry
+                </button>
+                <input
+                  ref={registryInputRef}
+                  type="file"
+                  accept=".json,.yaml,.yml,application/json,application/x-yaml,text/yaml"
+                  style={{ display: "none" }}
+                  aria-label="Registry file"
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = "";
+                    importRegistry(file);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="ds-btn ds-btn--secondary ds-btn--sm"
+                  onClick={() => registryInputRef.current?.click()}
+                  disabled={busy}
+                  title="Import a set of new websites in bulk from a registry file (JSON or YAML)"
+                >
+                  <i className="fa-solid fa-file-import" aria-hidden="true" /> Import registry
+                </button>
+                <span className="ds-field__hint" style={{ alignSelf: "center" }}>
+                  Export the full website registry, or import new sites in bulk from a JSON/YAML registry file.
+                  Already-declared URLs are skipped; invalid entries are reported without discarding the batch.
+                </span>
+              </div>
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(14rem, 1fr))", gap: "var(--space-2)" }}>
               <div className="ds-field">

@@ -8,6 +8,7 @@ import RegistryPanel from "./panels/RegistryPanel";
 import SuggestionsPanel from "./panels/SuggestionsPanel";
 import WikiPanel from "./panels/WikiPanel";
 import SettingsPanel from "./panels/SettingsPanel";
+import FrameworksPanel from "./panels/FrameworksPanel";
 
 export interface JourneyPhase {
   id: number;
@@ -90,6 +91,7 @@ const NAV: Array<{
       { key: "registry", label: "Document registry", icon: "fa-folder-tree", count: (c) => c.documents },
       { key: "candidates", label: "Candidate review", icon: "fa-list-check", count: (c) => c.documents_by_status?.candidate || 0 },
       { key: "suggestions", label: "Suggestion queue", icon: "fa-inbox", count: (c) => c.pending_suggestions },
+      { key: "frameworks", label: "Frameworks", icon: "fa-bullseye" },
     ],
   },
   {
@@ -379,6 +381,7 @@ export default function KBWorkspacePage() {
             <RegistryPanel instance={instance} onChanged={quietRefresh} view="sites" onGoToTab={selectTab} />
           )}
           {tab === "ontology" && <OntologyPanel instance={instance} onChanged={load} />}
+          {tab === "frameworks" && <FrameworksPanel instance={instance} onChanged={quietRefresh} />}
           {tab === "templates" && <TemplatesPanel instance={instance} onChanged={load} />}
           {tab === "settings" && <SettingsPanel instance={instance} onChanged={load} />}
         </div>

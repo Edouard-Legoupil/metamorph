@@ -201,6 +201,26 @@ export interface DocumentProcessResult {
   advice?: IngestionAdvice;
 }
 
+export interface DocumentMappingRow {
+  id: string;
+  run_id: string;
+  component_id: string;
+  component_code?: string | null;
+  component_title?: string | null;
+  score: number;
+  band: string;
+  reasoning?: string | null;
+  evidence?: { quote?: string; verified?: boolean | null; reason?: string | null };
+  model?: string | null;
+}
+
+const MAPPING_BAND_TONE: Record<string, string> = {
+  FUNDAMENTAL: "ds-badge--success",
+  RELEVANT: "ds-badge--success",
+  PERIPHERAL: "ds-badge--warning",
+  NOT_RELEVANT: "",
+};
+
 export interface DocumentDetailResponse {
   document: {
     id: string;
@@ -739,6 +759,7 @@ export default function DocumentDetailModal({
   onChanged: () => Promise<void>;
 }) {
   const [detail, setDetail] = useState<DocumentDetailResponse | null>(null);
+  const [mappings, setMappings] = useState<DocumentMappingRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -760,10 +781,14 @@ export default function DocumentDetailModal({
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await kbGet<DocumentDetailResponse>(
-        `/instances/${instance.id}/documents/${documentId}`
-      );
+      const [data, mappingData] = await Promise.all([
+        kbGet<DocumentDetailResponse>(`/instances/${instance.id}/documents/${documentId}`),
+        kbGet<{ mappings: DocumentMappingRow[] }>(
+          `/instances/${instance.id}/documents/${documentId}/mappings`
+        ).catch(() => ({ mappings: [] })),
+      ]);
       setDetail(data);
+      setMappings(mappingData.mappings || []);
       const overrides = data.extraction?.overrides || {};
       const nextDraft: Record<string, string> = {};
       for (const spec of data.extraction_param_specs || []) {
@@ -1238,6 +1263,45 @@ export default function DocumentDetailModal({
                 </p>
               )}
             </section>
+
+            {mappings.length > 0 && (
+              <section style={{ marginBottom: "var(--space-4)" }} aria-label="Framework mapping">
+                <h3 style={{ marginTop: 0 }}>Framework mapping</h3>
+                <p className="ds-field__hint">
+                  How this document scores against the strategic framework components it has been
+                  mapped to (run from the workspace's Frameworks tab).
+                </p>
+                <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "grid", gap: "var(--space-2)" }}>
+                  {mappings.map((mapping) => (
+                    <li key={mapping.id} className="ds-card" style={{ padding: "var(--space-2)" }}>
+                      <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap", alignItems: "baseline" }}>
+                        <strong>
+                          {mapping.component_code ? `${mapping.component_code} — ` : ""}
+                          {mapping.component_title || mapping.component_id}
+                        </strong>
+                        <span className={`ds-badge ${MAPPING_BAND_TONE[mapping.band] || ""}`}>
+                          {mapping.band} · {mapping.score.toFixed(2)}
+                        </span>
+                        {mapping.evidence?.verified === true && (
+                          <span className="ds-badge ds-badge--success">quote verified</span>
+                        )}
+                        {mapping.evidence?.verified === false && (
+                          <span className="ds-badge ds-badge--warning">quote unverified</span>
+                        )}
+                      </div>
+                      {mapping.evidence?.quote && (
+                        <blockquote style={{ margin: "var(--space-1) 0", paddingLeft: "var(--space-2)", borderLeft: "2px solid var(--color-border-strong)" }}>
+                          {mapping.evidence.quote}
+                        </blockquote>
+                      )}
+                      {mapping.reasoning && (
+                        <p className="ds-field__hint" style={{ margin: 0 }}>{mapping.reasoning}</p>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
 
             {detail.advice && (
               <section style={{ marginBottom: "var(--space-4)" }}>

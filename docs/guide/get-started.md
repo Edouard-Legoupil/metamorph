@@ -184,6 +184,16 @@ Inside the workspace (`/kb/<instance>`):
 Discovery never ingests on its own — that separation is deliberate, so a crawl
 cannot silently fill the corpus.
 
+**Registry file.** The Reference websites view has **Export registry** and
+**Import registry** controls. Export downloads every website reference as a
+portable JSON file (`metamorph.site-registry/v1`) — upload references are
+excluded, and Cloudflare client secrets are never written, so a protected site
+needs its secret re-entered after import. Import reads a JSON or YAML registry
+file in bulk: it previews how many sites are new, already declared or invalid,
+then adds the new ones. Already-declared URLs are skipped (never duplicated) and
+an invalid entry is reported with its row and URL without discarding the valid
+ones.
+
 ### If you already have the files
 
 Declaring a source assumes the documents are on a website. When they are already
@@ -222,7 +232,13 @@ vignette offers as *API documentation*.
 ## 7. Optional: map documents onto a framework
 
 This is the capability that answers *which documents are evidence for objective
-X*.
+X*. In a knowledge base's workspace it lives under **Manage → Frameworks**: create
+or import a framework, add components, publish the version, select documents and
+score them. Several published frameworks can be ticked at once so the same
+documents are scored against each of them in one pass (one mapping run per
+framework). Drafts are editable in place; a published version is cloned with
+**New version to edit**; **Export JSON** / **Export YAML** and the definition
+import move a framework between knowledge bases. The same steps through the API:
 
 ```bash
 INSTANCE=<instance id>

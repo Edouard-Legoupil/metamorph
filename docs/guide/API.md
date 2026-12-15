@@ -86,6 +86,8 @@ re-extract just that document after tuning.
 | GET | `/ontology/presets` | The starting vocabularies (`core`, `unhcr`, `empty`) with their size |
 | GET/POST | `/instances/{id}/sites` | Reference sites |
 | PATCH/DELETE | `/instances/{id}/sites/{site_id}` | Edit or remove a site |
+| GET | `…/sites/export?format=json\|yaml` | Download the full website registry as a portable file (`metamorph.site-registry/v1`; upload references excluded, Cloudflare secrets never exported) |
+| POST | `…/sites/import-registry` | Bulk-import website references from a registry file (`definition` or `definition_text` JSON/YAML; `dry_run`, `update_existing`). Returns per-entry created/updated/skipped/error counts |
 | POST | `/instances/{id}/sites/{site_id}/discover` | Start a background discovery run |
 | GET | `/instances/{id}/discovery-runs` | Run history with outcomes |
 | GET | `/instances/{id}/discovery-runs/{run_id}` | One run's full report |
@@ -282,8 +284,14 @@ normally.
 |---|---|---|
 | GET/POST | `/instances/{id}/frameworks` | List / create a framework version |
 | POST | `/instances/{id}/frameworks/import` | Import an iomeval-style vocabulary directory |
+| POST | `/instances/{id}/frameworks/import-definition` | Import a portable JSON/YAML framework definition (`definition` or `definition_text`) |
 | GET | `/instances/{id}/frameworks/{framework_id}` | One version with its components |
+| PATCH | `/instances/{id}/frameworks/{framework_id}` | Edit a draft's name, description, source URL, settings |
+| POST | `…/frameworks/{framework_id}/new-version` | Clone a published version into the next draft (or return the existing draft) |
+| GET | `…/frameworks/{framework_id}/export?format=json\|yaml` | Download a portable `metamorph.framework/v1` definition keyed by component code |
 | POST | `…/frameworks/{framework_id}/components` | Add components and crosswalk links |
+| PATCH | `…/frameworks/{framework_id}/components/{component_id}` | Edit one component of a draft (code, title, description, level, parent; cycle refused) |
+| DELETE | `…/frameworks/{framework_id}/components/{component_id}` | Delete one component with its descendants and links (draft only) |
 | POST | `…/frameworks/{framework_id}/publish` | Freeze it (immutable afterwards) |
 | GET/POST | `/instances/{id}/mapping-runs` | List / create a scoring run |
 | POST | `/instances/{id}/mapping-runs/{run_id}/execute` | Run it |
@@ -292,7 +300,9 @@ normally.
 | GET | `/instances/{id}/documents/{document_id}/mappings` | Scores for one document |
 | GET | `/instances/{id}/framework-components/{component_id}/documents` | Documents that are evidence for a component |
 
-A run scores each document against a published framework. Every score carries a
+A run scores each document against one published framework; the interface can
+queue one run per framework when several published frameworks are ticked for the
+same documents, and the runs remain separate. Every score carries a
 band derived from the score by code, and above `PERIPHERAL` the passage it rests
 on. An unparseable reply, an unknown component, or an unreachable model marks the
 run `failed` with the reason — never a zero.

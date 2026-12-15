@@ -170,7 +170,7 @@ function detailResponse(overrides: Record<string, any> = {}) {
 
 async function renderModal(
   overrides: Record<string, any> = {},
-  options: { jobs?: any[] } = {}
+  options: { jobs?: any[]; mappings?: any[] } = {}
 ) {
   const detail = detailResponse(overrides);
   const jobs = [...(options.jobs || [])];
@@ -178,6 +178,9 @@ async function renderModal(
     if (path.includes("/jobs/")) {
       const next = jobs.length > 1 ? jobs.shift() : jobs[0];
       return Promise.resolve({ job: next });
+    }
+    if (path.endsWith("/mappings")) {
+      return Promise.resolve({ mappings: options.mappings || [] });
     }
     return Promise.resolve(detail);
   });
@@ -214,6 +217,33 @@ describe("DocumentDetailModal", () => {
     expect(screen.getByText(/a generic word is not an entity name/)).toBeInTheDocument();
     expect(screen.getByText(/Graph registration/)).toBeInTheDocument();
     expect(screen.getByText(/Extraction history \(1 run/)).toBeInTheDocument();
+  });
+
+  it("shows the document's framework mapping scores when present", async () => {
+    await renderModal(
+      {},
+      {
+        mappings: [
+          {
+            id: "kbdm_1",
+            run_id: "kbmr_1",
+            component_id: "kbfc_1",
+            component_code: "O1",
+            component_title: "Protection",
+            score: 0.88,
+            band: "FUNDAMENTAL",
+            reasoning: "Primary subject of the report",
+            evidence: { quote: "Protection is the main objective", verified: true },
+          },
+        ],
+      }
+    );
+    expect(kbGet).toHaveBeenCalledWith("/instances/kbi_test/documents/kbd_1/mappings");
+    expect(screen.getByText("Framework mapping")).toBeInTheDocument();
+    expect(screen.getByText(/O1 — Protection/)).toBeInTheDocument();
+    expect(screen.getByText(/FUNDAMENTAL/)).toBeInTheDocument();
+    expect(screen.getByText("quote verified")).toBeInTheDocument();
+    expect(screen.getByText("Protection is the main objective")).toBeInTheDocument();
   });
 
   it("shows per-chunk reads", async () => {
