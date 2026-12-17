@@ -741,3 +741,55 @@ def test_index_progress_is_cumulative_across_sub_stages(kb):
     assert "registering declared entities" in stages
     assert "resolving relationships" in stages
     assert "recording property facts" in stages
+
+
+def test_extraction_preserves_the_durable_indexed_marker(kb, monkeypatch):
+    """A document indexed before ``graph_indexed`` existed carries only
+    ``graph_registration``. Extraction clears that record so the next index
+    rebuilds, but it must not lose the fact that the document has rows in the
+    graph — otherwise the following index stacks a second contribution instead
+    of retiring the first."""
+    from app.models.sql.kb import KBAuditEvent
+    from app.services.kb import service
+    from app.services.kb.extraction import ExtractionResult
+
+    db, instance, _engine = kb
+    doc = _doc(
+        db,
+        instance,
+        "legacy",
+        entities=[],
+        triples=[],
+        properties=[],
+        text="## Country: Kenya\n",
+    )
+    doc.crawl_metadata = {
+        **(doc.crawl_metadata or {}),
+        "indexed": True,
+        "graph_registration": {"entities": 1, "relationships": 0},
+    }
+    db.commit()
+
+    def fake_extract(*args, **kwargs):
+        return ExtractionResult(
+            entities=[{"name": "Kenya", "entity_type": "Country", "confidence": 0.9}],
+            triples=[],
+            properties=[],
+            ontology_version=1,
+        )
+
+    monkeypatch.setattr(service.extraction_lib, "extract_document", fake_extract)
+    service.extract_document_record(db, instance, doc, actor="test", force=True)
+    db.refresh(doc)
+    assert doc.crawl_metadata.get("graph_registration") is None
+    assert doc.crawl_metadata.get("graph_indexed") is True, (
+        "the fact that the document was indexed must survive extraction"
+    )
+
+    service.index_document(db, instance, doc, actor="test", force=True)
+    retired = (
+        db.query(KBAuditEvent)
+        .filter(KBAuditEvent.event_type == "document_contribution_retired")
+        .count()
+    )
+    assert retired == 1

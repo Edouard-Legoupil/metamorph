@@ -4585,9 +4585,19 @@ def extract_document_record(
         "overrides": active_params,
         "effective_params": payload.get("params") or {},
     }
-    previous_history = list((doc.crawl_metadata or {}).get("extraction_history") or [])
+    previous_meta = doc.crawl_metadata or {}
+    # Durable evidence that this document's rows are in the graph. Extraction
+    # clears the registration record so the next index is treated as a rebuild,
+    # but if that were the only marker a document indexed before `graph_indexed`
+    # existed would lose it here and the rebuild would stack a second
+    # contribution instead of retiring the first. Preserve the fact, not the
+    # record.
+    previously_indexed = bool(
+        previous_meta.get("graph_indexed") or previous_meta.get("graph_registration")
+    )
+    previous_history = list(previous_meta.get("extraction_history") or [])
     doc.crawl_metadata = {
-        **(doc.crawl_metadata or {}),
+        **previous_meta,
         "triples": payload["triples"],
         "properties": payload["properties"],
         "entities": payload["entities"],
@@ -4597,6 +4607,7 @@ def extract_document_record(
         # registration instead of trusting an earlier run's marker.
         "indexed": False,
         "graph_registration": None,
+        "graph_indexed": previously_indexed,
     }
     # A document in a language the deployment did not declare is flagged, not
     # failed: the facts found are still real, but an empty graph now has an
