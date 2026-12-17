@@ -242,8 +242,18 @@ def kb_get_card(page_id: Optional[str] = None, title: Optional[str] = None) -> s
 # Graph
 # ----------------------------------------------------------------------
 @mcp.tool()
-def kb_find_entity(name: str, entity_type: Optional[str] = None, limit: int = 20) -> str:
-    """Find graph entities whose name matches."""
+def kb_find_entity(
+    name: str,
+    entity_type: Optional[str] = None,
+    limit: int = 20,
+    include_mentioned: bool = False,
+) -> str:
+    """Find graph entities whose name matches.
+
+    Returns asserted nodes (status not rejected/mentioned) by default. Set
+    ``include_mentioned=True`` to also see ``mentioned`` nodes — names a
+    document only mentioned, which are searchable but not assertions.
+    """
     if not (name or "").strip():
         return _fail("name must not be empty")
     try:
@@ -251,8 +261,37 @@ def kb_find_entity(name: str, entity_type: Optional[str] = None, limit: int = 20
     except ValueError as exc:
         return _fail(str(exc))
     if entity_type:
-        return _json(queries.list_entities(term=name, entity_type=entity_type, limit=limit))
-    return _json(queries.find_entities(name, limit=limit))
+        return _json(
+            queries.list_entities(
+                term=name, entity_type=entity_type, limit=limit,
+                include_mentioned=include_mentioned,
+            )
+        )
+    return _json(
+        queries.find_entities(name, limit=limit, include_mentioned=include_mentioned)
+    )
+
+
+@mcp.tool()
+def kb_find_facts(
+    query: str,
+    entity_type: Optional[str] = None,
+    limit: int = 20,
+) -> str:
+    """Search the knowledge graph's facts, not just entity names.
+
+    Matches entity name, property or value and returns each fact with its
+    ``fact_date``, validity window (``valid_from``/``valid_until``), evidence
+    snippet and status, source document and confidence. Stale, orphaned,
+    rejected and mention-only facts are excluded.
+    """
+    if not (query or "").strip():
+        return _fail("query must not be empty")
+    try:
+        limit = _limit(limit)
+    except ValueError as exc:
+        return _fail(str(exc))
+    return _json(queries.find_facts(query, entity_type=entity_type, limit=limit))
 
 
 @mcp.tool()
@@ -268,14 +307,26 @@ def kb_get_entity(entity_id: str) -> str:
 
 @mcp.tool()
 def kb_list_entities(
-    term: Optional[str] = None, entity_type: Optional[str] = None, limit: int = 50
+    term: Optional[str] = None,
+    entity_type: Optional[str] = None,
+    limit: int = 50,
+    include_mentioned: bool = False,
 ) -> str:
-    """Browse graph entities, optionally by name term or entity type."""
+    """Browse asserted graph entities, optionally by name term or entity type.
+
+    Each row carries status, confidence and provenance. ``include_mentioned``
+    adds mention-only nodes.
+    """
     try:
         limit = _limit(limit)
     except ValueError as exc:
         return _fail(str(exc))
-    return _json(queries.list_entities(term=term, entity_type=entity_type, limit=limit))
+    return _json(
+        queries.list_entities(
+            term=term, entity_type=entity_type, limit=limit,
+            include_mentioned=include_mentioned,
+        )
+    )
 
 
 @mcp.tool()

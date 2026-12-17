@@ -90,13 +90,30 @@ def get_card(page_id: Optional[str] = None, title: Optional[str] = None) -> Opti
         return dict(row) if row else None
 
 
-def find_entities(term: str, limit: int = 20) -> List[Dict[str, Any]]:
+# The graph has three tiers. The API's graph_view excludes ``rejected`` (a
+# curator/type check said it is not a thing of this corpus) and ``mentioned``
+# (a vocabulary mention, not an assertion). The MCP tools used to return both
+# as if they were asserted, so an agent could not tell "a document says X" from
+# "a document mentions X". Default to the asserted tier; mention them only when
+# the caller asks, and always return the status so the tier is visible.
+HIDDEN_STATUSES = ("rejected", "mentioned")
+
+
+def _tier_clause(include_mentioned: bool) -> str:
+    if include_mentioned:
+        return "status <> 'rejected'"
+    return "status NOT IN ('rejected', 'mentioned')"
+
+
+def find_entities(
+    term: str, limit: int = 20, include_mentioned: bool = False
+) -> List[Dict[str, Any]]:
     with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(
-            """
+            f"""
             SELECT id, name, entity_type, properties, provenance, confidence, status
             FROM kb_entities
-            WHERE name ILIKE %s
+            WHERE name ILIKE %s AND {_tier_clause(include_mentioned)}
             ORDER BY entity_type, name
             LIMIT %s
             """,
@@ -152,10 +169,11 @@ def related_entities(entity_id: str, depth: int = 2) -> Dict[str, Any]:
                 LIMIT %s
             ),
             node_rows AS (
-                SELECT e.id, e.name, e.entity_type
+                SELECT e.id, e.name, e.entity_type, e.status
                 FROM reachable r
                 JOIN kb_entities e ON e.id = r.node_id
                 WHERE r.node_id <> %s
+                  AND e.status NOT IN ('rejected', 'mentioned')
                 ORDER BY r.depth, e.id
                 LIMIT %s
             )
@@ -265,9 +283,9 @@ def lexical_search(term: str, limit: int = 10) -> Dict[str, List[Dict[str, Any]]
         cards = _rows(cur)
         cur.execute(
             """
-            SELECT id, name, entity_type
+            SELECT id, name, entity_type, status
             FROM kb_entities
-            WHERE name ILIKE %s
+            WHERE name ILIKE %s AND status NOT IN ('rejected', 'mentioned')
             LIMIT %s
             """,
             (pattern, limit),
@@ -359,9 +377,15 @@ def list_entities(
     term: Optional[str] = None,
     entity_type: Optional[str] = None,
     limit: int = 50,
+    include_mentioned: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Graph entities, newest first, optionally filtered by type or name term."""
-    clauses = []
+    """Graph entities, newest first, optionally filtered by type or name term.
+
+    Only asserted (non-rejected, non-mentioned) nodes unless ``include_mentioned``;
+    every row carries its status and provenance (document ids, sources, confidence)
+    so a caller can tell what a node rests on without a second call.
+    """
+    clauses = [_tier_clause(include_mentioned)]
     params: List[Any] = []
     if term:
         clauses.append("name ILIKE %s")
@@ -369,12 +393,12 @@ def list_entities(
     if entity_type:
         clauses.append("entity_type = %s")
         params.append(entity_type)
-    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    where = "WHERE " + " AND ".join(clauses)
     params.append(limit)
     with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(
             f"""
-            SELECT id, entity_type, name, status, confidence, version, updated_at
+            SELECT id, entity_type, name, status, confidence, provenance, version, updated_at
             FROM kb_entities
             {where}
             ORDER BY updated_at DESC NULLS LAST
@@ -400,21 +424,84 @@ def get_entity(entity_id: str) -> Optional[Dict[str, Any]]:
         if row is None:
             return None
         entity = dict(row)
+        entity["edges"] = get_entity_edges(entity_id)
+        return entity
+
+
+def get_entity_edges(entity_id: str) -> List[Dict[str, Any]]:
+    """Immediate asserted edges with the neighbour's name and type included.
+
+    The first edge query returned only ``predicate`` and ``other_id``, forcing an
+    agent into one lookup per neighbour to learn what a node is. One join answers
+    that in the same call; mentioned/rejected neighbours are excluded, keeping
+    the agent's view aligned with the API's graph_view.
+    """
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(
             """
-            SELECT predicate, object_id AS other_id, 'outgoing' AS direction
-            FROM kb_relationships
-            WHERE subject_id = %s AND status <> 'rejected'
-            UNION ALL
-            SELECT predicate, subject_id AS other_id, 'incoming' AS direction
-            FROM kb_relationships
-            WHERE object_id = %s AND status <> 'rejected'
+            SELECT r.predicate,
+                   CASE WHEN r.subject_id = %s THEN 'outgoing' ELSE 'incoming' END AS direction,
+                   x.id AS other_id, x.name AS other_name, x.entity_type AS other_type,
+                   x.status AS other_status, r.confidence, r.provenance
+            FROM kb_relationships r
+            JOIN kb_entities x
+              ON x.id = CASE WHEN r.subject_id = %s THEN r.object_id ELSE r.subject_id END
+            WHERE (r.subject_id = %s OR r.object_id = %s)
+              AND r.status <> 'rejected'
+              AND x.status NOT IN ('rejected', 'mentioned')
+            ORDER BY r.predicate, x.name
             LIMIT 200
             """,
-            (entity_id, entity_id),
+            (entity_id, entity_id, entity_id, entity_id),
         )
-        entity["edges"] = _rows(cur)
-        return entity
+        return _rows(cur)
+
+
+def find_facts(
+    term: str,
+    entity_type: Optional[str] = None,
+    limit: int = 20,
+) -> List[Dict[str, Any]]:
+    """Fact-first search over the normalised fact table.
+
+    An agent asking "what does the KB say about X" used to be limited to entity
+    names (ILIKE) or a card. This searches the facts themselves — entity name,
+    property and value — and returns each with its date, validity, evidence
+    snippet, verification status, source document and confidence. Stale,
+    orphaned and curator-rejected facts, and facts on rejected/mentioned
+    entities, are excluded: the answer is the asserted graph.
+    """
+    pattern = f"%{term}%"
+    clauses = [
+        "(e.name ILIKE %s OR f.property ILIKE %s OR f.value_text ILIKE %s)",
+        "f.stale = false",
+        "f.orphaned = false",
+        "(f.arbitration IS NULL OR f.arbitration <> 'rejected')",
+        "e.status NOT IN ('rejected', 'mentioned')",
+    ]
+    params: List[Any] = [pattern, pattern, pattern]
+    if entity_type:
+        clauses.append("e.entity_type = %s")
+        params.append(entity_type)
+    params.append(limit)
+    where = " AND ".join(clauses)
+    with connection() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            f"""
+            SELECT f.entity_id, e.name AS entity_name, e.entity_type,
+                   f.property, f.value_text, f.datatype, f.fact_date,
+                   f.valid_from, f.valid_until,
+                   f.evidence_text, f.evidence_status,
+                   f.source_document_id, f.source_title, f.confidence
+            FROM kb_facts f
+            JOIN kb_entities e ON e.id = f.entity_id
+            WHERE {where}
+            ORDER BY f.confidence DESC NULLS LAST, e.name, f.property
+            LIMIT %s
+            """,
+            params,
+        )
+        return _rows(cur)
 
 
 def list_documents(

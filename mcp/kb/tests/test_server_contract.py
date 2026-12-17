@@ -26,6 +26,7 @@ EXPECTED_TOOLS = {
     "kb_find_entity",
     "kb_get_entity",
     "kb_list_entities",
+    "kb_find_facts",
     "kb_related_entities",
     "kb_registry",
     "kb_pending_suggestions",
@@ -168,3 +169,21 @@ def test_auth_token_binding_exists_and_defaults_to_open(monkeypatch):
     assert server_module.AUTH_TOKEN == ""  # no token configured in the test env
     importlib.reload(server_module)
     assert hasattr(server_module, "AUTH_TOKEN")
+
+
+def test_entity_tier_clause_hides_mentioned_and_rejected_by_default():
+    clause = queries._tier_clause(False)
+    assert "mentioned" in clause and "rejected" in clause
+    clause = queries._tier_clause(True)
+    assert "mentioned" not in clause and "rejected" in clause
+
+
+def test_find_facts_refuses_an_empty_query():
+    payload = json.loads(server.kb_find_facts("   "))
+    assert "error" in payload
+
+
+def test_find_facts_is_registered_and_documented():
+    tool = server.mcp._tool_manager.get_tool("kb_find_facts")
+    assert tool is not None
+    assert "fact" in (tool.description or "").lower()
