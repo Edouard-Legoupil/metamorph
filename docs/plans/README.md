@@ -11,6 +11,7 @@ and what was deferred with the reason.
 | [Evidence Lab → Metamorph alignment: implementation plan](2026-12-09-evidencelab-alignment-implementation-plan.md) |
 | [VibeXP → Metamorph alignment: implementation plan](2026-12-09-vibexp-alignment-implementation-plan.md) |
 | [iomeval → Metamorph alignment: implementation plan](2026-12-10-iomeval-alignment-implementation-plan.md) |
+| [Knowledge-graph quality for AI use](2026-12-16-ai-graph-quality-plan.md) |
 | [Phase 4 Implementation Summary](PHASE_4_IMPLEMENTATION_SUMMARY.md) |
 
 A plan is a record of a decision, not a promise: where a plan and the shipped

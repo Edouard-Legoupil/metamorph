@@ -111,8 +111,9 @@ degrades: if Redis is unreachable, submission falls back to the in-process
 executor and records why.
 
 **Serve.** Every knowledge base is also an MCP server. An agent connected to one
-instance can search, read cards, traverse the graph — and ask which documents are
-evidence for a framework component — without write access of any kind.
+instance can search, find facts and entities, read cards, traverse the graph —
+and ask which documents are evidence for a framework component — without write
+access of any kind.
 
 ---
 
@@ -453,7 +454,8 @@ assert every cell of it. See
 
 **Extraction is part of ingestion.** A validated document is chunked, embedded and
 extracted into ontology-bound facts; unknown labels become `KBUnmappedSignal` rows
-for the refinement loop. `KB_EXTRACTION_MODE=rules` (default) needs no model
+for the refinement loop. `KB_EXTRACTION_MODE=auto` (default) runs the rules first
+and consults the model only when they found no fact; `rules` needs no model
 server.
 
 **Search is hybrid** — lexical and semantic, fused by reciprocal rank, with

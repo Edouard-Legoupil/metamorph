@@ -352,13 +352,19 @@ by restarting, or inspect `kb_jobs` in that instance's database.
 
 `KB_EXTRACTION_MODE=rules` avoids model calls entirely. For large PDFs, OCR is
 bounded by `KB_OCR_MAX_PAGES`. `KB_EXTRACTION_MAX_CHARS` caps the text the
-pipeline reads. The LLM pass reads a document chunk by chunk: by default up to
-`KB_EXTRACTION_LLM_MAX_CHUNKS=40` chunks (~18,000 tokens / ~72,000 characters)
-under a `KB_EXTRACTION_LLM_BUDGET_SECONDS=1200` wall-clock ceiling (~13s per
-chunk measured), with a `KB_EXTRACTION_MAX_TOKENS=2400` reply cap per call.
-Short documents fall back to the bounded `KB_EXTRACTION_LLM_CHARS=8000` excerpt.
-Coverage read is recorded in the document's extraction metadata; lower the cap
-if a single model worker cannot absorb the time per document.
+pipeline reads. The LLM pass reads a document chunk by chunk with
+`KB_EXTRACTION_MAX_TOKENS=2400` as the reply cap per call. By default the chunk
+ceiling and time budget are **auto** (`KB_EXTRACTION_LLM_MAX_CHUNKS=0`,
+`KB_EXTRACTION_LLM_BUDGET_SECONDS=0`): every chunk the document has is read,
+under a budget derived from the chunk count and the measured median latency of
+recent extraction calls (25% headroom, capped by
+`KB_EXTRACTION_LLM_AUTO_BUDGET_CAP_SECONDS=7200`, which covers a ~120-chunk
+handbook with margin). A positive value pins either setting as a hard ceiling
+for every document. Short documents fall back to the bounded
+`KB_EXTRACTION_LLM_CHARS=8000` excerpt. Coverage read is recorded in the
+document's extraction metadata (`coverage` characters, `chunks_coverage`
+chunks, the resolved `chunk_ceiling` and `budget_seconds`); lower the ceiling or
+cap if a single model worker cannot absorb the time per document.
 
 ### The registry holds things that are not documents
 
@@ -427,7 +433,9 @@ help, in order of cost:
    none.
 
    The LLM pass reads chunks up to `KB_EXTRACTION_LLM_MAX_CHUNKS` within
-   `KB_EXTRACTION_LLM_BUDGET_SECONDS` (short documents use the bounded
+   `KB_EXTRACTION_LLM_BUDGET_SECONDS` — both default to `0` (auto: every chunk,
+   budget derived from measured latency and capped by
+   `KB_EXTRACTION_LLM_AUTO_BUDGET_CAP_SECONDS`) (short documents use the bounded
    `KB_EXTRACTION_LLM_CHARS` excerpt) and replies within
    `KB_EXTRACTION_MAX_TOKENS`. All are capped, and the prompt states a budget
    (`KB_EXTRACTION_ENTITY_BUDGET` etc.) because a reply cut off by the limit is
@@ -582,6 +590,13 @@ What each finding means, in the order they are worth acting on:
   and the panel names the most frequent ones.
 - **`cards.stale`**, **`search.embeddings_pending`** — coverage gaps between the
   graph and what is served.
+- **`graph.facts_without_evidence`** — facts with no evidence snippet. A fact
+  with no evidence cannot be checked by a reader or an agent; re-extract the
+  affected documents (structured XML facts now keep the element they came from).
+- **`graph.collapsed_identities`** — a single-valued property carrying several
+  values on one node, which usually means two records were merged under one name
+  (for IATI, a transaction ref reused across activities). Re-extract after the
+  reader scopes transaction names to their activity.
 
 Probes are cached in-process for 15 seconds (`PROBE_TTL_SECONDS`), so a browser tab
 polling every few seconds cannot become a load source. A cold snapshot costs about

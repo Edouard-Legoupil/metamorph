@@ -113,14 +113,14 @@ re-extract just that document after tuning.
 | GET | `…/documents/{document_id}/chunks` | Chunks with section labels |
 | PATCH | `…/documents/{document_id}/chunks/{chunk_id}/section` | Human section correction |
 | POST | `…/documents/{document_id}/ingest` | Ingest (chunk, embed, extract) and re-index synchronously (script/API form) |
-| POST | `…/documents/{document_id}/extract` | Re-extract graph facts synchronously (with optional `{"params": {...}, "reindex": true}` body; `?force=true` to re-run) |
+| POST | `…/documents/{document_id}/extract` | Re-extract graph facts synchronously (with optional `{"params": {...}, "reindex": true}` body; `?force=true` to re-run). A forced re-index retires the document's previous contribution (its facts, its provenance on edges, redundant `proposed` nodes) before writing the new one |
 | POST | `…/documents/{document_id}/reingest` | Background job: force re-chunk, re-embed, re-extract and re-index one document. Optional body `{"params": {...}, "save_params": true, "reindex": true}`; returns `job_id` to poll |
 | POST | `…/documents/{document_id}/reextract` | Background job: re-extract from stored text and re-index one document; same body. Progress stages include each model-read chunk and graph-indexing phase; `detail.advice` carries the ingestion recommendations |
 | GET | `…/documents/{document_id}/ingestion-advice` | Deterministic ingestion report for the document: checks, recommendations (with ready-to-apply per-document `params`), and what to look at |
 | POST | `…/documents/{document_id}/rejected/restore` | Undo extraction rejection(s): `{"index": 0}` or `{"indices": [0, 2]}` (positions in the extraction's `rejected` list). The candidate(s) are indexed into the graph and recorded as restored overrides so future extractions keep them; returns the restored identity/identities. Older extraction records with entity rejections can be restored from name/type; triples and properties need one re-extraction first so the candidate payload is stored |
 | GET | `…/documents/{document_id}/extraction` | The detailed extraction record: effective parameters + overrides, coverage and per-chunk yields, triples, properties, entities, rejected candidates, unmapped signals, extraction history, graph registration |
 | GET/PUT | `…/documents/{document_id}/extraction-params` | Read/save per-document extraction overrides (`{"params": {...}}`; empty object clears). The defaults come from `GET /extraction/params` |
-| GET | `/extraction/params` | The tunable extraction parameters with current deployment defaults and validation rules |
+| GET | `/extraction/params` | The tunable extraction parameters with current deployment defaults and validation rules. `llm_max_chunks` and `llm_budget_seconds` default to `0` = auto (every chunk; budget derived from measured per-chunk latency, capped by `KB_EXTRACTION_LLM_AUTO_BUDGET_CAP_SECONDS`), flagged `auto: true`; `"auto"` is accepted as an input value |
 | POST | `…/documents/{document_id}/recrawl` | Re-fetch from source |
 
 ### Uploading instead of crawling
@@ -224,7 +224,10 @@ the extracted Markdown.
 
 A worker killed mid-job leaves a row saying `running` forever, so startup marks
 such rows `failed` with *"Interrupted: the process running this job stopped."* —
-a UI polling it then stops instead of spinning on work nobody is doing.
+a UI polling it then stops instead of spinning on work nobody is doing. A job
+still queued in the broker is not marked `running` by its dispatch note, so a
+serial queue does not look like concurrent runs and the stuck-job check does not
+accuse a job waiting its turn.
 
 ### Upload limits, stated up front
 
@@ -375,17 +378,28 @@ opened `readonly=True`; a contract test asserts the query module contains no wri
 verb. A curator's decisions reach the system through the HTTP suggestion queue,
 where they are attributed to a person.
 
-**`mcp/kb` — 19 tools**
+**`mcp/kb` — 20 tools**
 
 | Group | Tools |
 |---|---|
 | Orientation | `kb_info`, `kb_coverage`, `kb_statuses`, `kb_citation_health` |
 | Search | `kb_search` (hybrid; reports degradation) |
 | Cards | `kb_list_cards`, `kb_get_card` |
-| Graph | `kb_find_entity`, `kb_get_entity`, `kb_list_entities`, `kb_related_entities` |
+| Graph | `kb_find_entity`, `kb_find_facts`, `kb_get_entity`, `kb_list_entities`, `kb_related_entities` |
 | Registry | `kb_registry`, `kb_pending_suggestions` |
 | Ontology | `kb_ontology`, `kb_relations` |
 | **Frameworks** | `kb_list_frameworks`, `kb_framework_components`, `kb_document_mappings`, `kb_component_documents` |
+
+Graph tools default to the **asserted** tier (nodes whose status is not
+`rejected` or `mentioned`); pass `include_mentioned=True` to `kb_find_entity` or
+`kb_list_entities` to see mention-only nodes, which are returned with their
+`status` so a reader can tell a vocabulary mention from an assertion.
+`kb_find_facts(query, entity_type=None, limit=20)` searches the facts themselves
+— entity name, property or value — returning each with its date, validity window,
+evidence snippet and status, source document and confidence; stale, orphaned,
+rejected and mention-only facts are excluded. `kb_get_entity` returns its edges
+with the neighbour's name, type and status, and `kb_list_entities` includes
+`provenance`.
 
 The four framework tools carry their interpretation in the description rather than
 assuming it: `FUNDAMENTAL`/`RELEVANT` are worth an expert's attention, an

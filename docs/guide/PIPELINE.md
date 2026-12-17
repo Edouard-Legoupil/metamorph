@@ -132,6 +132,18 @@ edges to both the indicator and the activity. Indicator definitions have a
 type-specific validation rule that accepts their statement-length names; the
 other types keep the generic name guards.
 
+**A keyed child is scoped to its record, and every XML fact keeps its source.**
+A transaction reference is local to its activity — the same `transaction/@ref`
+recurs across activities and even within one — so a transaction node is named
+`Transaction <activity-short-ref> <ref>` (with an occurrence suffix only when a
+ref repeats inside one activity) rather than collapsing every activity's
+transaction into one node. Each fact read from an element carries the rendered
+element as its evidence snippet (`evidence_status="unchecked"`,
+`evidence_method="xml"` — a structured source is not prose-verified), and takes
+its `fact_date` and any `valid_from` / `valid_until` from the element's own date
+or period children (`@iso-date`, `*-date`, `year`, `period-start`/`period-end`)
+before falling back to the document's publication date.
+
 **Identity keys give stable nodes and cross-document merges.** An ontology class
 may declare `owl:hasKey` (or `:keys "a, b"`) on one or more of its properties.
 During indexing, the document's property facts provide the key values before
@@ -158,6 +170,18 @@ raising `llm_max_chunks` or the time budget reuses the chunks already read; an
 ontology change or a different model changes the prompt and misses the cache.
 `KB_LLM_CHUNK_CACHE` (default `on`) disables it deployment-wide.
 
+**The model pass reads the whole document unless told otherwise.**
+`llm_max_chunks` and `llm_budget_seconds` default to `0` (auto): the ceiling is
+every chunk the document has, and the time budget is derived per document from
+its chunk count and the measured median latency of recent extraction calls
+(`usage.extraction_seconds_per_chunk`), with 25% headroom and capped by
+`KB_EXTRACTION_LLM_AUTO_BUDGET_CAP_SECONDS` (default 7,200 s). A positive value
+pins either setting. The resolved ceiling and budget are recorded in `coverage`
+(`chunk_ceiling`, `budget_seconds`, `auto_resolved`), and `coverage.chunks_coverage`
+reports the chunk share separately from the character share in `coverage.coverage`.
+A budget stop is recorded as partial coverage (`degraded`), not as an extraction
+failure.
+
 **Ontology constraints are enforced at the extraction/index boundary.** See the
 ontology guide for `owl:disjointWith`, irreflexive/asymmetric relationships,
 allowed values and patterns, and required properties surfaced in the ingestion
@@ -181,6 +205,23 @@ facts project this to `kb_facts` (`evidence_text`, `evidence_status`,
 `KB_EXTRACTION_EVIDENCE_POLICY` (or the per-document `evidence_policy`):
 `verify` (default: check supplied quotes, keep missing ones flagged), `require`
 (also hold facts without a quote), `off`.
+
+**Re-indexing replaces a document's contribution rather than stacking on it.**
+A forced re-index first retires what the document previously wrote: its facts in
+an entity's property history, its provenance on relationships (relationships
+sourced only by it are deleted), and its `kb_facts` rows. Entities are not
+deleted in that pass — a node the new extraction still produces keeps its id and
+curation — but a `proposed` node left with no document, no properties, no edge
+and no card is pruned, and open suggestions naming it are dismissed with that
+reason. A same-value fact on re-index refreshes the kept history entry with the
+new run's evidence, date and validity, so a fact written before evidence existed
+gains its snippet.
+
+**One document disagreeing with itself is not a contradiction.** The indexing
+recorder skips a conflict whose two facts come from the same document, matching
+the scan's `doc_count < 2` suppression: repeated elements and period
+observations from one structured source are extraction shape, not two sources in
+disagreement.
 
 A ceiling of 12 M characters per document applies to structured data
 (`KB_DISCOVERY_MAX_STRUCTURED_CHARS`, and `XML_MAX_CHARS` in the converter), sized
@@ -296,7 +337,7 @@ suggestion:
 |---|---|
 | `new_card` | Create a card for an entity |
 | `card_update` | Refresh a card whose evidence grew |
-| `entity_merge` | Merge two nodes that look like the same thing |
+| `entity_merge` | Merge two nodes that look like the same thing (names differing only by an ordinal or an identifier token, like `Transaction AME-RB 1` vs `… 2`, are siblings, not aliases, and are not proposed) |
 | `ontology_refinement` | Add a property or type that kept appearing unmapped |
 | `contradiction` | Two sources disagree on a dated value |
 | `citation_issue` | A card states something its sources do not support |

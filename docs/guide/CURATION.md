@@ -96,12 +96,27 @@ many documents mention it.
   `single_valued_conflict`, or `source_contradiction`. The suggestion detail and
   summary use it, and API consumers can filter/group on it without parsing
   prose. Disjoint validity periods are change over time, not contradictions.
+- **A contradiction needs two sources.** The indexing-time recorder skips a
+  disagreement whose facts come from the same document; the scan suppresses
+  single-document disagreement (and set-valued properties). Disjoint validity
+  periods are change over time, not a contradiction.
+- **Merge proposals ignore generated record names.** Two names that differ only
+  by an ordinal suffix or by an identifier-like token (a token with a digit or a
+  separator: `24-GOV-US-013`, `AME-RB`, `2025`) name different rows and are not
+  proposed as aliases; a paraphrase that changes at most one ordinary word per
+  side still is. `scripts/withdraw_merge_suggestions.py --instance kbi_...`
+  reports pending merges whose nodes no longer exist or whose names the guard now
+  rejects, and `--apply` dismisses them (dismissed, not deleted, and audited).
 - **Evidence quotes are verified before a model fact enters the graph.** Every
   model-extracted fact carries its quote and verification status; a quote not
   found in the source chunk is held as `evidence_not_found`, and the modal shows
   the status and quote beside each triple/property fact. Switch the per-document
   `evidence_policy` to `require` to hold facts the model returned without a
-  quote, or to `off` to disable the check.
+  quote, or to `off` to disable the check. A fact from a structured XML source
+  has no prose quote: its evidence snippet is the rendered element it was read
+  from, marked `evidence_status="unchecked"` and `evidence_method="xml"`, and
+  the document detail shows it as a neutral `structured source` badge rather
+  than an `unchecked` warning.
 - **A rejected candidate can be restored.** Extraction validation rejects names
   that cannot be things of their type; the document modal lists them under
   *Rejected candidates* with a **Restore** button. Restoring moves the candidate
@@ -314,10 +329,16 @@ Three rules make that safe:
 A strategic framework is a versioned vocabulary of objectives used to classify
 documents — separate from the ontology, which describes entities and facts. The
 workspace's **Manage → Frameworks** tab is the interface for it: list or create a
-framework (or import an iomeval vocabulary, or import a framework definition file
-exported from another knowledge base), add nested components, publish the
-version (immutable once published), then select ingested documents and run a
-scoring pass. Each score carries a relevance band derived by code
+framework (or import an iomeval-style vocabulary directory, or import a framework
+definition file exported from another knowledge base), add nested components,
+publish the version (immutable once published), then select ingested documents
+and run a scoring pass. Components can be pasted in bulk, one per line as
+`code | title | description | level | parent code`: `None`, `null`, `-`, `—` or a
+blank cell means no parent / no level, a non-numeric level cell (such as
+`Impact` or `Outcome`) is kept as the component's `metadata.kind` and the level
+is inferred from the parent chain, and a parent code not present in the rows or
+the framework is refused with the row named. Each score carries a relevance band
+derived by code
 (`NOT_RELEVANT` → `FUNDAMENTAL`) and, above `PERIPHERAL`, the quoted passage it
 rests on, marked verified or unverified against the text the model read. The run
 summary reports per-document top components, the band distribution and whether

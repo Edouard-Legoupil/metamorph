@@ -209,7 +209,7 @@ mapping run fails with `model unavailable` rather than recording a zero.
 
 ## 7. The agent surface
 
-Every knowledge base is an MCP server (`mcp/kb`, 19 tools) started with one
+Every knowledge base is an MCP server (`mcp/kb`, 20 tools) started with one
 database name and no parameter that selects another. Every query is a `SELECT`
 and connections open `readonly=True`; a contract test asserts the query module
 contains no write verb. See [API.md](./API.md).
@@ -232,7 +232,7 @@ backend/
   tests/                  unit / integration / contract
 frontend/src/
   pages/kb/               the workspace: WorkspacePage + panels
-mcp/kb/                   19-tool read-only server, one process per instance
+mcp/kb/                   20-tool read-only server, one process per instance
 deploy/                   quadlet units for the API and the per-instance MCP servers
 scripts/                  backup, graph maintenance, rebuild, reindex, pilot runs
 docs/                     this guide, ADRs, ontology, plans
