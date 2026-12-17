@@ -506,3 +506,129 @@ def test_two_values_from_one_document_are_not_a_contradiction(kb):
     )
     service.index_document(db, instance, doc, actor="test")
     assert db.query(KBSuggestion).filter(KBSuggestion.suggestion_type == "contradiction").count() == 0
+
+
+def test_identifier_shaped_names_skip_the_fuzzy_scan(kb):
+    """Generated record names (`Transaction AME-RB 1`, `Observation … 2024 …`)
+    match exactly / by key only; comparing whole record families pairwise is
+    quadratic and proposes merges between distinct rows."""
+    from app.models.sql.kb import KBEntity, KBSuggestion
+    from app.services.kb import service
+
+    db, instance, _engine = kb
+    first = _doc(
+        db,
+        instance,
+        "record 1",
+        entities=[{"name": "Kenya 1", "entity_type": "Country", "confidence": 0.9}],
+        triples=[],
+        properties=[],
+    )
+    service.index_document(db, instance, first, actor="test")
+
+    second = _doc(
+        db,
+        instance,
+        "record 2",
+        entities=[
+            {"name": "Kenya 2", "entity_type": "Country", "confidence": 0.9},
+            {"name": "Underfunded Emergencies", "entity_type": "Country", "confidence": 0.9},
+        ],
+        triples=[],
+        properties=[],
+    )
+    provisional = _doc(
+        db,
+        instance,
+        "prose",
+        entities=[{"name": "Underfunded Emergency", "entity_type": "Country", "confidence": 0.9}],
+        triples=[],
+        properties=[],
+    )
+    service.index_document(db, instance, provisional, actor="test")
+    service.index_document(db, instance, second, actor="test")
+
+    numbered = db.query(KBEntity).filter_by(name="Kenya 2").one()
+    assert numbered.low_confidence_merge is False
+    assert (
+        db.query(KBSuggestion)
+        .filter(KBSuggestion.suggestion_type == "entity_merge")
+        .filter(KBSuggestion.payload.isnot(None))
+        .count()
+        == 1
+    ), "only the prose paraphrase is proposed, not the numbered sibling"
+    paraphrased = db.query(KBEntity).filter_by(name="Underfunded Emergencies").one()
+    assert paraphrased.low_confidence_merge is True
+
+
+def test_a_first_index_does_not_retire_anything(kb):
+    """Extraction clears graph_registration to None; a first index must not
+    treat that as 'was indexed before' and run the retirement pass."""
+    from app.models.sql.kb import KBAuditEvent
+    from app.services.kb import service
+
+    db, instance, _engine = kb
+    doc = _doc(
+        db,
+        instance,
+        "first index",
+        entities=[{"name": "Kenya", "entity_type": "Country", "confidence": 0.9}],
+        triples=[],
+        properties=[],
+    )
+    doc.crawl_metadata = {**(doc.crawl_metadata or {}), "graph_registration": None, "indexed": False}
+    db.commit()
+    service.index_document(db, instance, doc, actor="test", force=True)
+    retired = (
+        db.query(KBAuditEvent)
+        .filter(KBAuditEvent.event_type == "document_contribution_retired")
+        .count()
+    )
+    assert retired == 0
+
+    # A re-index after the registration was written does retire.
+    service.index_document(db, instance, doc, actor="test", force=True)
+    retired = (
+        db.query(KBAuditEvent)
+        .filter(KBAuditEvent.event_type == "document_contribution_retired")
+        .count()
+    )
+    assert retired == 1
+
+
+def test_index_progress_is_cumulative_across_sub_stages(kb):
+    """Sub-stages each end at 100%; mapped onto one indexing segment that
+    pinned the bar at its end after the first sub-stage. The pass now reports
+    one cumulative percentage that moves through every sub-stage."""
+    from app.services.kb import service
+
+    db, instance, _engine = kb
+    count = 20
+    entities, triples, properties, text = _record_document(count)
+    doc = _doc(
+        db,
+        instance,
+        "progress",
+        entities=entities,
+        triples=triples,
+        properties=properties,
+        text=text,
+    )
+    events = []
+    service.index_document(
+        db,
+        instance,
+        doc,
+        actor="test",
+        on_progress=lambda stage, done, total: events.append((stage, done, total)),
+    )
+    values = [done for _, done, _ in events]
+    assert all(total == 100 for _, _, total in events)
+    assert values == sorted(values), "progress never goes backwards"
+    assert values[0] == 0 and values[-1] == 100
+    # The bar moves during entity registration (not only at 100).
+    assert any(0 < v < 100 for v in values)
+    stages = {stage.split(":")[0] for stage, _, _ in events}
+    assert "registering declared entities" in stages
+    assert "resolving relationships" in stages
+    assert "recording property facts" in stages

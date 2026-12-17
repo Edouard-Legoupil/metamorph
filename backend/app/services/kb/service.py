@@ -5391,7 +5391,13 @@ class _BulkEntityResolver:
             normalised = _normalise(row.name)
             self.by_key[(entity_type, normalised)] = row
             self._id_index[row.id] = row
-            buckets.setdefault(normalised[:1], []).append((normalised, row))
+            # Identifier-shaped names (generated record keys with digits or
+            # separators, or a trailing ordinal) are matched exactly, by
+            # declared alias and by ontology key only. Two of them can be 0.98
+            # similar and still name different records, and comparing a whole
+            # record family pairwise with SequenceMatcher is quadratic.
+            if not _identifier_shaped_name(normalised):
+                buckets.setdefault(normalised[:1], []).append((normalised, row))
             if keys:
                 complete = _complete_key_values(keys, _entity_key_values(row, keys))
                 if complete:
@@ -5516,7 +5522,12 @@ class _BulkEntityResolver:
         # comparing every new observation name against every other one made a
         # single record file quadratic. The bucket by first character keeps the
         # remaining comparison linear in names sharing the target's initial.
-        for normalised, candidate in self._fuzzy.get(entity_type, {}).get(target[:1], []):
+        fuzzy_bucket = (
+            []
+            if _identifier_shaped_name(target)
+            else self._fuzzy.get(entity_type, {}).get(target[:1], [])
+        )
+        for normalised, candidate in fuzzy_bucket:
             # SequenceMatcher.ratio is bounded by 2*min(la, lb)/(la+lb). The
             # only scores that matter are >= 0.75 (advisory flag) and >= 0.85
             # (merge proposal), so skip pairs that cannot reach the threshold.
@@ -6003,6 +6014,28 @@ def index_document(
         if on_progress is not None:
             on_progress(stage, done, total)
 
+    # Progress across the indexing pass is reported on one cumulative 0-100
+    # scale: each sub-stage owns a band weighted by the rows it processes. The
+    # caller maps a single (done, total) pair onto its indexing segment, so
+    # without this a sub-stage ending at 100% pinned the bar there — the whole
+    # graph pass after it, and a re-index's retirement step, showed no movement.
+    progress_state: Dict[str, Any] = {"percent": 0, "bands": {}, "total": 1}
+
+    def report(
+        stage: str, done: int, total: int, band: Optional[str] = None
+    ) -> None:
+        if on_progress is None:
+            return
+        if band is not None and band in progress_state["bands"]:
+            base, weight = progress_state["bands"][band]
+            ratio = (float(done) / float(total)) if total else 0.0
+            ratio = max(0.0, min(1.0, ratio))
+            units = progress_state["total"] or 1
+            progress_state["percent"] = int(
+                round(100.0 * (base + ratio * weight) / units)
+            )
+        on_progress(stage, progress_state["percent"], 100)
+
     report("preparing graph indexing", 0, 1)
 
     # A re-index replaces this document's derived contribution instead of
@@ -6010,9 +6043,14 @@ def index_document(
     # pruned after the new pass, so a node still produced keeps its id.
     retirement: Optional[Dict[str, Any]] = None
     orphan_candidates: List[str] = []
-    # The key is present (often None, cleared by extraction) whenever the
-    # document has been indexed before; absent on a document's first index.
-    if force and "graph_registration" in (doc.crawl_metadata or {}):
+    # A document has been indexed before only when a registration was actually
+    # written. ``graph_indexed`` is the durable marker (extraction clears
+    # ``graph_registration`` to None and sets ``indexed`` to False, but the
+    # document's rows are still in the graph); ``graph_registration`` covers
+    # documents indexed before the marker existed. Testing for the key's mere
+    # presence made a first index retire a contribution the document never made.
+    indexing_meta = doc.crawl_metadata or {}
+    if force and (indexing_meta.get("graph_indexed") or indexing_meta.get("graph_registration")):
         report("retiring the document's previous graph contribution", 0, 1)
         stripped = _strip_document_contribution(db, instance, doc, actor=actor)
         orphan_candidates = list(stripped.pop("orphan_candidates", []) or [])
@@ -6178,6 +6216,27 @@ def index_document(
     triples = _keep_triples(triples)
     property_facts = _keep_properties(property_facts)
 
+    total_declared = max(1, len(declared_entities))
+    total_triples = max(1, len(triples))
+    total_property_facts = max(1, len(property_facts))
+    index_stages = (
+        ("registering declared entities", total_declared),
+        ("resolving relationships", total_triples),
+        ("resolving property facts", total_property_facts),
+        ("writing new entities to the graph", 1),
+        ("recording property facts", total_property_facts),
+        ("synchronising fact rows", 1),
+        ("recording entity mentions", 1),
+        ("finalising graph registration", 1),
+    )
+    stage_bands: Dict[str, Tuple[int, int]] = {}
+    cursor = 0
+    for stage_name, weight in index_stages:
+        stage_bands[stage_name] = (cursor, weight)
+        cursor += weight
+    progress_state["bands"] = stage_bands
+    progress_state["total"] = max(1, cursor)
+
     # Ontology identity keys (owl:hasKey): collect key property values from this
     # document's property facts before entities are resolved, so a node can be
     # matched on its key even though its facts are written after the entities.
@@ -6206,8 +6265,12 @@ def index_document(
     # definition sentence, a table's name column) must exist even when no
     # relationship mentions them; otherwise a table of one entity yields facts
     # for a node that was never created.
-    total_declared = max(1, len(declared_entities))
-    report(f"registering {len(declared_entities)} declared entity/entities", 0, total_declared)
+    report(
+        f"registering {len(declared_entities)} declared entity/entities",
+        0,
+        total_declared,
+        band="registering declared entities",
+    )
     for position, declaration in enumerate(declared_entities):
         name = (declaration or {}).get("name")
         entity_type = (declaration or {}).get("entity_type")
@@ -6235,11 +6298,16 @@ def index_document(
                 f"registering declared entities: {position + 1} of {len(declared_entities)}",
                 position + 1,
                 total_declared,
+                band="registering declared entities",
             )
 
     edge_records: List[Tuple[KBEntity, str, KBEntity, float, Dict[str, Any]]] = []
-    total_triples = max(1, len(triples))
-    report(f"resolving {len(triples)} relationship triple(s)", 0, total_triples)
+    report(
+        f"resolving {len(triples)} relationship triple(s)",
+        0,
+        total_triples,
+        band="resolving relationships",
+    )
     for position, triple in enumerate(triples):
         subject_name, subject_type, predicate, object_name, object_type, confidence = _unpack_triple(triple)
         if not subject_name or not object_name:
@@ -6280,14 +6348,19 @@ def index_document(
                 f"resolving relationships: {position + 1} of {len(triples)}",
                 position + 1,
                 total_triples,
+                band="resolving relationships",
             )
 
     # Property facts keep their declaration order per (entity, property): the
     # history algorithm (same value → keep, same date → contradiction, older
     # date → stale) depends on it.
     property_records: List[Tuple[KBEntity, str, Any, str, Optional[str], float, Dict[str, Any]]] = []
-    total_property_facts = max(1, len(property_facts))
-    report(f"resolving {len(property_facts)} property fact(s)", 0, total_property_facts)
+    report(
+        f"resolving {len(property_facts)} property fact(s)",
+        0,
+        total_property_facts,
+        band="resolving property facts",
+    )
     for position, fact in enumerate(property_facts):
         entity_name, entity_type, prop_name, value, datatype, fact_date, confidence = _unpack_property(fact)
         if entity_type not in types:
@@ -6328,10 +6401,11 @@ def index_document(
                 f"resolving property facts: {position + 1} of {len(property_facts)}",
                 position + 1,
                 total_property_facts,
+                band="resolving property facts",
             )
 
     # --- one flush for every new entity; on concurrent collision, remap ids ---
-    report("writing new entities to the graph", 0, 1)
+    report("writing new entities to the graph", 0, 1, band="writing new entities to the graph")
     remap = resolver.flush()
 
     def _final(entity: KBEntity) -> KBEntity:
@@ -6467,7 +6541,12 @@ def index_document(
     touched_entities: Dict[str, KBEntity] = {}
     contradiction_events: List[Tuple[KBEntity, str, Dict[str, Any], Dict[str, Any], str]] = []
     total_records = max(1, len(property_records))
-    report(f"recording {len(property_records)} property fact(s) on entities", 0, total_records)
+    report(
+        f"recording {len(property_records)} property fact(s) on entities",
+        0,
+        total_records,
+        band="recording property facts",
+    )
     for position, (entity_obj, prop_name, value, datatype, fact_date, confidence, fact_evidence) in enumerate(property_records):
         entity = _final(entity_obj)
         entity_id = entity.id
@@ -6522,9 +6601,10 @@ def index_document(
                 f"recording property facts: {position + 1} of {len(property_records)}",
                 position + 1,
                 total_records,
+                band="recording property facts",
             )
 
-    report("synchronising fact rows", 0, 1)
+    report("synchronising fact rows", 0, 1, band="synchronising fact rows")
     for entity_id, entity in touched_entities.items():
         entity.properties = props_cache[entity_id]
     if touched_entities:
@@ -6534,11 +6614,11 @@ def index_document(
 
     # Mentions run against the final (possibly remapped) entity ids; the helper
     # dedupes by entity and inserts in bulk.
-    report("recording entity mentions", 0, 1)
+    report("recording entity mentions", 0, 1, band="recording entity mentions")
     mentioned_final = {name: _final(entity) for name, entity in mentioned.items()}
     _record_mentions(db, instance, doc, mentioned_final)
     _flush_unmapped_queue(db, instance.id, unmapped_queue)
-    report("finalising graph registration", 0, 1)
+    report("finalising graph registration", 0, 1, band="finalising graph registration")
 
     if orphan_candidates:
         report("pruning nodes the document no longer produces", 0, 1)
@@ -6570,6 +6650,7 @@ def index_document(
         **(doc.crawl_metadata or {}),
         "indexed": True,
         "graph_registration": registration,
+        "graph_indexed": True,
     }
     if retirement is not None:
         retirement.setdefault("entities_deleted", 0)
@@ -6589,7 +6670,8 @@ def index_document(
             "retired": retirement,
         },
     )
-    report("graph indexing complete", 1, 1)
+    progress_state["percent"] = 100
+    report("graph indexing complete", 100, 100)
     db.commit()
     return {
         "document_id": doc.id,
@@ -7129,6 +7211,23 @@ def _names_related(left: str, right: str) -> bool:
     # spelling). Replacing one name with another (Costa Rica → Colombia) changes
     # more and is not a merge candidate.
     return len(only_a) <= 1 and len(only_b) <= 1
+
+
+def _identifier_shaped_name(name: str) -> bool:
+    """Whether a normalised name carries a record identifier rather than words.
+
+    A token with a digit or a code separator (`24-gov-us-013`, `2025-cots`,
+    `wash/water`, `kbi_...`) or a trailing ordinal (`kenya 2`) keys a record.
+    Two names of that shape can be near-identical strings and still name
+    different rows, and comparing a whole generated record family pairwise
+    with SequenceMatcher is quadratic (12.5k observations against 11.8k
+    existing ones is 149M comparisons for one file). Such names therefore
+    match exactly, by declared alias and by ontology key only, and skip the
+    fuzzy fallback; prose names keep it.
+    """
+    if not name:
+        return False
+    return any(re.search(r"[0-9/_]", token) for token in name.split())
 
 
 def _declared_aliases(entity: KBEntity) -> set:
