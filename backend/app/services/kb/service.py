@@ -7083,15 +7083,52 @@ def _names_related(left: str, right: str) -> bool:
 
     A merge proposal is cheap to make and expensive to read, and the queue
     filled with pairs that only shared an apostrophe or a suffix. Two names are
-    related when one contains the other or they share a token of three or more
-    characters.
+    related when one contains the other, or when they differ by at most one
+    ordinary word and no identifier token.
+
+    Generated names broke the earlier "share a substantive token" rule: every
+    "Transaction AME-RB unreferenced 12" shared "transaction", "ame-rb" and
+    "unreferenced" with its siblings, so each proposed merging into the next.
+    Names that differ only by an ordinal, or by an identifier-like token (one
+    with a digit or a separator: `24-GOV-US-013`, `AME-RB`, `2025`), name
+    different rows, not aliases, and must not be proposed as duplicates.
     """
     a, b = _normalise(left), _normalise(right)
     if not a or not b:
         return False
+    if a == b:
+        return True
+
+    # Ordinal suffixes ("… 1" vs "… 2") distinguish records of the same shape;
+    # they are siblings, not aliases. Checked before the substring test, because
+    # "… 1" is a substring of "… 10".
+    ordinal_trim = re.compile(r"\s+\d+$")
+    if ordinal_trim.sub("", a) == ordinal_trim.sub("", b):
+        return False
+
     if a in b or b in a:
         return True
-    return bool({t for t in a.split() if len(t) >= 3} & {t for t in b.split() if len(t) >= 3})
+
+    tokens_a = set(a.split())
+    tokens_b = set(b.split())
+    substantive = lambda tokens: {t for t in tokens if len(t) >= 3}
+    if not (substantive(tokens_a) & substantive(tokens_b)):
+        return False
+
+    only_a = tokens_a - tokens_b
+    only_b = tokens_b - tokens_a
+    if not only_a and not only_b:
+        return True
+
+    def looks_like_identifier(token: str) -> bool:
+        return bool(re.search(r"[0-9]", token) or re.search(r"[-_/]", token))
+
+    if any(looks_like_identifier(t) for t in only_a | only_b):
+        return False
+    # An ordinary paraphrase changes at most one word on each side (plural,
+    # spelling). Replacing one name with another (Costa Rica → Colombia) changes
+    # more and is not a merge candidate.
+    return len(only_a) <= 1 and len(only_b) <= 1
 
 
 def _declared_aliases(entity: KBEntity) -> set:
