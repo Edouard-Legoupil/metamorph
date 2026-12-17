@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { kbGet, statusTone } from "./kbApi";
-import { useFeedback } from "../../components/Feedback";
 import { setActiveInstanceId } from "./activeInstance";
 import OverviewPanel from "./panels/OverviewPanel";
 import OntologyPanel from "./panels/OntologyPanel";
@@ -131,8 +130,6 @@ export default function KBWorkspacePage() {
   // characters — under the design system's 65-character floor. With the menu
   // collapsed to an icon rail the card gets ~692px and the 70-character measure
   // applies. "Full" stays available for readers who prefer labels.
-  const [copied, setCopied] = useState(false);
-  const { toast } = useFeedback();
   const [layout, setLayout] = useState<"full" | "nav" | "focus">(() => {
     if (typeof window === "undefined") return "nav";
     const stored = localStorage.getItem("metamorph_kb_layout");
@@ -251,27 +248,6 @@ export default function KBWorkspacePage() {
         <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)", alignItems: "center" }}>
           <h1 style={{ margin: 0 }}>{instance.name}</h1>
           <span className={`ds-badge ${statusTone(instance.status)}`}>{instance.status}</span>
-          {/* Every view here is addressable — the tab, the focused card and the
-              focused section are all in the query string — so a link to what you
-              are looking at is the URL you are already on. This makes that
-              explicit rather than something a reader has to know. */}
-          <button
-            type="button"
-            className="ds-btn ds-btn--ghost ds-btn--sm"
-            title="Copy a link to this exact view"
-            onClick={async () => {
-              const url = window.location.href;
-              try {
-                await navigator.clipboard.writeText(url);
-                setCopied(true);
-                window.setTimeout(() => setCopied(false), 2000);
-              } catch {
-                toast(`Copy failed — link: ${url}`, "warning");
-              }
-            }}
-          >
-            <i className="fa-solid fa-link" aria-hidden="true" /> {copied ? "Copied" : "Permalink"}
-          </button>
         </div>
         <p style={{ margin: "var(--space-1) 0 0", color: "var(--color-text-secondary)", maxWidth: "var(--measure-prose)" }}>
           {instance.description || <span className="ds-field__hint">No description yet</span>}

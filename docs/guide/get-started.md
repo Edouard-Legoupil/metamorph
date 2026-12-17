@@ -222,8 +222,8 @@ service token fixes. See [OPS.md](./OPS.md#troubleshooting).
 - **Workspace → Cards** — history and discussion per card
 
 Every view is addressable: the workspace keeps its tab, focused card and focused
-section in the URL, so the **Permalink** button in the workspace header copies a
-link to exactly what you are looking at. Each knowledge base also answers at
+section in the URL, so the address bar already holds a link to exactly what you
+are looking at. Each knowledge base also answers at
 `/<slug>/api/v1`, `/<slug>/mcp` and `/<slug>/redoc` — the last is the link the
 vignette offers as *API documentation*.
 
@@ -398,5 +398,5 @@ More in [OPS.md](./OPS.md).
 
 - [Architecture](./ARCHITECTURE.md) — how the layers fit, including framework mapping
 - [Curation](./CURATION.md) — the review loop and the audit trail
-- [API and MCP](./API.md) — every surface, including the 19 agent tools
+- [API and MCP](./API.md) — every surface, including the 20 agent tools
 - [Backlog](./IMPLEMENTATION_BACKLOG.md) — what is built, deferred, or deliberately absent
