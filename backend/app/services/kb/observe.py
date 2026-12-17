@@ -45,6 +45,7 @@ from app.models.sql.kb import (
     KBChunk,
     KBDiscoveryRun,
     KBEntity,
+    KBFact,
     KBInstance,
     KBJob,
     KBLlmUsage,
@@ -527,6 +528,42 @@ def defects(db: Session, instance_id: str, *, since: datetime) -> Dict[str, Any]
         .count()
     )
 
+    # --- graph quality -----------------------------------------------------
+    # Facts without evidence cannot be checked by a reader or an agent; and a
+    # node carrying several values of a property the ontology declares
+    # single-valued usually means an identity was collapsed (e.g. IATI
+    # transaction refs reused across activities).
+    facts_without_evidence = (
+        db.query(KBFact)
+        .filter(
+            KBFact.instance_id == instance_id,
+            KBFact.stale.is_(False),
+            KBFact.orphaned.is_(False),
+            KBFact.evidence_text.is_(None),
+        )
+        .count()
+    )
+    total_facts = (
+        db.query(KBFact)
+        .filter(KBFact.instance_id == instance_id, KBFact.stale.is_(False))
+        .count()
+    )
+    collapsed = (
+        db.query(KBFact.entity_id, KBFact.property, func.count(func.distinct(KBFact.value_text)))
+        .filter(
+            KBFact.instance_id == instance_id,
+            KBFact.stale.is_(False),
+            KBFact.orphaned.is_(False),
+            KBFact.property.in_(
+                ("transactionValue", "transactionTypeCode", "transactionCurrency",
+                 "transactionRef", "baselineValue", "targetValue", "actualValue")
+            ),
+        )
+        .group_by(KBFact.entity_id, KBFact.property)
+        .having(func.count(func.distinct(KBFact.value_text)) > 1)
+        .count()
+    )
+
     return {
         "documents_by_status": documents,
         "entities_by_status": entities,
@@ -585,6 +622,11 @@ def defects(db: Session, instance_id: str, *, since: datetime) -> Dict[str, Any]
         ],
         "queued_too_long": queued_jobs,
         "stale_cards": stale_cards,
+        "facts_without_evidence": {
+            "count": facts_without_evidence,
+            "total": total_facts,
+        },
+        "multi_valued_single_facts": {"count": collapsed},
     }
 
 
@@ -942,6 +984,32 @@ def findings(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
             "regenerated; approved cards need a curator's review.",
             metric=str(defects["stale_cards"]),
             tab="wiki",
+        )
+
+    # --- graph quality ----------------------------------------------------
+    facts_no_ev = defects.get("facts_without_evidence") or {}
+    if facts_no_ev.get("count"):
+        add(
+            "graph.facts_without_evidence",
+            "warning",
+            f"{facts_no_ev['count']} of {facts_no_ev.get('total', 0)} fact(s) have no evidence snippet",
+            "A fact with no evidence cannot be checked by a reader or an agent. "
+            "Re-extract the affected documents; structured sources now keep the "
+            "element they were read from.",
+            metric=str(facts_no_ev["count"]),
+            tab="ontology",
+        )
+    collapsed = (defects.get("multi_valued_single_facts") or {}).get("count") or 0
+    if collapsed:
+        add(
+            "graph.collapsed_identities",
+            "warning",
+            f"{collapsed} single-valued property(ies) carry several values on one node",
+            "This usually means two records were merged under one node name. "
+            "For IATI this is a transaction ref reused across activities; "
+            "re-extract after the reader scopes transaction names to their activity.",
+            metric=str(collapsed),
+            tab="ontology",
         )
 
     # --- retrieval --------------------------------------------------------

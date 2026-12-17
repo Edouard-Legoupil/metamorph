@@ -465,10 +465,18 @@ const EVIDENCE_TONE: Record<string, string> = {
 function EvidenceCell({ item }: { item: EvidenceFields }) {
   const status = item.evidence_status;
   if (!status && !item.evidence) return <span className="ds-field__hint">—</span>;
+  // A structured source (XML) has no prose to quote: the snippet is the element
+  // the value was read from, not a verified sentence. Say so rather than
+  // badging it "unchecked" as if verification had failed.
+  const structured = item.evidence_method === "xml";
   return (
     <div>
       {status && (
-        <span className={`ds-badge ${EVIDENCE_TONE[status] || "ds-badge--warning"}`}>{status}</span>
+        <span
+          className={`ds-badge ${structured ? "" : EVIDENCE_TONE[status] || "ds-badge--warning"}`}
+        >
+          {structured ? "structured source" : status}
+        </span>
       )}
       {item.evidence && (
         <div className="ds-field__hint" title={item.evidence} style={{ marginTop: "0.2rem" }}>

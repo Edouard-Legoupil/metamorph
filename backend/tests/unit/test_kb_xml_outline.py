@@ -243,7 +243,7 @@ def test_budget_transaction_and_document_records_become_facts(result):
     assert budget_props["budgetPeriodStart"] == "2025-01-01"
     assert budget_props["budgetStatus"] == "2"
 
-    transaction = "Transaction 22-GOV-DK-001"
+    transaction = "Transaction AME-RB 22-GOV-DK-001"
     _entity(result, "IATITransaction")
     tx_props = {p["property"]: p["value"] for p in result.properties if p["entity"] == transaction}
     assert tx_props["transactionTypeCode"] == "11"
@@ -340,3 +340,68 @@ def test_a_different_ontology_is_matched_without_iati_specific_code():
         p["property"] == "pages" and p["value"] == "412" and p["entity"] == "Dune"
         for p in extracted.properties
     )
+
+
+def test_every_fact_carries_its_source_element_as_evidence(result):
+    """Structured facts have no prose quote, but they must name the element
+    they were read from: 98k facts previously had no evidence at all."""
+    assert result.properties
+    assert all(p.get("evidence") for p in result.properties)
+    assert all(p.get("evidence_status") == "unchecked" for p in result.properties)
+    assert all(p.get("evidence_method") == "xml" for p in result.properties)
+
+
+def test_a_fact_carries_the_date_of_the_element_it_came_from(result):
+    actual = next(
+        p for p in result.properties
+        if p["property"] == "observationValue" and p["value"] == "10"
+    )
+    assert actual["fact_date"] == "2025-01-01"
+    assert actual["valid_from"] == "2025-01-01"
+    assert actual["valid_until"] == "2025-12-31"
+
+
+def test_a_transaction_node_is_scoped_to_its_activity():
+    """IATI transaction refs are local to an activity. Two activities using the
+    same ref must produce two nodes, not one node with stacked values."""
+    xml = b"""<?xml version="1.0" encoding="utf-8"?>
+<iati-activities version="2.03">
+  <iati-activity default-currency="USD" hierarchy="3">
+    <iati-identifier>AAA</iati-identifier>
+    <transaction ref="T1"><value currency="USD">10</value></transaction>
+  </iati-activity>
+  <iati-activity default-currency="USD" hierarchy="3">
+    <iati-identifier>BBB</iati-identifier>
+    <transaction ref="T1"><value currency="USD">20</value></transaction>
+  </iati-activity>
+</iati-activities>"""
+    md, note = xml_to_markdown(xml, "two.xml")
+    assert note is None
+    idx = OntologyIndex.build(ontology.load_authored_ontology())
+    res = xml_outline.extract_outline(md, idx)
+    names = [e["name"] for e in res.entities if e["entity_type"] == "IATITransaction"]
+    assert len(names) == 2, names
+    assert len(set(names)) == 2
+    for name in names:
+        values = [p["value"] for p in res.properties if p["entity"] == name and p["property"] == "transactionValue"]
+        assert len(values) == 1, (name, values)
+
+
+def test_a_ref_repeated_within_one_activity_is_still_two_nodes():
+    xml = b"""<?xml version="1.0" encoding="utf-8"?>
+<iati-activities version="2.03">
+  <iati-activity default-currency="USD" hierarchy="3">
+    <iati-identifier>AAA</iati-identifier>
+    <transaction ref="T1"><value currency="USD">10</value></transaction>
+    <transaction ref="T1"><value currency="USD">20</value></transaction>
+  </iati-activity>
+</iati-activities>"""
+    md, note = xml_to_markdown(xml, "one.xml")
+    assert note is None
+    idx = OntologyIndex.build(ontology.load_authored_ontology())
+    res = xml_outline.extract_outline(md, idx)
+    names = [e["name"] for e in res.entities if e["entity_type"] == "IATITransaction"]
+    assert len(names) == 2 and len(set(names)) == 2, names
+    for name in names:
+        values = [p["value"] for p in res.properties if p["entity"] == name and p["property"] == "transactionValue"]
+        assert len(values) == 1, (name, values)

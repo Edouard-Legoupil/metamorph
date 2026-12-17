@@ -450,3 +450,27 @@ def test_successful_calls_only_drive_the_latency_percentiles(kb, monkeypatch):
     assert snap["usage"]["calls"] == 3
     assert snap["usage"]["failed"] == 1
     assert snap["usage"]["latency_ms"]["max"] == 200, snap["usage"]["latency_ms"]
+
+
+def test_facts_without_evidence_raise_a_graph_warning():
+    payload = _payload()
+    payload["defects"]["facts_without_evidence"] = {"count": 12, "total": 100}
+    finding = next(f for f in observe.findings(payload) if f["id"] == "graph.facts_without_evidence")
+    assert finding["severity"] == "warning"
+    assert finding["metric"] == "12"
+
+
+def test_collapsed_single_valued_properties_raise_a_graph_warning():
+    payload = _payload()
+    payload["defects"]["multi_valued_single_facts"] = {"count": 3}
+    finding = next(f for f in observe.findings(payload) if f["id"] == "graph.collapsed_identities")
+    assert finding["severity"] == "warning"
+    assert finding["metric"] == "3"
+
+
+def test_a_clean_graph_raises_no_graph_findings():
+    payload = _payload()
+    payload["defects"]["facts_without_evidence"] = {"count": 0, "total": 100}
+    payload["defects"]["multi_valued_single_facts"] = {"count": 0}
+    ids = {f["id"] for f in observe.findings(payload)}
+    assert not any(i.startswith("graph.") for i in ids)

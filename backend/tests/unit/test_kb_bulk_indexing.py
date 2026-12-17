@@ -345,3 +345,164 @@ def test_bulk_property_history_records_same_date_contradiction(kb):
     )
     assert len(contradictions) == 1
     assert contradictions[0].payload["property"] == "population"
+
+
+def test_reindexing_replaces_the_documents_previous_contribution(kb):
+    """Re-indexing must retire what the document previously put in the graph.
+
+    The first IATI re-extraction left the old 2,217 transaction nodes and their
+    evidence-less facts in place beside the new ones, because indexing only
+    added. A forced re-index now strips the document's prior contribution.
+    """
+    from app.models.sql.kb import KBEntity, KBFact, KBRegistryDocument, KBRelationship
+    from app.services.kb import service
+
+    db, instance, _engine = kb
+    doc = _doc(
+        db,
+        instance,
+        "replace",
+        entities=[
+            {"name": "Kenya", "entity_type": "Country", "confidence": 0.9},
+            {"name": "Old Settlement", "entity_type": "Settlement", "confidence": 0.9},
+        ],
+        triples=[
+            {
+                "subject": "Old Settlement",
+                "subject_type": "Settlement",
+                "predicate": "locatedIn",
+                "object": "Kenya",
+                "object_type": "Country",
+            }
+        ],
+        properties=[
+            {
+                "entity": "Kenya",
+                "entity_type": "Country",
+                "property": "population",
+                "value": "285000",
+                "datatype": "integer",
+                "fact_date": "2024-01-01",
+            },
+            {
+                "entity": "Old Settlement",
+                "entity_type": "Settlement",
+                "property": "populationFigure",
+                "value": "50",
+                "datatype": "integer",
+                "fact_date": "2024-01-01",
+            },
+        ],
+        text="Old Settlement Kenya",
+    )
+    service.index_document(db, instance, doc, actor="test")
+
+    # The new extraction no longer produces "Old Settlement".
+    doc = db.get(KBRegistryDocument, doc.id)
+    doc.crawl_metadata = {
+        **(doc.crawl_metadata or {}),
+        "entities": [{"name": "Kenya", "entity_type": "Country", "confidence": 0.9}],
+        "triples": [],
+        "properties": [
+            {
+                "entity": "Kenya",
+                "entity_type": "Country",
+                "property": "population",
+                "value": "290000",
+                "datatype": "integer",
+                "fact_date": "2025-01-01",
+            }
+        ],
+        "indexed": False,
+    }
+    db.commit()
+
+    out = service.index_document(db, instance, doc, actor="test", force=True)
+    assert out["retired"] is not None
+    assert db.query(KBEntity).filter(KBEntity.name == "Old Settlement").count() == 0
+    assert db.query(KBRelationship).filter(KBRelationship.predicate == "locatedIn").count() == 0
+    kenya = db.query(KBEntity).filter(KBEntity.name == "Kenya").one()
+    values = [r.value_text for r in db.query(KBFact).filter(KBFact.entity_id == kenya.id).all()]
+    assert values == ["290000"]
+    history = kenya.properties.get("population") or []
+    assert [str(f["value"]) for f in history] == ["290000"]
+
+
+def test_a_same_value_fact_gains_new_evidence_on_reindex(kb):
+    """Keeping the old history entry verbatim meant a fact written before
+    evidence existed never gained its snippet on re-extraction."""
+    from app.models.sql.kb import KBEntity, KBFact, KBRegistryDocument
+    from app.services.kb import service
+
+    db, instance, _engine = kb
+    fact = {
+        "entity": "Kenya",
+        "entity_type": "Country",
+        "property": "population",
+        "value": "285000",
+        "datatype": "integer",
+        "fact_date": "2024-01-01",
+    }
+    doc = _doc(
+        db,
+        instance,
+        "evidence",
+        entities=[{"name": "Kenya", "entity_type": "Country"}],
+        triples=[],
+        properties=[fact],
+    )
+    service.index_document(db, instance, doc, actor="test")
+    kenya = db.query(KBEntity).filter(KBEntity.name == "Kenya").one()
+    row = db.query(KBFact).filter(KBFact.entity_id == kenya.id).one()
+    assert row.evidence_text is None
+
+    doc = db.get(KBRegistryDocument, doc.id)
+    doc.crawl_metadata = {
+        **(doc.crawl_metadata or {}),
+        "properties": [{**fact, "evidence": "population: 285000", "evidence_method": "xml", "evidence_status": "unchecked"}],
+        "indexed": False,
+    }
+    db.commit()
+    service.index_document(db, instance, doc, actor="test", force=True)
+
+    row = db.query(KBFact).filter(KBFact.entity_id == kenya.id).one()
+    assert row.evidence_text == "population: 285000"
+    assert row.evidence_method == "xml"
+    assert row.evidence_status == "unchecked"
+
+
+def test_two_values_from_one_document_are_not_a_contradiction(kb):
+    """One document disagreeing with itself is an extraction artefact, not two
+    sources disagreeing. IATI period observations/repeated elements produced
+    120k such suggestions from a single re-extraction."""
+    from app.models.sql.kb import KBSuggestion
+    from app.services.kb import service
+
+    db, instance, _engine = kb
+    doc = _doc(
+        db,
+        instance,
+        "single-source",
+        entities=[{"name": "Kenya", "entity_type": "Country", "confidence": 0.9}],
+        triples=[],
+        properties=[
+            {
+                "entity": "Kenya",
+                "entity_type": "Country",
+                "property": "population",
+                "value": "285000",
+                "datatype": "integer",
+                "fact_date": "2024-01-01",
+            },
+            {
+                "entity": "Kenya",
+                "entity_type": "Country",
+                "property": "population",
+                "value": "310000",
+                "datatype": "integer",
+                "fact_date": "2024-01-01",
+            },
+        ],
+    )
+    service.index_document(db, instance, doc, actor="test")
+    assert db.query(KBSuggestion).filter(KBSuggestion.suggestion_type == "contradiction").count() == 0

@@ -56,7 +56,7 @@ _STOP_PREFIX = {"has", "is", "the", "a"}
 
 
 class _Node:
-    __slots__ = ("indent", "tag", "attrs", "text", "children")
+    __slots__ = ("indent", "tag", "attrs", "text", "children", "parent")
 
     def __init__(self, indent: int, tag: str, attrs: Dict[str, str], text: str) -> None:
         self.indent = indent
@@ -64,6 +64,7 @@ class _Node:
         self.attrs = attrs
         self.text = text
         self.children: List["_Node"] = []
+        self.parent: Optional["_Node"] = None
 
 
 # ----------------------------------------------------------------------
@@ -106,6 +107,7 @@ def _parse_nodes(body: str) -> List[_Node]:
         while stack and stack[-1].indent >= indent:
             stack.pop()
         if stack:
+            node.parent = stack[-1]
             stack[-1].children.append(node)
         else:
             roots.append(node)
@@ -599,6 +601,24 @@ def _child_entity_name(
 
     key_name, key_value = _key_attribute(node)
     if key_value:
+        # A transaction reference is local to its activity (IATI reuses the same
+        # ref across activities: 309 refs do in the reference file, up to 142
+        # times). Naming the node "Transaction <ref>" collapsed every activity's
+        # transaction with that ref into one node — 283 nodes ended up with
+        # stacked single-valued properties. Scope the identity to the activity.
+        if "transaction" in target_tokens and stack:
+            activity_short = _short_ref(stack[0].get("name") or "")
+            if activity_short:
+                # The same ref also repeats within one activity (up to 26 times
+                # in the reference file), so the occurrence index is the last
+                # distinguisher. Only repeated refs get a suffix: unique ones
+                # keep the readable "Transaction <activity> <ref>" name.
+                ref_counters = state.setdefault("transaction_refs", {})
+                ref_key = (stack[0].get("name"), key_value)
+                ref_counters[ref_key] = ref_counters.get(ref_key, 0) + 1
+                occurrence = ref_counters[ref_key]
+                suffix = f" ({occurrence})" if occurrence > 1 else ""
+                return f"{_humanize_tag(node.tag)} {activity_short} {key_value}{suffix}"[:120]
         return f"{_humanize_tag(node.tag)} {key_value}"[:120]
 
     # Observation-like classes (declared xml binding does not equal the class
@@ -696,19 +716,118 @@ def _root_entity_name(node: _Node, root_type: str, section_label: str) -> str:
     return f"{root_type} 1"
 
 
-def _fact(entity: str, entity_type: str, prop: str, value: Any, datatype: Optional[str] = None) -> Dict[str, Any]:
+def _node_evidence(node: _Node, limit: int = 500) -> str:
+    """The element this fact was read from, rendered compactly as its snippet.
+
+    A structured source has no prose to quote, but a fact with no snippet at all
+    cannot be checked: the reader used to drop the element it read a value from,
+    so 98k facts carried no evidence. The rendered element is the smallest thing
+    a reader (or an agent) can compare the value against.
+    """
+    bits: List[str] = []
+
+    def walk(item: _Node, depth: int) -> None:
+        if depth > 3 or len(bits) > 24:
+            return
+        attrs = " ".join(f'{key}="{value}"' for key, value in item.attrs.items() if value)
+        own = _collapse(item.text)
+        part = item.tag
+        if attrs:
+            part += f" [{attrs}]"
+        if own:
+            part += f": {own}"
+        bits.append(part)
+        for child in item.children[:8]:
+            walk(child, depth + 1)
+
+    walk(node, 0)
+    return _collapse(" | ".join(bits))[:limit]
+
+
+_DATE_ATTRS = ("iso-date", "date")
+
+
+def _node_date(node: _Node, *, _depth: int = 0) -> Optional[str]:
+    """The element's date: an attribute, a ``*-date`` child, a start — or the
+    nearest enclosing period.
+
+    In IATI a ``<target>``/``<actual>`` is a bare element whose dates live on
+    the enclosing ``<period>`` (``period-start``/``period-end``), not on the
+    element itself. Walking up gives those facts their period instead of
+    leaving them dateless.
+    """
+    for key in _DATE_ATTRS:
+        if node.attrs.get(key):
+            return _collapse(node.attrs[key])[:40]
+    for child in node.children:
+        tokens = _ident_tokens(child.tag)
+        if "date" not in tokens and not child.tag.endswith("date"):
+            continue
+        for key in _DATE_ATTRS:
+            if child.attrs.get(key):
+                return _collapse(child.attrs[key])[:40]
+        if child.text:
+            return _collapse(child.text)[:40]
+    if node.attrs.get("year"):
+        return _collapse(node.attrs["year"])[:40]
+    for child in node.children:
+        if child.tag == "period-start":
+            value = child.attrs.get("iso-date") or _collapse(child.text)
+            if value:
+                return _collapse(value)[:40]
+    if node.parent is not None and _depth < 4:
+        return _node_date(node.parent, _depth=_depth + 1)
+    return None
+
+
+def _node_validity(node: _Node, *, _depth: int = 0) -> Tuple[Optional[str], Optional[str]]:
+    """(valid_from, valid_until) from a period element on this node or its parent."""
+    start = end = None
+    for child in node.children:
+        if child.tag == "period-start":
+            start = _collapse(child.attrs.get("iso-date") or child.text) or None
+        elif child.tag == "period-end":
+            end = _collapse(child.attrs.get("iso-date") or child.text) or None
+    if start is None and end is None and node.parent is not None and _depth < 4:
+        return _node_validity(node.parent, _depth=_depth + 1)
+    return start, end
+
+
+def _fact(
+    entity: str,
+    entity_type: str,
+    prop: str,
+    value: Any,
+    datatype: Optional[str] = None,
+    *,
+    source_node: Optional[_Node] = None,
+    fact_date: Optional[str] = None,
+    valid_from: Optional[str] = None,
+    valid_until: Optional[str] = None,
+) -> Dict[str, Any]:
     from app.services.kb.extraction import _datatype_for
 
     text = "" if value is None else str(value)
-    return {
+    fact: Dict[str, Any] = {
         "entity": entity,
         "entity_type": entity_type,
         "property": prop,
         "value": text,
         "datatype": _datatype_for(text, datatype),
-        "fact_date": None,
+        "fact_date": fact_date or (_node_date(source_node) if source_node is not None else None),
         "confidence": 0.85,
     }
+    if source_node is not None:
+        fact["evidence"] = _node_evidence(source_node)
+        fact["evidence_status"] = "unchecked"
+        fact["evidence_method"] = "xml"
+        if valid_from is None and valid_until is None:
+            valid_from, valid_until = _node_validity(source_node)
+    if valid_from:
+        fact["valid_from"] = valid_from
+    if valid_until:
+        fact["valid_until"] = valid_until
+    return fact
 
 
 def _edge(subject: str, subject_type: str, predicate: str, obj: str, obj_type: str) -> Dict[str, Any]:
@@ -737,7 +856,7 @@ def _emit_binding_properties(
         datatype = prop.get("datatype")
         for value in _eval_binding(node, str(binding)):
             result.properties.append(
-                _fact(entity["name"], entity["type"], prop_name, value, datatype)
+                _fact(entity["name"], entity["type"], prop_name, value, datatype, source_node=node)
             )
             emitted.setdefault(prop_name, []).append((value, datatype))
     return emitted
@@ -765,7 +884,7 @@ def _process_entity(
             datatype = (properties.get(prop_name) or {}).get("datatype")
             for value, _ in values:
                 result.properties.append(
-                    _fact(entity["name"], entity["type"], prop_name, value, datatype)
+                    _fact(entity["name"], entity["type"], prop_name, value, datatype, source_node=node)
                 )
                 emitted.setdefault(prop_name, []).append((value, datatype))
 
@@ -786,7 +905,14 @@ def _process_entity(
             index, entity["type"], properties, child
         ):
             result.properties.append(
-                _fact(entity["name"], entity["type"], prop_name, value, prop.get("datatype"))
+                _fact(
+                    entity["name"],
+                    entity["type"],
+                    prop_name,
+                    value,
+                    prop.get("datatype"),
+                    source_node=child,
+                )
             )
 
     for child in node.children:
@@ -896,6 +1022,10 @@ def _dedupe(items: List[Dict[str, Any]], keys: Tuple[str, ...]) -> List[Dict[str
         seen.add(key)
         out.append(item)
     return out
+
+
+def _tokens_of(name: str) -> set:
+    return set(_ident_tokens(name or ""))
 
 
 def extract_outline(

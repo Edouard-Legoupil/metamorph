@@ -54,6 +54,7 @@ from app.models.sql.kb import (
     KBDocumentSource,
     KBDocumentVersion,
     KBEntity,
+    KBFact,
     KBInstance,
     KBOntologyVersion,
     KBReferenceSite,
@@ -5721,6 +5722,251 @@ def _flush_unmapped_queue(
         row.last_seen_at = now()
 
 
+def _strip_document_contribution(
+    db: Session, instance: KBInstance, doc: KBRegistryDocument, *, actor: str
+) -> Dict[str, Any]:
+    """Strip what this document previously put into the graph, before re-indexing.
+
+    Re-extraction is documented as "re-running replaces the derived facts", but
+    indexing only added: after re-extracting the IATI file the graph held both
+    the old 2,217 transaction nodes (with their evidence-less facts) and the new
+    ones, old IndicatorObservation nodes stayed beside the new graph, and each
+    re-run duplicated the document's facts. This removes this document's prior
+    contribution so the new indexing pass writes a clean replacement:
+
+    * facts in an entity's property history whose source is this document are
+      dropped;
+    * relationships whose only source was this document are deleted, shared
+      ones lose this document from their provenance;
+    * this document's ``kb_facts`` rows are deleted.
+
+    Entities themselves are NOT deleted here: a node the new extraction still
+    produces must keep its id and curation. Nodes left with no source and no
+    facts are returned as candidates; ``_prune_orphaned_entities`` deletes only
+    those that the new indexing pass did not re-attach.
+
+    Bulk statements throughout: a document can own tens of thousands of edges,
+    nodes and facts, and one ORM delete per row is minutes of round-trips.
+    """
+    result: Dict[str, Any] = {
+        "entities_stripped": 0,
+        "relationships_deleted": 0,
+        "facts_deleted": 0,
+        "orphan_candidates": [],
+    }
+    result["orphan_candidates"] = _strip_document_rows(db, instance, doc, result)
+    _audit(
+        db,
+        instance.id,
+        "document_contribution_retired",
+        actor=actor,
+        target_type="document",
+        target_id=doc.id,
+        detail={
+            key: value
+            for key, value in result.items()
+            if key != "orphan_candidates"
+        },
+    )
+    return result
+
+
+def _strip_document_rows(
+    db: Session, instance: KBInstance, doc: KBRegistryDocument, result: Dict[str, Any]
+) -> List[str]:
+    rel_rows = (
+        db.query(
+            KBRelationship.id,
+            KBRelationship.subject_id,
+            KBRelationship.object_id,
+            KBRelationship.provenance,
+        )
+        .filter(KBRelationship.instance_id == instance.id)
+        .all()
+    )
+    rel_delete_ids: List[str] = []
+    for rel_id, _subject_id, _object_id, provenance in rel_rows:
+        prov = dict(provenance or {})
+        docs = list(prov.get("documents") or [])
+        if doc.id not in docs:
+            continue
+        remaining = [d for d in docs if d != doc.id]
+        if not remaining:
+            rel_delete_ids.append(rel_id)
+        else:
+            prov["documents"] = remaining
+            db.query(KBRelationship).filter(KBRelationship.id == rel_id).update(
+                {"provenance": prov}, synchronize_session=False
+            )
+    for chunk in _rows_chunks(rel_delete_ids, 400):
+        db.query(KBRelationship).filter(KBRelationship.id.in_(chunk)).delete(
+            synchronize_session=False
+        )
+    result["relationships_deleted"] = len(rel_delete_ids)
+
+    entities = (
+        db.query(KBEntity)
+        .filter(KBEntity.instance_id == instance.id)
+        .all()
+    )
+    candidate_ids: List[str] = []
+    for entity in entities:
+        prov = dict(entity.provenance or {})
+        docs = list(prov.get("documents") or [])
+        if doc.id not in docs:
+            continue
+        remaining_docs = [d for d in docs if d != doc.id]
+        props = dict(entity.properties or {})
+        for prop_name, raw in list(props.items()):
+            entries = raw if isinstance(raw, list) else [raw]
+            kept = [
+                f for f in entries
+                if not (isinstance(f, dict) and f.get("source_document_id") == doc.id)
+            ]
+            if kept:
+                props[prop_name] = kept
+            else:
+                props.pop(prop_name, None)
+        prov["documents"] = remaining_docs
+        if isinstance(prov.get("sources"), list):
+            prov["sources"] = [
+                s for s in prov["sources"]
+                if not (isinstance(s, dict) and s.get("document_id") == doc.id)
+            ][-50:]
+        prov["orphaned_documents"] = [
+            d for d in (prov.get("orphaned_documents") or []) if d != doc.id
+        ]
+        entity.properties = props
+        entity.provenance = prov
+        result["entities_stripped"] += 1
+        if not remaining_docs and not props:
+            candidate_ids.append(entity.id)
+
+    result["facts_deleted"] = (
+        db.query(KBFact)
+        .filter(
+            KBFact.instance_id == instance.id,
+            KBFact.source_document_id == doc.id,
+        )
+        .delete(synchronize_session=False)
+    )
+    db.flush()
+    return candidate_ids
+
+
+def _prune_orphaned_entities(
+    db: Session,
+    instance: KBInstance,
+    candidate_ids: Sequence[str],
+    *,
+    actor: str,
+) -> Dict[str, Any]:
+    """Delete the stripped entities the new indexing pass did not re-attach.
+
+    Only ``proposed`` nodes no card uses are deleted; a curated node is kept.
+    """
+    outcome: Dict[str, Any] = {
+        "entities_deleted": 0,
+        "suggestions_dismissed": 0,
+    }
+    if not candidate_ids:
+        return outcome
+    carded = {
+        row[0]
+        for row in db.query(KBWikiPage.entity_id)
+        .filter(
+            KBWikiPage.instance_id == instance.id,
+            KBWikiPage.entity_id.isnot(None),
+        )
+        .all()
+    }
+    carded.update(
+        eid
+        for (linked,) in db.query(KBWikiPage.linked_entity_ids)
+        .filter(KBWikiPage.instance_id == instance.id)
+        .all()
+        for eid in (linked or [])
+    )
+    edge_entities = set()
+    for subject_id, object_id in (
+        db.query(KBRelationship.subject_id, KBRelationship.object_id)
+        .filter(KBRelationship.instance_id == instance.id)
+        .all()
+    ):
+        edge_entities.add(subject_id)
+        edge_entities.add(object_id)
+
+    doomed_ids: List[str] = []
+    for entity in (
+        db.query(KBEntity)
+        .filter(
+            KBEntity.instance_id == instance.id,
+            KBEntity.id.in_(list(candidate_ids)),
+        )
+        .all()
+    ):
+        prov = entity.provenance or {}
+        if (
+            (prov.get("documents") or [])
+            or entity.properties
+            or entity.id in edge_entities
+            or (entity.status or "proposed") != "proposed"
+            or entity.id in carded
+        ):
+            continue
+        doomed_ids.append(entity.id)
+
+    if not doomed_ids:
+        return outcome
+    doomed_set = set(doomed_ids)
+    open_suggestions = (
+        db.query(KBSuggestion)
+        .filter(
+            KBSuggestion.instance_id == instance.id,
+            KBSuggestion.status.in_(["pending", "approved"]),
+        )
+        .all()
+    )
+    for suggestion in open_suggestions:
+        payload = suggestion.payload or {}
+        referenced = {
+            suggestion.entity_id,
+            payload.get("entity_id"),
+            payload.get("target_id"),
+            payload.get("source_id"),
+        }
+        referenced.discard(None)
+        if referenced & doomed_set:
+            suggestion.status = "dismissed"
+            suggestion.resolved_at = now()
+            suggestion.resolved_by = "maintenance"
+            suggestion.resolution_reason = (
+                "Withdrawn: the entity it concerned came only from a document "
+                "whose re-extraction no longer produces it."
+            )
+            outcome["suggestions_dismissed"] += 1
+    db.flush()
+    for chunk in _rows_chunks(doomed_ids, 400):
+        db.query(KBEntity).filter(KBEntity.id.in_(chunk)).delete(
+            synchronize_session=False
+        )
+    outcome["entities_deleted"] = len(doomed_ids)
+    _audit(
+        db,
+        instance.id,
+        "orphan_entities_pruned",
+        actor=actor,
+        target_type="entity",
+        target_id=None,
+        detail={
+            "entities": outcome["entities_deleted"],
+            "suggestions_dismissed": outcome["suggestions_dismissed"],
+            "reason": "document re-extraction no longer produces these nodes",
+        },
+    )
+    return outcome
+
+
 def index_document(
     db: Session,
     instance: KBInstance,
@@ -5740,6 +5986,21 @@ def index_document(
             on_progress(stage, done, total)
 
     report("preparing graph indexing", 0, 1)
+
+    # A re-index replaces this document's derived contribution instead of
+    # stacking a second copy on top of it. Entities are stripped here and
+    # pruned after the new pass, so a node still produced keeps its id.
+    retirement: Optional[Dict[str, Any]] = None
+    orphan_candidates: List[str] = []
+    # The key is present (often None, cleared by extraction) whenever the
+    # document has been indexed before; absent on a document's first index.
+    if force and "graph_registration" in (doc.crawl_metadata or {}):
+        report("retiring the document's previous graph contribution", 0, 1)
+        stripped = _strip_document_contribution(db, instance, doc, actor=actor)
+        orphan_candidates = list(stripped.pop("orphan_candidates", []) or [])
+        retirement = stripped
+        db.flush()
+        report("retiring the document's previous graph contribution", 1, 1)
 
     # A fresh candidate cache for this document: the run adds nodes, and the
     # cache must reflect the ones already created inside it.
@@ -6214,6 +6475,11 @@ def index_document(
         matched = False
         for previous in history:
             if str(previous.get("value")) == str(value):
+                # Same value: refresh this run's metadata onto the kept record.
+                # Keeping the old entry verbatim meant a re-extraction written
+                # before evidence existed never gained its snippet, date or
+                # validity — 41k facts stayed evidence-less after re-extraction.
+                previous.update({key: item for key, item in fact.items() if key != "value"})
                 previous["stale"] = False
                 matched = True
                 break
@@ -6256,6 +6522,13 @@ def index_document(
     _flush_unmapped_queue(db, instance.id, unmapped_queue)
     report("finalising graph registration", 0, 1)
 
+    if orphan_candidates:
+        report("pruning nodes the document no longer produces", 0, 1)
+        pruned = _prune_orphaned_entities(db, instance, orphan_candidates, actor=actor)
+        if retirement is not None:
+            retirement.update(pruned)
+        report("pruning nodes the document no longer produces", 1, 1)
+
     withheld = {
         "entities": declared_before[0] - len(declared_entities),
         "triples": declared_before[1] - len(triples),
@@ -6280,6 +6553,9 @@ def index_document(
         "indexed": True,
         "graph_registration": registration,
     }
+    if retirement is not None:
+        retirement.setdefault("entities_deleted", 0)
+        retirement.setdefault("suggestions_dismissed", 0)
     doc.extraction_state = "extracted" if extraction else doc.extraction_state
     _audit(
         db,
@@ -6292,6 +6568,7 @@ def index_document(
             "entities": entities_created,
             "relationships": relationships_created,
             "withheld": withheld,
+            "retired": retirement,
         },
     )
     report("graph indexing complete", 1, 1)
@@ -6301,6 +6578,7 @@ def index_document(
         "skipped": False,
         "entities": entities_created,
         "relationships": relationships_created,
+        "retired": retirement,
     }
 
 
@@ -6905,6 +7183,7 @@ def _apply_property_fact(
     # other starts is change over time, so the older fact is stale.
     for previous in history:
         if str(previous.get("value")) == str(value):
+            previous.update({key: item for key, item in fact.items() if key != "value"})
             previous["stale"] = False
             properties[prop_name] = history
             entity.properties = properties
@@ -7210,6 +7489,16 @@ def _record_contradiction(
     confidence: Optional[float] = None,
 ) -> None:
     """Queue a disagreement seen while indexing a new fact."""
+    # Two values from the same document are the extractor disagreeing with
+    # itself, not two sources disagreeing — the same policy the scan applies
+    # (``doc_count < 2`` is suppressed there). IATI's *period* observations and
+    # repeated aid-type elements produce exactly this shape: one document
+    # carries several values for a property the ontology calls single-valued,
+    # and recording each pair queued 120k questions no curator could answer.
+    existing_doc = str(existing.get("source_document_id") or "")
+    incoming_doc = str(incoming.get("source_document_id") or "")
+    if existing_doc and existing_doc == incoming_doc:
+        return
     if _contradiction_known(db, instance, entity, prop_name, [existing, incoming]):
         return
     if confidence is None:

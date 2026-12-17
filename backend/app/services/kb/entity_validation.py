@@ -579,6 +579,15 @@ def validate_name(
     if entity_key == "disaggregationdimension":
         reason = _validate_disaggregation_dimension(text)
         return NameVerdict(reason is None, reason or "")
+    if "transaction" in entity_key:
+        # A transaction node is a generated record keyed by (activity, ref):
+        # "Transaction AME-RB 22-GOV-DK-001". The generic six-word ceiling and
+        # clause guard are about prose names and rejected 3,310 of 4,552
+        # transactions from one IATI export (and "AME-CAN" tripped the finite
+        # verb "can"). Keep the universal shape guards: bounded, readable,
+        # balanced brackets, not empty.
+        reason = _validate_generated_record(text, "transaction", 180, 20)
+        return NameVerdict(reason is None, reason or "")
     if len(text) > 120:
         return NameVerdict(False, "name is longer than 120 characters")
     # ``_trim_name`` already bounds a captured name to six words; anything

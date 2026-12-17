@@ -190,3 +190,13 @@ def test_a_generic_phrase_stays_generic():
     """"US activities" is not an entity, whatever the acronym in front of it."""
     assert not validate_name("US activities", "Programme").ok
     assert not validate_name("Cluster team", "Organisation").ok
+
+
+def test_an_activity_scoped_transaction_name_survives_validation():
+    """A transaction node is a generated record: "Transaction <activity> <ref>"
+    has more than six words (activity code + ref), which the prose name ceiling
+    rejected — 3,310 of 4,552 transactions in one IATI export."""
+    assert validate_name("Transaction AME-RB 22-GOV-DK-001", "IATITransaction").ok
+    assert validate_name("Transaction AME-CAN 1", "IATITransaction").ok
+    assert validate_name("Transaction 2025-EHGL 25-NAP-AU-002 (6)", "IATITransaction").ok
+    assert not validate_name("", "IATITransaction").ok
