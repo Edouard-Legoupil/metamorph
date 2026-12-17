@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Withdraw pending merge proposals that name siblings or dead entities.
+"""Withdraw pending merge proposals that the current rules would not produce.
 
-The merge queue filled with two kinds of noise that the fixed guard no longer
+The merge queue filled with kinds of noise that the fixed guard no longer
 produces:
 
 * **Orphans** — the source or target node no longer exists (the graph was
@@ -12,6 +12,9 @@ produces:
   ``Transaction 24-GOV-ES-004``. They differ by an ordinal or an identifier
   token and name different rows, not aliases. ``service._names_related`` now
   rejects these, so they would not be proposed again.
+* **Unreviewed** — similarity-only proposals queued before the second-turn
+  review existed (or whose stored review did not confirm the merge). Such a
+  suggestion has no ``payload.review`` with verdict ``merge``.
 
 Suggestions are **dismissed, not deleted**: the queue is a record of what the
 system proposed, and "proposed and then withdrawn because the rule was wrong" is
@@ -47,6 +50,7 @@ def withdraw(instance_id: str, *, apply: bool) -> dict:
         "pending_merges": 0,
         "orphaned": 0,
         "siblings": 0,
+        "unreviewed": 0,
         "kept": 0,
         "withdrawn": 0,
         "examples": [],
@@ -85,6 +89,12 @@ def withdraw(instance_id: str, *, apply: bool) -> dict:
             siblings = not orphaned and bool(source_name) and bool(target_name) and not service._names_related(
                 source_name, target_name
             )
+            review = payload.get("review") if isinstance(payload.get("review"), dict) else None
+            unreviewed = (
+                not orphaned
+                and not siblings
+                and str((review or {}).get("verdict") or "").lower() != "merge"
+            )
             if orphaned:
                 report["orphaned"] += 1
                 reason = "the entity this merge named no longer exists"
@@ -94,13 +104,27 @@ def withdraw(instance_id: str, *, apply: bool) -> dict:
                     "the two names are siblings (ordinal or identifier), not aliases; "
                     "the merge guard no longer proposes them"
                 )
+            elif unreviewed:
+                report["unreviewed"] += 1
+                reason = (
+                    "the proposal predates the second-turn merge review (or its "
+                    "review did not confirm the merge); similarity alone does not "
+                    "queue a merge any more"
+                )
             else:
                 report["kept"] += 1
                 continue
             doomed.append((suggestion, reason))
             if len(report["examples"]) < 25:
                 report["examples"].append(
-                    {"title": suggestion.title, "because": "orphaned" if orphaned else "siblings"}
+                    {
+                        "title": suggestion.title,
+                        "because": (
+                            "orphaned" if orphaned
+                            else "siblings" if siblings
+                            else "unreviewed"
+                        ),
+                    }
                 )
 
         if not apply:
@@ -125,6 +149,7 @@ def withdraw(instance_id: str, *, apply: bool) -> dict:
                 "pending_merges": report["pending_merges"],
                 "orphaned": report["orphaned"],
                 "siblings": report["siblings"],
+                "unreviewed": report["unreviewed"],
                 "withdrawn": report["withdrawn"],
                 "kept": report["kept"],
             },
@@ -145,6 +170,7 @@ def main() -> int:
         "pending_merges",
         "orphaned",
         "siblings",
+        "unreviewed",
         "kept",
         "withdrawn",
     ):

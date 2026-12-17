@@ -244,7 +244,7 @@ as a fallback for databases before the backfill.
 | Re-derive the graph from the registry | `scripts/rebuild_knowledge_graph.py` |
 | Re-extract documents that yielded nothing | `scripts/reindex_documents.py` |
 | Reject nodes that cannot be of their type | `scripts/reject_invalid_entities.py` (also run by the rebuild) |
-| Withdraw noisy pending merge suggestions | `scripts/withdraw_merge_suggestions.py --instance kbi_...` (dry run; `--apply` dismisses orphans and ordinal/identifier siblings) |
+| Withdraw noisy pending merge suggestions | `scripts/withdraw_merge_suggestions.py --instance kbi_...` (dry run; `--apply` dismisses orphans, ordinal/identifier siblings, and unreviewed pre-review proposals) |
 | Promote widely attested names | `POST …/mentions/promote` |
 | Traverse | `GET …/graph`, `kb_related_entities` (MCP) |
 

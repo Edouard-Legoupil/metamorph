@@ -114,8 +114,10 @@ many documents mention it.
   separator: `24-GOV-US-013`, `AME-RB`, `2025`) name different rows and are not
   proposed as aliases; a paraphrase that changes at most one ordinary word per
   side still is. `scripts/withdraw_merge_suggestions.py --instance kbi_...`
-  reports pending merges whose nodes no longer exist or whose names the guard now
-  rejects, and `--apply` dismisses them (dismissed, not deleted, and audited).
+  reports pending merges whose nodes no longer exist, whose names the guard now
+  rejects, or that never passed the second-turn review (a pending suggestion
+  whose `payload.review.verdict` is not `merge`), and `--apply` dismisses them
+  (dismissed, not deleted, and audited).
 - **Evidence quotes are verified before a model fact enters the graph.** Every
   model-extracted fact carries its quote and verification status; a quote not
   found in the source chunk is held as `evidence_not_found`, and the modal shows
