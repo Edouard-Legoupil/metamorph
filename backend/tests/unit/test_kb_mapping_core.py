@@ -167,6 +167,29 @@ def test_an_orphaned_component_is_refused_rather_than_dropped(kb):
         )
 
 
+def test_none_parent_means_top_level_not_a_component_called_none(kb):
+    """A pasted vocabulary writes ``None`` for a top-level parent.
+
+    Regression: the literal string was treated as a parent code, so every
+    top-level row failed with "parents that are not in this framework: None".
+    """
+    db, instance = kb
+    created = frameworks.create_framework(db, instance, name="SRF")
+    counts = frameworks.add_components(
+        db,
+        instance,
+        created["id"],
+        [
+            frameworks.ComponentSpec("IMPACT1", "Protection", level=1, parent_code="None"),
+            frameworks.ComponentSpec("OA1", "Access to territory", level=2, parent_code="impact1"),
+        ],
+    )
+    assert counts["components_added"] == 2
+    rows = {row["code"]: row for row in frameworks.components(db, instance.id, created["id"])}
+    assert rows["IMPACT1"]["parent_id"] is None
+    assert rows["OA1"]["parent_id"] == rows["IMPACT1"]["id"]
+
+
 def test_a_published_framework_cannot_be_edited(kb):
     db, instance = kb
     published = _published_framework(

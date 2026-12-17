@@ -14,7 +14,7 @@ import type { KBInstance } from "../WorkspacePage";
  * ("which of our documents are evidence for objective X?").
  *
  * The workflow on this screen is the whole capability:
- *   1. define a draft framework (create it or import an iomeval vocabulary),
+ *   1. define a draft framework (create it or import a vocabulary),
  *   2. add its components and publish the version (immutable once published),
  *   3. choose documents and run a scoring pass,
  *   4. read the score, the relevance band and the quoted passage the score
@@ -134,6 +134,130 @@ const FRAMEWORK_STATUS_TONE: Record<string, string> = {
 function bandTone(band?: string | null): string {
   if (!band) return "";
   return BAND_TONE[band] ?? "";
+}
+
+// Tokens that mean "no value" in pasted pipe-separated rows. Spreadsheet exports
+// and hand-written lists write None/null/– for an empty parent or level; taking
+// them literally made every row reference a parent component called "None".
+const BLANK_TOKENS = new Set(["", "none", "null", "nil", "n/a", "na", "-", "–", "—"]);
+
+function cleanToken(value?: string | null): string | undefined {
+  const cleaned = (value ?? "").trim();
+  if (!cleaned || BLANK_TOKENS.has(cleaned.toLowerCase())) return undefined;
+  return cleaned;
+}
+
+export interface ParsedComponent {
+  code: string;
+  title: string;
+  description: string | null;
+  level: number;
+  parent_code: string | null;
+  metadata?: Record<string, any>;
+}
+
+/**
+ * Parse the bulk-add textarea: one component per line,
+ * ``code | title | description | level | parent code``.
+ *
+ * Forgiving on purpose, because pasted vocabularies vary:
+ * - ``None``, ``null``, ``-``, ``—`` and blanks mean "absent" (no parent / no level);
+ * - a non-numeric level column (``Impact``, ``Outcome``, ``Enabling``) is kept as
+ *   ``metadata.kind`` and the numeric level is inferred from the parent chain
+ *   (top level = 1, child = parent + 1);
+ * - parent codes resolve case-insensitively against the pasted rows and the
+ *   framework's existing components;
+ * - a parent that is nowhere in the framework is refused here with the row and
+ *   the unknown code, instead of the opaque list of every unresolved parent.
+ */
+export function parseComponentLines(
+  text: string,
+  existing: Array<string | { code: string; level: number }> = []
+): ParsedComponent[] {
+  const rows = text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => (line.includes("|") ? line.split("|") : line.split("\t")).map((part) => part.trim()))
+    .filter((parts) => cleanToken(parts[0]));
+
+  const raw = rows.map((parts) => {
+    const code = cleanToken(parts[0]) as string;
+    const levelToken = cleanToken(parts[3]);
+    const numericLevel = levelToken && /^\d+$/.test(levelToken) ? Number(levelToken) : undefined;
+    const kind = levelToken && numericLevel === undefined ? levelToken : undefined;
+    return {
+      code,
+      title: cleanToken(parts[1]) || code,
+      description: cleanToken(parts[2]) || null,
+      explicitLevel: numericLevel,
+      kind,
+      parent: cleanToken(parts[4]),
+    };
+  });
+
+  const existingLevels = new Map<string, number>();
+  for (const item of existing) {
+    if (typeof item === "string") existingLevels.set(item.toUpperCase(), 1);
+    else existingLevels.set(item.code.toUpperCase(), Number(item.level || 1));
+  }
+  const byCode = new Map<string, (typeof raw)[number]>();
+  for (const item of raw) byCode.set(item.code.toUpperCase(), item);
+  const known = new Set<string>([
+    ...existingLevels.keys(),
+    ...Array.from(byCode.keys()),
+  ]);
+
+  const missing: string[] = [];
+  for (const item of raw) {
+    if (!item.parent) continue;
+    if (item.parent.toUpperCase() === item.code.toUpperCase()) {
+      throw new Error(`Component ${item.code} cannot be its own parent.`);
+    }
+    if (!known.has(item.parent.toUpperCase())) {
+      missing.push(`${item.code} → ${item.parent}`);
+    }
+  }
+  if (missing.length > 0) {
+    throw new Error(
+      `These rows name a parent that is not in this framework: ${missing.join(", ")}. ` +
+        "Check the last column (parent code), or add the parent row first."
+    );
+  }
+
+  const levelCache = new Map<string, number>();
+  const resolveLevel = (item: (typeof raw)[number], stack: string[]): number => {
+    const key = item.code.toUpperCase();
+    const cached = levelCache.get(key);
+    if (cached !== undefined) return cached;
+    if (stack.includes(key)) {
+      throw new Error(`Component parent references form a cycle: ${[...stack, key].join(" → ")}.`);
+    }
+    if (item.explicitLevel !== undefined) {
+      const level = Math.max(1, Math.min(10, item.explicitLevel));
+      levelCache.set(key, level);
+      return level;
+    }
+    const parentKey = item.parent?.toUpperCase();
+    const parent = parentKey ? byCode.get(parentKey) : undefined;
+    let level = 1;
+    if (parent) {
+      level = Math.min(10, resolveLevel(parent, [...stack, key]) + 1);
+    } else if (parentKey) {
+      level = Math.min(10, (existingLevels.get(parentKey) ?? 1) + 1);
+    }
+    levelCache.set(key, level);
+    return level;
+  };
+
+  return raw.map((item) => ({
+    code: item.code,
+    title: item.title,
+    description: item.description,
+    level: resolveLevel(item, []),
+    parent_code: item.parent || null,
+    ...(item.kind ? { metadata: { kind: item.kind } } : {}),
+  }));
 }
 
 export default function FrameworksPanel({
@@ -529,21 +653,10 @@ export default function FrameworksPanel({
     setError(null);
     setNotice(null);
     try {
-      const parsed = componentsText
-        .split("\n")
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .map((line) => {
-          const [code, title, description, level, parent] = line.split("|").map((part) => part.trim());
-          return {
-            code,
-            title: title || code,
-            description: description || null,
-            level: Number(level || 1) || 1,
-            parent_code: parent || null,
-          };
-        })
-        .filter((item) => item.code);
+      const parsed = parseComponentLines(
+        componentsText,
+        components.map((component) => ({ code: component.code, level: component.level }))
+      );
       if (parsed.length === 0) return;
       const data = await kbPost<{ added: { components?: number; links?: number } }>(
         `/instances/${instance.id}/frameworks/${detail.id}/components`,
@@ -873,7 +986,7 @@ export default function FrameworksPanel({
               </div>
             </form>
             <form onSubmit={importFramework} style={{ display: "grid", gap: "var(--space-2)" }}>
-              <h4 style={{ margin: 0 }}>Or import an iomeval vocabulary directory (server-side)</h4>
+              <h4 style={{ margin: 0 }}>Or import a vocabulary directory (server-side)</h4>
               <p className="ds-field__hint" style={{ margin: 0 }}>
                 The directory is read once; the import creates the framework, its components and crosswalk links, and publishes the version.
               </p>
@@ -924,7 +1037,7 @@ export default function FrameworksPanel({
             <i className="fa-solid fa-bullseye" aria-hidden="true" />
             <p>No framework yet.</p>
             <p className="ds-field__hint">
-              Create one here, or import a published vocabulary (iomeval files) to start classifying documents.
+              Create one here, or import a published vocabulary to start classifying documents.
             </p>
           </div>
         ) : (
@@ -1251,6 +1364,12 @@ export default function FrameworksPanel({
                     style={{ width: "100%", fontFamily: "ui-monospace, monospace" }}
                   />
                 </label>
+                <p className="ds-field__hint" style={{ margin: "var(--space-1) 0 0" }}>
+                  The last two columns are the level and the parent code. Write <code>None</code> (or
+                  leave a cell blank) for a top-level component. If the level cell holds a label such as
+                  <em> Impact</em> or <em>Outcome</em>, it is kept as the component's kind and the level is
+                  inferred from the parent chain.
+                </p>
                 <button type="submit" className="ds-btn ds-btn--secondary ds-btn--sm" disabled={busy || !componentsText.trim()} style={{ marginTop: "var(--space-1)" }}>
                   <i className="fa-solid fa-plus" aria-hidden="true" /> Add components
                 </button>

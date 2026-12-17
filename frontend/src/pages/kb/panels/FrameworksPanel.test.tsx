@@ -30,7 +30,7 @@ vi.mock("../kbApi", () => ({
   formatDate: (value: any) => value || "—",
 }));
 
-import FrameworksPanel from "./FrameworksPanel";
+import FrameworksPanel, { parseComponentLines } from "./FrameworksPanel";
 
 function renderPanel(node: React.ReactElement) {
   return render(<MemoryRouter>{node}</MemoryRouter>);
@@ -571,5 +571,56 @@ describe("FrameworksPanel", () => {
         source_url: undefined,
       })
     );
+  });
+
+  it("accepts None as an absent parent and infers levels from parent links", () => {
+    const parsed = parseComponentLines(
+      [
+        "IMPACT1 | Attaining favourable protection environments | Intended changes | Impact | None",
+        "OA1 | Access to territory | Interventions to ensure access | Outcome | IMPACT1",
+        "EA17 | Systems and processes | Enhancing institutional systems | Enabling | None",
+      ].join("\n")
+    );
+    expect(parsed).toEqual([
+      {
+        code: "IMPACT1",
+        title: "Attaining favourable protection environments",
+        description: "Intended changes",
+        level: 1,
+        parent_code: null,
+        metadata: { kind: "Impact" },
+      },
+      {
+        code: "OA1",
+        title: "Access to territory",
+        description: "Interventions to ensure access",
+        level: 2,
+        parent_code: "IMPACT1",
+        metadata: { kind: "Outcome" },
+      },
+      {
+        code: "EA17",
+        title: "Systems and processes",
+        description: "Enhancing institutional systems",
+        level: 1,
+        parent_code: null,
+        metadata: { kind: "Enabling" },
+      },
+    ]);
+  });
+
+  it("refuses a parent that is not in the pasted rows, naming the row and the code", () => {
+    expect(() =>
+      parseComponentLines("OA1 | Access to territory | Interventions | Outcome | IMPACT9")
+    ).toThrow(/OA1 → IMPACT9/);
+  });
+
+  it("resolves a pasted parent against components already in the framework", () => {
+    const parsed = parseComponentLines(
+      "OA1 | Access to territory | Interventions | Outcome | IMPACT1",
+      [{ code: "IMPACT1", level: 1 }]
+    );
+    expect(parsed[0].parent_code).toBe("IMPACT1");
+    expect(parsed[0].level).toBe(2);
   });
 });

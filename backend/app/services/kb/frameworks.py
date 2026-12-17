@@ -189,11 +189,19 @@ def add_components(
         )
 
     by_code: Dict[str, KBFrameworkComponent] = {
-        row.code: row
+        row.code.upper(): row
         for row in db.query(KBFrameworkComponent)
         .filter(KBFrameworkComponent.framework_id == framework.id)
         .all()
     }
+    # Pasted vocabularies use None/null/– for "no parent"; keep that meaning on
+    # the server too so a direct API caller gets the same result as the panel.
+    blank_parents = {"", "none", "null", "nil", "n/a", "na", "-", "–", "—"}
+
+    def _parent_code(spec: ComponentSpec) -> Optional[str]:
+        raw = (spec.parent_code or "").strip()
+        return None if raw.lower() in blank_parents else raw
+
     added = 0
     # Repeat until no further progress: a child may be declared before its parent,
     # and a grandchild before its own parent has been reached. A single pass left
@@ -204,10 +212,12 @@ def add_components(
         remaining: List[ComponentSpec] = []
         progress = False
         for spec in pending:
-            if spec.code in by_code:
+            code_key = spec.code.upper()
+            if code_key in by_code:
                 continue
-            parent = by_code.get(spec.parent_code) if spec.parent_code else None
-            if spec.parent_code and parent is None:
+            parent_code = _parent_code(spec)
+            parent = by_code.get(parent_code.upper()) if parent_code else None
+            if parent_code and parent is None:
                 remaining.append(spec)
                 continue
             row = KBFrameworkComponent(
@@ -223,7 +233,7 @@ def add_components(
             )
             db.add(row)
             db.flush()
-            by_code[spec.code] = row
+            by_code[code_key] = row
             added += 1
             progress = True
         if not progress:
@@ -233,7 +243,13 @@ def add_components(
     if pending:
         # A parent that never appears is a broken vocabulary. Dropping the
         # orphan would publish a framework that silently lacks part of itself.
-        missing = sorted({spec.parent_code for spec in pending if spec.parent_code})
+        missing = sorted(
+            {
+                f"{spec.code} → {_parent_code(spec)}"
+                for spec in pending
+                if _parent_code(spec)
+            }
+        )
         db.rollback()
         raise ValueError(
             "components reference parents that are not in this framework: "
@@ -242,7 +258,7 @@ def add_components(
 
     linked = 0
     for from_code, to_code, link_type in links or []:
-        source, target = by_code.get(from_code), by_code.get(to_code)
+        source, target = by_code.get(from_code.upper()), by_code.get(to_code.upper())
         if source is None or target is None:
             continue
         exists = (
