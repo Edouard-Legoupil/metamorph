@@ -114,10 +114,24 @@ def _run_pipeline(
     result = service.run_pipeline(
         db, instance, actor=params.get("actor") or "pipeline", on_progress=on_progress
     )
+    # run_pipeline returns stage blocks (``ingestion``, ``indexing``,
+    # ``suggestions_created``, ``auto_accept``, ``cards_refreshed``); the job row
+    # is the only place a caller reads the outcome, so expose the counts under
+    # the keys the progress panel expects. Reading result["ingested"] here (a key
+    # the service never returned) recorded null/0 after a pipeline that had
+    # actually worked.
+    ingestion = result.get("ingestion") or {}
+    indexing = result.get("indexing") or {}
+    auto = result.get("auto_accept") or {}
+    suggestions = result.get("suggestions_created")
     return {
-        "ingested": result.get("ingested"),
-        "indexed": result.get("indexed"),
-        "suggestions": len(result.get("suggestions") or []),
+        "ingested": ingestion.get("ingested"),
+        "ingest_results": ingestion.get("results"),
+        "indexed": indexing.get("indexed"),
+        "suggestions": len(suggestions) if isinstance(suggestions, list) else int(suggestions or 0),
+        "auto_accepted": auto.get("auto_accepted", auto.get("accepted")),
+        "cards_refreshed": result.get("cards_refreshed"),
+        "cards_needing_review": result.get("cards_needing_review"),
     }
 
 

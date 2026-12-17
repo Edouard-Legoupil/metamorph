@@ -152,9 +152,10 @@ NUMBER_RANGES: Dict[str, Tuple[Optional[float], Optional[float]]] = {
     "AUTH_LOCKOUT_MINUTES": (1, None),
     "RATE_LIMIT_REQUESTS_PER_MINUTE": (0, None),
     "RATE_LIMIT_AUTH_PER_MINUTE": (0, None),
-    "KB_EXTRACTION_LLM_MAX_CHUNKS": (1, None),
+    "KB_EXTRACTION_LLM_MAX_CHUNKS": (0, None),
     "KB_EXTRACTION_LLM_CHUNK_TOKENS": (1, None),
-    "KB_EXTRACTION_LLM_BUDGET_SECONDS": (1, None),
+    "KB_EXTRACTION_LLM_BUDGET_SECONDS": (0, None),
+    "KB_EXTRACTION_LLM_AUTO_BUDGET_CAP_SECONDS": (1, None),
     "KB_EXTRACTION_TIMEOUT": (1, None),
     "KB_EXTRACTION_MAX_CHARS": (1, None),
     "KB_EXTRACTION_MAX_TOKENS": (1, None),
@@ -435,14 +436,22 @@ CATALOG: Tuple[SettingSpec, ...] = (
     _s("KB_EXTRACTION_LLM_CHUNK_TOKENS", "450", "extraction", "int",
        "Token budget per chunk read by the model pass; chunks come from the same "
        "chunker the embedding index uses."),
-    _s("KB_EXTRACTION_LLM_MAX_CHUNKS", "40", "extraction", "int",
+    _s("KB_EXTRACTION_LLM_MAX_CHUNKS", "0", "extraction", "int",
        "Maximum chunks the model pass reads per document, prioritised by likely "
-       "fact density. Raised from 8 to 40 so an ordinary report is read end to "
-       "end; coverage is recorded in the document's extraction metadata."),
-    _s("KB_EXTRACTION_LLM_BUDGET_SECONDS", "1200", "extraction", "float",
-       "Wall-clock ceiling in seconds for the model pass over one document. When "
-       "it expires the pass stops and records stopped_for_time in coverage. "
-       "Measured ~13s per chunk, so 1,200s allows roughly 90 chunks."),
+       "fact density. 0 = auto: read every chunk the document has, limited only "
+       "by the time budget. An explicit positive value is a hard ceiling."),
+    _s("KB_EXTRACTION_LLM_BUDGET_SECONDS", "0", "extraction", "float",
+       "Wall-clock ceiling in seconds for the model pass over one document. "
+       "0 = auto: derived per document from its chunk count and the measured "
+       "median latency of recent extraction calls (~45 s per fresh chunk on the "
+       "reference deployment), with 25% headroom and capped by "
+       "KB_EXTRACTION_LLM_AUTO_BUDGET_CAP_SECONDS. When it expires the pass "
+       "stops and records stopped_for_time in coverage."),
+    _s("KB_EXTRACTION_LLM_AUTO_BUDGET_CAP_SECONDS", "7200", "extraction", "float",
+       "Hard ceiling in seconds on the auto-derived model time budget for one "
+       "document, so a pathological document cannot occupy the single-lane "
+       "model queue indefinitely. 7,200 s covers a ~120-chunk handbook at the "
+       "measured latency with margin."),
     _s("KB_EXTRACTION_CHUNK_ENTITIES", "6", "extraction", "int",
        "Maximum entities requested per chunk from the model."),
     _s("KB_EXTRACTION_CHUNK_TRIPLES", "4", "extraction", "int",

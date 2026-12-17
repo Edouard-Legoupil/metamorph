@@ -33,6 +33,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -80,18 +81,25 @@ LLM_EXTRACTION_MAX_TOKENS = int(os.getenv("KB_EXTRACTION_MAX_TOKENS", "2400"))
 # five. Chunks are the unit the chunker already produces, so each request stays
 # small and — unlike an excerpt — the whole document is eventually covered.
 LLM_CHUNK_TOKENS = int(os.getenv("KB_EXTRACTION_LLM_CHUNK_TOKENS", "450"))
-# Coverage per document, ordered by how likely a chunk is to carry facts. The
-# old default of eight chunks is roughly 3,600 tokens — measured on a real
-# 120-chunk handbook it read about 10% of the document and reported the rest as
-# partial. Forty chunks is ~18,000 tokens (~72,000 characters): enough to read
-# an ordinary report end to end while a 300-page report still stops at a stated
-# bound and reports its coverage rather than silently half-parsing.
-LLM_MAX_CHUNKS = int(os.getenv("KB_EXTRACTION_LLM_MAX_CHUNKS", "40"))
-# A wall-clock ceiling per document. Measured on this deployment a chunk costs
-# ~13s of model time, so 1,200s lets all 40 chunks finish under normal latency
-# while still bounding a pathological document. When the budget runs out the
-# pass stops and says so in ``coverage.stopped_for_time``.
-LLM_DOC_BUDGET_SECONDS = float(os.getenv("KB_EXTRACTION_LLM_BUDGET_SECONDS", "1200"))
+# Coverage per document, ordered by how likely a chunk is to carry facts.
+# 0 means *auto*: the model pass reads every chunk the time budget affords, so
+# a fixed document-wide ceiling cannot silently cut a long report in half while
+# leaving a short one under-read. An explicit positive value is an operator
+# override and still binds.
+LLM_MAX_CHUNKS = int(os.getenv("KB_EXTRACTION_LLM_MAX_CHUNKS", "0"))
+# A wall-clock ceiling per document. 0 means *auto*: derived per document from
+# its chunk count and the measured median latency of recent extraction calls
+# (see usage.extraction_seconds_per_chunk), with a safety margin, bounded by
+# LLM_AUTO_BUDGET_CAP_SECONDS. An explicit positive value still binds.
+LLM_DOC_BUDGET_SECONDS = float(os.getenv("KB_EXTRACTION_LLM_BUDGET_SECONDS", "0"))
+# Hard ceiling on the auto-derived budget so one pathological document cannot
+# occupy the model queue for hours. Two hours covers the measured ~45 s/chunk
+# on this deployment for a ~120-chunk handbook with margin.
+LLM_AUTO_BUDGET_CAP_SECONDS = float(
+    os.getenv("KB_EXTRACTION_LLM_AUTO_BUDGET_CAP_SECONDS", "7200")
+)
+# Used only when the usage table has no successful extraction call to measure.
+DEFAULT_SECONDS_PER_CHUNK = 45.0
 # Per-chunk budgets. Smaller than the whole-document ones because a chunk is a
 # few hundred tokens: asking for twenty entities from 450 tokens is how a reply
 # becomes invented rather than extracted.
@@ -128,7 +136,7 @@ def _refresh_settings() -> None:
     """
     global MAX_TEXT_CHARS, PROSE_RELATIONS_ENABLED
     global LLM_EXTRACTION_CHARS, LLM_EXTRACTION_MAX_TOKENS, LLM_CHUNK_TOKENS
-    global LLM_MAX_CHUNKS, LLM_DOC_BUDGET_SECONDS
+    global LLM_MAX_CHUNKS, LLM_DOC_BUDGET_SECONDS, LLM_AUTO_BUDGET_CAP_SECONDS
     global LLM_CHUNK_ENTITY_BUDGET, LLM_CHUNK_TRIPLE_BUDGET, LLM_CHUNK_PROPERTY_BUDGET
     global RULES_MIN_TRIPLES, LLM_ENTITY_BUDGET, LLM_TRIPLE_BUDGET, LLM_PROPERTY_BUDGET
     global EVIDENCE_POLICY
@@ -137,8 +145,11 @@ def _refresh_settings() -> None:
     LLM_EXTRACTION_CHARS = runtime_settings.get_int("KB_EXTRACTION_LLM_CHARS", 8000)
     LLM_EXTRACTION_MAX_TOKENS = runtime_settings.get_int("KB_EXTRACTION_MAX_TOKENS", 2400)
     LLM_CHUNK_TOKENS = runtime_settings.get_int("KB_EXTRACTION_LLM_CHUNK_TOKENS", 450)
-    LLM_MAX_CHUNKS = runtime_settings.get_int("KB_EXTRACTION_LLM_MAX_CHUNKS", 40)
-    LLM_DOC_BUDGET_SECONDS = runtime_settings.get_float("KB_EXTRACTION_LLM_BUDGET_SECONDS", 1200.0)
+    LLM_MAX_CHUNKS = runtime_settings.get_int("KB_EXTRACTION_LLM_MAX_CHUNKS", 0)
+    LLM_DOC_BUDGET_SECONDS = runtime_settings.get_float("KB_EXTRACTION_LLM_BUDGET_SECONDS", 0.0)
+    LLM_AUTO_BUDGET_CAP_SECONDS = runtime_settings.get_float(
+        "KB_EXTRACTION_LLM_AUTO_BUDGET_CAP_SECONDS", 7200.0
+    )
     LLM_CHUNK_ENTITY_BUDGET = runtime_settings.get_int("KB_EXTRACTION_CHUNK_ENTITIES", 6)
     LLM_CHUNK_TRIPLE_BUDGET = runtime_settings.get_int("KB_EXTRACTION_CHUNK_TRIPLES", 4)
     LLM_CHUNK_PROPERTY_BUDGET = runtime_settings.get_int("KB_EXTRACTION_CHUNK_PROPERTIES", 5)
@@ -146,7 +157,7 @@ def _refresh_settings() -> None:
     LLM_ENTITY_BUDGET = runtime_settings.get_int("KB_EXTRACTION_ENTITY_BUDGET", 20)
     LLM_TRIPLE_BUDGET = runtime_settings.get_int("KB_EXTRACTION_TRIPLE_BUDGET", 12)
     LLM_PROPERTY_BUDGET = runtime_settings.get_int("KB_EXTRACTION_PROPERTY_BUDGET", 8)
-    policy = str(runtime_settings.get("KB_EXTRACTION_EVIDENCE_POLICY", "verify") or "verify").strip().lower()
+    policy = str(runtime_settings.get_str("KB_EXTRACTION_EVIDENCE_POLICY", "verify") or "verify").strip().lower()
     EVIDENCE_POLICY = policy if policy in {"off", "verify", "require"} else "verify"
 
 
@@ -179,13 +190,15 @@ DOCUMENT_PARAM_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "llm_max_chunks": {
         "type": "int",
-        "min": 1,
-        "description": "Maximum chunks the model pass reads for this document (chunks are prioritised by fact density).",
+        "min": 0,
+        "auto": True,
+        "description": "Maximum chunks the model pass reads for this document (chunks are prioritised by fact density). 0 = auto: read every chunk the time budget affords.",
     },
     "llm_budget_seconds": {
         "type": "float",
-        "min": 1,
-        "description": "Wall-clock ceiling in seconds for the model pass over this document.",
+        "min": 0,
+        "auto": True,
+        "description": "Wall-clock ceiling in seconds for the model pass over this document. 0 = auto: derived from the document's chunk count and measured per-chunk model latency, bounded by KB_EXTRACTION_LLM_AUTO_BUDGET_CAP_SECONDS.",
     },
     "llm_chunk_tokens": {
         "type": "int",
@@ -282,7 +295,7 @@ def param_specs() -> List[Dict[str, Any]]:
             "default": defaults.get(key),
             "description": spec["description"],
         }
-        for extra in ("min", "max", "choices"):
+        for extra in ("min", "max", "choices", "auto"):
             if extra in spec:
                 item[extra] = spec[extra]
         out.append(item)
@@ -331,6 +344,9 @@ def normalise_document_params(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         if kind in {"int", "float"}:
             if isinstance(value, bool):
                 raise ValueError(f"{key}: must be a number")
+            if spec.get("auto") and str(value).strip().lower() in {"auto", "default"}:
+                cleaned[key] = 0 if kind == "int" else 0.0
+                continue
             try:
                 number = int(str(value).strip()) if kind == "int" else float(str(value).strip())
             except (TypeError, ValueError) as exc:
@@ -1730,6 +1746,8 @@ def _llm_extract(
     chunk_index: int = 0,
     evidence_policy: Optional[str] = None,
     cache: Optional[Any] = None,
+    instance_id: Optional[str] = None,
+    actor: Optional[str] = None,
 ) -> Optional[ExtractionResult]:
     """Ask the reasoning server for ontology-bound facts.
 
@@ -1737,12 +1755,17 @@ def _llm_extract(
     properties listed, and may only emit entities it can point at in the text.
     Any transport or schema failure returns ``None`` so the caller keeps the
     rules result.
+
+    The call goes through ``llm.chat`` rather than posting to
+    ``/chat/completions`` directly: that seam is the one place usage is
+    recorded, and a direct httpx call made the most expensive operation in the
+    system invisible to the cost and latency report (``kb_llm_usage`` stayed
+    at zero while thousands of tokens were spent).
     """
     if not _llm_available():
         return None
-    import httpx
+    from app.services.kb import llm as llm_lib
 
-    base = (os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_API_BASE") or "").rstrip("/")
     model = os.getenv("LLM_MODEL") or os.getenv("OPENAI_MODEL_NAME") or "qwen3-30b"
     entity_budget = entity_budget if entity_budget is not None else LLM_ENTITY_BUDGET
     triple_budget = triple_budget if triple_budget is not None else LLM_TRIPLE_BUDGET
@@ -1826,44 +1849,32 @@ def _llm_extract(
             except Exception:
                 cache_key = None
         try:
-            with httpx.Client(
-                timeout=float(os.getenv("KB_EXTRACTION_TIMEOUT", "600"))
-            ) as client:
-                response = client.post(
-                    f"{base}/chat/completions",
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {os.getenv('LLM_API_KEY', 'local')}",
-                    },
-                    json={
-                        "model": model,
-                        "messages": [
-                            {
-                                "role": "system",
-                                "content": "You output strict JSON. " + MULTILINGUAL_RULE,
-                            },
-                            {"role": "user", "content": prompt},
-                        ],
-                        "temperature": 0,
-                        # Without a cap, completion length is unbounded and the
-                        # request ends on the client timeout rather than on a
-                        # finished answer.
-                        "max_tokens": max_reply_tokens,
-                        "chat_template_kwargs": {"enable_thinking": False},
-                    },
-                )
-            if response.status_code != 200:
-                log.warning("LLM extraction HTTP %s", response.status_code)
+            messages = [
+                {
+                    "role": "system",
+                    "content": "You output strict JSON. " + MULTILINGUAL_RULE,
+                },
+                {"role": "user", "content": prompt},
+            ]
+            completion = llm_lib.chat(
+                messages,
+                model=model,
+                temperature=0.0,
+                timeout=float(os.getenv("KB_EXTRACTION_TIMEOUT", "600")),
+                max_tokens=max_reply_tokens,
+                operation="extraction",
+                instance_id=instance_id,
+                actor=actor,
+            )
+            if completion is None:
+                log.warning("LLM extraction call failed (no completion)")
                 return None
-            body = response.json()
-            choice = (body.get("choices") or [{}])[0]
-            content = ((choice.get("message") or {}).get("content")) or ""
-            content = re.sub(r"^```(?:json)?|```$", "", content.strip(), flags=re.M).strip()
+            choice = (completion.raw.get("choices") or [{}])[0]
             # ``finish_reason == "length"`` means the reply was cut, so the JSON
             # is untrustworthy even when it happens to parse.
             if choice.get("finish_reason") == "length":
                 raise ValueError("reply truncated at the token limit")
-            parsed = json.loads(content)
+            parsed = json.loads(completion.text)
             if cache is not None and cache_key:
                 try:
                     cache.set(cache_key, parsed, model=model)
@@ -2031,6 +2042,42 @@ def _chunk_priority(text: str) -> Tuple[int, int]:
     return (len(_NUMERIC_SIGNAL.findall(text or "")), len(text or ""))
 
 
+def _resolve_auto_llm_params(
+    p: Dict[str, Any], chunk_count: int, seconds_per_chunk: float
+) -> tuple:
+    """Resolve the auto (0) chunk ceiling and time budget for one document.
+
+    The fixed default of 40 chunks was a deployment-wide guess standing in for
+    a per-document fact: how many chunks the document has and how long one
+    chunk actually takes on the model in service. An operator's explicit
+    value still wins; 0 means auto. Returns ``(params, auto_ceiling,
+    auto_budget)`` so the coverage record can say which values were derived.
+    """
+    out = dict(p)
+    chunks = max(1, int(chunk_count or 1))
+    sec = (
+        float(seconds_per_chunk)
+        if seconds_per_chunk and float(seconds_per_chunk) > 0
+        else DEFAULT_SECONDS_PER_CHUNK
+    )
+    auto_ceiling = int(out.get("llm_max_chunks") or 0) <= 0
+    auto_budget = float(out.get("llm_budget_seconds") or 0) <= 0
+    limit = chunks if auto_ceiling else max(1, int(out["llm_max_chunks"]))
+    if auto_budget:
+        covered = min(chunks, limit)
+        # 25% headroom over the measured median: a model that is slower than
+        # its recent median still finishes the document, and a cap bounds the
+        # worst case so one document cannot occupy the model queue all night.
+        needed = max(60.0, float(math.ceil(covered * sec * 1.25)))
+        cap = float(LLM_AUTO_BUDGET_CAP_SECONDS or 0)
+        budget = min(needed, cap) if cap > 0 else needed
+    else:
+        budget = max(1.0, float(out["llm_budget_seconds"]))
+    out["llm_max_chunks"] = limit
+    out["llm_budget_seconds"] = round(budget, 1)
+    return out, auto_ceiling, auto_budget
+
+
 def _llm_extract_document(
     text: str,
     index: OntologyIndex,
@@ -2040,6 +2087,9 @@ def _llm_extract_document(
     params: Optional[Dict[str, Any]] = None,
     on_progress: Optional[Callable[[str, int, int], None]] = None,
     cache: Optional[Any] = None,
+    instance_id: Optional[str] = None,
+    actor: Optional[str] = None,
+    seconds_per_chunk: Optional[float] = None,
 ) -> Optional[ExtractionResult]:
     """Read a whole document, a chunk at a time, under a stated budget.
 
@@ -2060,6 +2110,18 @@ def _llm_extract_document(
 
     cache_hits_start = int(getattr(cache, "hits", 0) or 0) if cache is not None else 0
     specs = chunking.chunk_text(text, max_tokens=int(p["llm_chunk_tokens"]))
+    # Resolve the auto (0) chunk ceiling and time budget before any branch so
+    # the effective values are recorded even for the fallback paths.
+    p, auto_ceiling, auto_budget = _resolve_auto_llm_params(
+        p, len(specs) or 1, seconds_per_chunk
+    )
+    if auto_ceiling or auto_budget:
+        # The caller's resolved dict is the same object it reports as
+        # ``result.params``; writing the derived values back makes the record
+        # state what actually ran rather than the 0 sentinel.
+        if isinstance(params, dict):
+            params["llm_max_chunks"] = p["llm_max_chunks"]
+            params["llm_budget_seconds"] = p["llm_budget_seconds"]
     if not specs:
         report("reading document with the model", 0, 1)
         # No structure to chunk: fall back to the bounded excerpt, which is what
@@ -2076,6 +2138,8 @@ def _llm_extract_document(
             reply_tokens=int(p["max_tokens"]),
             evidence_policy=p.get("evidence_policy"),
             cache=cache,
+            instance_id=instance_id,
+            actor=actor,
         )
         report("reading document with the model", 1, 1)
         return fallback
@@ -2098,6 +2162,8 @@ def _llm_extract_document(
             chunk_index=0,
             evidence_policy=p.get("evidence_policy"),
             cache=cache,
+            instance_id=instance_id,
+            actor=actor,
         )
         report("reading document with the model", 1, 1)
         if single is not None:
@@ -2107,7 +2173,17 @@ def _llm_extract_document(
                 "chars_total": total_chars,
                 "chars_read": len(specs[0].text),
                 "coverage": 1.0,
+                "chunks_coverage": 1.0,
                 "truncated": False,
+                "stopped_for_time": False,
+                "budget_seconds": float(p["llm_budget_seconds"]),
+                "seconds_per_chunk": round(
+                    float(seconds_per_chunk) if seconds_per_chunk else DEFAULT_SECONDS_PER_CHUNK, 2
+                ),
+                "auto_resolved": {
+                    "llm_max_chunks": auto_ceiling,
+                    "llm_budget_seconds": auto_budget,
+                },
                 "llm_cache_hits": int(getattr(cache, "hits", 0) or 0) - cache_hits_start
                 if cache is not None
                 else 0,
@@ -2144,6 +2220,7 @@ def _llm_extract_document(
 
     merged: Optional[ExtractionResult] = None
     read = 0
+    read_ok = 0
     stopped_for_time = False
     chunk_records: List[Dict[str, Any]] = []
     report(
@@ -2198,6 +2275,8 @@ def _llm_extract_document(
             chunk_index=index_of_chunk,
             evidence_policy=p.get("evidence_policy"),
             cache=cache,
+            instance_id=instance_id,
+            actor=actor,
         )
         chunk_records.append(
             {
@@ -2220,6 +2299,7 @@ def _llm_extract_document(
             # A transport failure on one chunk does not invalidate the others;
             # it is counted so coverage tells the truth.
             continue
+        read_ok += 1
         read += len(spec.text)
         merged = part if merged is None else _combine(merged, part)
 
@@ -2229,12 +2309,26 @@ def _llm_extract_document(
     merged.method = "llm+chunked"
     merged.coverage = {
         "chunks": len(specs),
-        "chunks_read": len(chosen),
+        "chunks_read": read_ok,
+        "chunks_attempted": len(chunk_records),
         "chars_total": total_chars,
         "chars_read": read,
+        # ``coverage`` stays the character share (what the UI shows beside the
+        # character count); ``chunks_coverage`` is the chunk share and is what
+        # the advisory "X of Y chunk(s) (%)" must use.
         "coverage": round(read / total_chars, 3) if total_chars else 0.0,
-        "truncated": len(chosen) < len(specs) or stopped_for_time,
+        "chunks_coverage": round(read_ok / len(specs), 3) if specs else 0.0,
+        "truncated": len(chosen) < len(specs) or stopped_for_time or read_ok < len(chosen),
         "stopped_for_time": stopped_for_time,
+        "budget_seconds": float(p["llm_budget_seconds"]),
+        "seconds_per_chunk": round(
+            float(seconds_per_chunk) if seconds_per_chunk else DEFAULT_SECONDS_PER_CHUNK, 2
+        ),
+        "auto_resolved": {
+            "llm_max_chunks": auto_ceiling,
+            "llm_budget_seconds": auto_budget,
+        },
+        "chunk_ceiling": limit,
         # How many spans were skipped for budget rather than for lacking a
         # number, so "coverage 0.03" can be told from "coverage 0.03 and every
         # numeric span was read".
@@ -2246,11 +2340,18 @@ def _llm_extract_document(
         # chunks produced facts and which were read without finding any.
         "chunk_records": chunk_records[:500],
     }
-    if len(chosen) < len(specs):
+    if stopped_for_time:
         merged.degraded = (
-            f"read {len(chosen)} of {len(specs)} chunk(s); "
-            "raise KB_EXTRACTION_LLM_MAX_CHUNKS to read more"
+            f"read {read_ok} of {len(specs)} chunk(s); stopped on the time budget "
+            f"({int(p['llm_budget_seconds'])} s)"
         )
+    elif len(chosen) < len(specs):
+        merged.degraded = (
+            f"read {read_ok} of {len(specs)} chunk(s); "
+            f"the chunk ceiling is set to {limit}"
+        )
+    elif read_ok < len(specs):
+        merged.degraded = f"read {read_ok} of {len(specs)} chunk(s)"
     return merged
 
 
@@ -2311,6 +2412,9 @@ def extract_document(
     params: Optional[Dict[str, Any]] = None,
     on_progress: Optional[Callable[[str, int, int], None]] = None,
     llm_cache: Optional[Any] = None,
+    instance_id: Optional[str] = None,
+    actor: Optional[str] = None,
+    seconds_per_chunk: Optional[float] = None,
 ) -> ExtractionResult:
     """Extract ontology-bound facts from one document's text.
 
@@ -2393,6 +2497,8 @@ def extract_document(
         llm = _llm_extract_document(
             text, index, document_title, ontology_version,
             params=resolved, on_progress=on_progress, cache=llm_cache,
+            instance_id=instance_id, actor=actor,
+            seconds_per_chunk=seconds_per_chunk,
         )
         if llm is None:
             rules.degraded = "llm unavailable; rules used"
@@ -2422,6 +2528,8 @@ def extract_document(
     llm = _llm_extract_document(
         text, index, document_title, ontology_version,
         params=resolved, on_progress=on_progress, cache=llm_cache,
+        instance_id=instance_id, actor=actor,
+        seconds_per_chunk=seconds_per_chunk,
     )
     if llm is None:
         return finish(_merge_with_entities(rules, index, ontology_version))

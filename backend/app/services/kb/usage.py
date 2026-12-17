@@ -173,3 +173,47 @@ def usage_summary(
         "by_operation": sorted(by_operation, key=lambda x: -x["calls"]),
         "by_model": sorted(by_model, key=lambda x: -x["calls"]),
     }
+
+
+def extraction_seconds_per_chunk(
+    db: Session,
+    instance_id: str,
+    *,
+    limit: int = 200,
+    window_hours: int = 24 * 7,
+) -> Optional[float]:
+    """Median wall-clock seconds of recent successful extraction calls.
+
+    Used to derive the per-document model time budget instead of a hard-coded
+    "~13 s per chunk" that was stale on the first real run. Only rows that
+    recorded a positive latency and status ``ok`` are sampled; a cache hit
+    writes no usage row, so this measures real model calls, not served chunks.
+    Returns ``None`` when no sample exists, so callers fall back to a stated
+    default.
+    """
+    since = _now() - timedelta(hours=max(1, window_hours))
+    try:
+        rows = (
+            db.query(KBLlmUsage.latency_ms)
+            .filter(
+                KBLlmUsage.instance_id == instance_id,
+                KBLlmUsage.operation == "extraction",
+                KBLlmUsage.status == "ok",
+                KBLlmUsage.latency_ms.isnot(None),
+                KBLlmUsage.latency_ms > 0,
+                KBLlmUsage.created_at >= since,
+            )
+            .order_by(KBLlmUsage.created_at.desc())
+            .limit(max(1, int(limit)))
+            .all()
+        )
+    except Exception as exc:  # telemetry is advisory; never break extraction
+        log.warning("extraction latency sample unavailable: %s", exc)
+        return None
+    values = sorted(float(row[0]) for row in rows if row and row[0])
+    if not values:
+        return None
+    mid = len(values) // 2
+    if len(values) % 2:
+        return values[mid] / 1000.0
+    return ((values[mid - 1] + values[mid]) / 2.0) / 1000.0

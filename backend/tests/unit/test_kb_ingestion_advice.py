@@ -91,6 +91,9 @@ def test_truncated_coverage_suggests_max_chunks_override():
     check = next(c for c in advice["checks"] if c["key"] == "coverage")
     assert check["status"] == "warning"
     assert "8 of 21" in check["value"]
+    # The percentage beside a chunk count is the chunk share (8/21 = 38%), not
+    # the character share (62%) the record also carries.
+    assert "(38%)" in check["value"]
     assert "Coverage" in advice["what_to_look_at"]
 
 
@@ -310,3 +313,66 @@ def test_extraction_progress_does_not_saturate_before_model_chunks(monkeypatch):
     model_events = [e for e in events if e[0].startswith("model read")]
     assert any("chunk 1 of 2" in stage for stage, _, _ in model_events)
     assert any(done == total and total == 2 for _, done, total in model_events)
+
+
+def test_a_budget_stop_is_reported_as_partial_not_as_a_failure():
+    """Regression: a degraded message ("read 40 of 120 chunk(s); ...") was
+    written into extraction_error, and the advice panel rendered any non-empty
+    error as "Extraction failed" — hiding a good partial extraction."""
+    extraction = _extraction(
+        degraded="read 40 of 120 chunk(s); raise KB_EXTRACTION_LLM_MAX_CHUNKS to read more",
+        coverage={
+            "chunks": 120,
+            "chunks_read": 40,
+            "chars_total": 146206,
+            "chars_read": 48000,
+            "coverage": 0.33,
+            "truncated": True,
+            "stopped_for_time": False,
+        },
+    )
+    assert extraction.get("error") is None
+    advice = ingestion_advice.build_document_advice(_doc(), extraction, param_specs=_specs())
+    assert advice["verdict"] == "attention"
+    assert "failed" not in advice["headline"].lower()
+    assert "stopped short" in advice["headline"].lower() or "limitation" in advice["headline"].lower()
+    assert "inspect_error" not in {rec["key"] for rec in advice["recommendations"]}
+
+
+def test_pipeline_job_detail_reports_the_stage_counts():
+    """Regression: _run_pipeline read result["ingested"] from a service that
+    returns stage blocks, so a successful pipeline stored null/0 in its job row."""
+    from app.services.kb import job_tasks
+
+    class FakeService:
+        @staticmethod
+        def run_pipeline(db, instance, actor, on_progress):
+            return {
+                "ingestion": {"ingested": 2, "results": [{"document_id": "d1"}]},
+                "indexing": {"indexed": 2},
+                "suggestions_created": [{"id": "s1"}, {"id": "s2"}],
+                "auto_accept": {"accepted": 1},
+                "cards_refreshed": 3,
+                "cards_needing_review": 1,
+            }
+
+    class FakeInstance:
+        pass
+
+    class FakeDB:
+        def get(self, _model, _id):
+            return FakeInstance()
+
+    class FakeServiceWithModel(FakeService):
+        KBInstance = FakeInstance
+
+    original_service = job_tasks.service
+    try:
+        job_tasks.service = FakeServiceWithModel  # type: ignore[assignment]
+        detail = job_tasks._run_pipeline(FakeDB(), "kbi_1", "kbj_1", {}, lambda *a: None)
+    finally:
+        job_tasks.service = original_service
+    assert detail["ingested"] == 2
+    assert detail["indexed"] == 2
+    assert detail["suggestions"] == 2
+    assert detail["cards_refreshed"] == 3

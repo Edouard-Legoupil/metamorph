@@ -754,8 +754,12 @@ def test_document_params_validation_and_specs():
         "llm_budget_seconds": 30.0,
     }
     assert extraction.normalise_document_params({"llm_max_chunks": ""}) == {}
+    # 0 / "auto" mean auto for the two derived budgets; a negative is still invalid.
+    assert extraction.normalise_document_params(
+        {"llm_max_chunks": 0, "llm_budget_seconds": "auto"}
+    ) == {"llm_max_chunks": 0, "llm_budget_seconds": 0.0}
     for bad in (
-        {"llm_max_chunks": 0},
+        {"llm_max_chunks": -1},
         {"llm_max_chunks": "abc"},
         {"mode": "nonsense"},
         {"gazetteer": "maybe"},
@@ -766,6 +770,8 @@ def test_document_params_validation_and_specs():
 
     specs = {spec["key"]: spec for spec in extraction.param_specs()}
     assert specs["llm_max_chunks"]["default"] == extraction.LLM_MAX_CHUNKS
+    assert specs["llm_max_chunks"].get("auto") is True
+    assert specs["llm_budget_seconds"].get("auto") is True
     assert specs["mode"]["choices"] == ["auto", "rules", "llm"]
     assert specs["gazetteer"]["type"] == "bool"
 
@@ -806,3 +812,191 @@ def test_chunk_records_cover_every_attempted_chunk(ontology, stub_llm):
     assert len(records) == 2
     assert {record["status"] for record in records} <= {"ok", "failed"}
     assert all("chunk_index" in record and "chars" in record for record in records)
+
+
+def test_auto_chunk_ceiling_reads_every_chunk_and_records_the_derived_values(ontology, stub_llm):
+    """0 (the default) means auto: a 60-chunk document is no longer cut at 40.
+
+    The old 40-chunk default was a deployment-wide guess; the derived ceiling is
+    the document's own chunk count, and the time budget is derived from the
+    measured per-chunk latency so the ceiling cannot be raised without the
+    budget that covers it.
+    """
+    from app.services.kb import extraction
+
+    stub_llm.replies = ['{"entities":[],"triples":[],"properties":[]}']
+    result = extract_document(
+        _numbered_document(60),
+        ontology,
+        document_title="long",
+        mode="llm",
+        params={"llm_max_chunks": 0, "llm_budget_seconds": 0},
+        seconds_per_chunk=2.0,
+    )
+    coverage = result.coverage
+    assert coverage["chunks"] > 40, "fixture must exceed the old fixed ceiling"
+    assert coverage["chunks_read"] == coverage["chunks"]
+    assert result.degraded is None
+    assert result.params["llm_max_chunks"] == coverage["chunks"]
+    assert coverage["auto_resolved"] == {"llm_max_chunks": True, "llm_budget_seconds": True}
+    assert coverage["seconds_per_chunk"] == 2.0
+    expected_budget = max(60.0, round(coverage["chunks"] * 2.0 * 1.25))
+    assert abs(coverage["budget_seconds"] - expected_budget) <= 1.0
+    assert abs(result.params["llm_budget_seconds"] - coverage["budget_seconds"]) <= 1.0
+
+
+def test_auto_budget_is_bounded_by_the_cap(ontology, stub_llm, monkeypatch):
+    from app.services.kb import extraction
+
+    stub_llm.replies = ['{"entities":[],"triples":[],"properties":[]}']
+    monkeypatch.setattr(extraction, "LLM_AUTO_BUDGET_CAP_SECONDS", 100.0)
+    result = extract_document(
+        _numbered_document(30),
+        ontology,
+        document_title="long",
+        mode="llm",
+        params={"llm_max_chunks": 0, "llm_budget_seconds": 0},
+        seconds_per_chunk=10.0,
+    )
+    assert result.coverage["budget_seconds"] == 100.0
+    assert result.params["llm_budget_seconds"] == 100.0
+
+
+def test_an_explicit_chunk_ceiling_still_binds(ontology, stub_llm):
+    stub_llm.replies = ['{"entities":[],"triples":[],"properties":[]}']
+    result = extract_document(
+        _numbered_document(6),
+        ontology,
+        document_title="regions",
+        mode="llm",
+        params={"llm_max_chunks": 2},
+    )
+    assert result.coverage["chunks_read"] == 2
+    assert result.coverage["truncated"] is True
+    assert "chunk ceiling is set to 2" in (result.degraded or "")
+    assert result.coverage["auto_resolved"]["llm_max_chunks"] is False
+
+
+def test_coverage_reports_chunk_share_separately_from_character_share(ontology, stub_llm):
+    stub_llm.replies = ['{"entities":[],"triples":[],"properties":[]}']
+    result = extract_document(
+        _numbered_document(6),
+        ontology,
+        document_title="regions",
+        mode="llm",
+        params={"llm_max_chunks": 2},
+    )
+    coverage = result.coverage
+    assert coverage["chunks_coverage"] == round(2 / coverage["chunks"], 3)
+    assert 0.0 < coverage["coverage"] <= 1.0
+
+
+def test_extraction_seconds_per_chunk_uses_the_median_of_recent_calls(tmp_path):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.sql.kb import KBBase, KBInstance, KBLlmUsage
+    from app.services.kb import usage
+
+    engine = create_engine(f"sqlite+pysqlite:///{tmp_path / 'kb.db'}")
+    KBBase.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+    instance = KBInstance(name="KB", slug="kb", database_name="kb")
+    db.add(instance)
+    db.commit()
+    for latency in (10_000, 30_000, 50_000, 90_000):
+        db.add(
+            KBLlmUsage(
+                instance_id=instance.id,
+                operation="extraction",
+                model="m",
+                prompt_tokens=1,
+                completion_tokens=1,
+                latency_ms=latency,
+                status="ok",
+            )
+        )
+    # A failed call and a non-extraction call must not skew the estimate.
+    db.add(
+        KBLlmUsage(
+            instance_id=instance.id,
+            operation="extraction",
+            model="m",
+            prompt_tokens=1,
+            completion_tokens=1,
+            latency_ms=600_000,
+            status="failed",
+        )
+    )
+    db.add(
+        KBLlmUsage(
+            instance_id=instance.id,
+            operation="judge",
+            model="m",
+            prompt_tokens=1,
+            completion_tokens=1,
+            latency_ms=500_000,
+            status="ok",
+        )
+    )
+    db.commit()
+    assert usage.extraction_seconds_per_chunk(db, instance.id) == 40.0
+    db.close()
+    engine.dispose()
+
+
+def test_extraction_seconds_per_chunk_is_none_without_samples(tmp_path):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.sql.kb import KBBase, KBInstance
+    from app.services.kb import usage
+
+    engine = create_engine(f"sqlite+pysqlite:///{tmp_path / 'kb.db'}")
+    KBBase.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+    instance = KBInstance(name="KB", slug="kb", database_name="kb")
+    db.add(instance)
+    db.commit()
+    assert usage.extraction_seconds_per_chunk(db, instance.id) is None
+    db.close()
+    engine.dispose()
+
+
+def test_extraction_goes_through_the_llm_seam_so_usage_is_recorded(ontology, monkeypatch):
+    """Regression: the model pass posted to /chat/completions with httpx directly,
+    bypassing llm.chat — the one place kb_llm_usage is written. Thousands of
+    extraction tokens were spent and the usage panel reported 0 calls."""
+    from app.services.kb import extraction, llm
+
+    calls = []
+
+    class FakeCompletion:
+        text = '{"entities":[],"triples":[],"properties":[]}'
+        model = "stub"
+        prompt_tokens = 10
+        completion_tokens = 5
+        estimated = False
+        latency_ms = 1
+        raw = {"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}
+
+    def fake_chat(messages, **kwargs):
+        calls.append(kwargs)
+        return FakeCompletion()
+
+    monkeypatch.setenv("LLM_BASE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setattr(extraction, "_llm_available", lambda: True)
+    monkeypatch.setattr(llm, "chat", fake_chat)
+
+    extraction.extract_document(
+        "Kakuma hosts refugees from Somalia.",
+        ontology,
+        document_title="d",
+        mode="llm",
+        instance_id="kbi_test",
+        actor="tester",
+    )
+    assert calls, "the model pass must call llm.chat"
+    assert calls[0]["operation"] == "extraction"
+    assert calls[0]["instance_id"] == "kbi_test"
+    assert calls[0]["actor"] == "tester"

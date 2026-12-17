@@ -268,7 +268,14 @@ def chat(
     try:
         with httpx.Client(timeout=timeout or DEFAULT_TIMEOUT) as client:
             response = client.post(url, json=payload, headers=headers)
-        body = response.json() if response.content else {}
+        # Read the body through ``json()`` rather than gating on
+        # ``response.content``: a test double or a minimal HTTP adapter may
+        # expose only ``json()``, and a missing attribute there used to turn a
+        # successful reply into "network failure".
+        try:
+            body = response.json()
+        except Exception:
+            body = {}
         ok = response.status_code == 200
     except Exception as exc:  # network, timeout, malformed body
         ok = False

@@ -153,6 +153,7 @@ def progress(
     done: Optional[int] = None,
     total: Optional[int] = None,
     detail: Optional[Dict[str, Any]] = None,
+    mark_running: bool = True,
 ) -> None:
     """Update the visible state of a job. Best-effort: progress must not fail work.
 
@@ -162,6 +163,12 @@ def progress(
     ``instance_id`` is passed rather than looked up: every knowledge base is its
     own database, so finding a job requires knowing which one to open — and the
     caller is the job itself, which always knows.
+
+    ``mark_running=False`` records a detail without moving the row out of
+    ``queued``. Dispatch notes use it: a Celery job that is still sitting in the
+    broker has not started, and marking it ``running`` at submit made a serial
+    queue look like six concurrent runs — and made ``observe``'s stuck-job check
+    accuse a job that was merely waiting its turn.
     """
     try:
         with instance_session(instance_id) as (_local, db):
@@ -182,7 +189,7 @@ def progress(
                 job.total = max(0, int(total))
             if detail is not None:
                 job.detail = {**(job.detail or {}), **detail}
-            if job.status == QUEUED:
+            if mark_running and job.status == QUEUED:
                 job.status = RUNNING
                 job.started_at = job.started_at or _now()
             db.commit()
@@ -398,7 +405,7 @@ def _note_dispatch(
     if task_id:
         detail["celery_task_id"] = task_id
     try:
-        progress(instance_id, job_id, detail=detail)
+        progress(instance_id, job_id, detail=detail, mark_running=False)
     except JobCancelled:
         # Cancelled between creation and dispatch: the worker will skip the row.
         log.info("job %s cancelled before dispatch was recorded", job_id)

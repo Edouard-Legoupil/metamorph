@@ -4432,6 +4432,16 @@ def extract_document_record(
         llm_cache = None
     try:
         document = ontology_document(db, instance.id)
+        # Measured per-chunk model latency for this instance, so the auto time
+        # budget follows the model actually in service instead of a constant
+        # guessed when the setting was written.
+        seconds_per_chunk = None
+        try:
+            from app.services.kb import usage as usage_lib
+
+            seconds_per_chunk = usage_lib.extraction_seconds_per_chunk(db, instance.id)
+        except Exception:
+            seconds_per_chunk = None
         result = extraction_lib.extract_document(
             text,
             document,
@@ -4440,6 +4450,9 @@ def extract_document_record(
             params=active_params,
             on_progress=on_progress,
             llm_cache=llm_cache,
+            instance_id=instance.id,
+            actor=actor,
+            seconds_per_chunk=seconds_per_chunk,
         )
         _apply_restored_rejections_to_result(result, doc.crawl_metadata or {})
     except Exception as exc:
@@ -4518,7 +4531,12 @@ def extract_document_record(
     else:
         doc.crawl_metadata.pop("extraction_language_unsupported", None)
     doc.extraction_state = "extracted"
-    doc.extraction_error = result.degraded
+    # A degraded run is not a failed one: the facts it found are recorded and
+    # complete for the chunks it read. The limitation lives in the extraction
+    # record's ``degraded`` field; writing it into ``extraction_error`` made a
+    # budget stop ("read 40 of 120 chunk(s)") surface as "Extraction failed" in
+    # the advice panel and in the observe defect list.
+    doc.extraction_error = None
     doc.extraction_version = new_version
 
     for signal in payload["unmapped"]:

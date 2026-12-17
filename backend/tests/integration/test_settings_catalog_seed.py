@@ -54,8 +54,8 @@ def test_migration_seeds_every_catalogue_entry(engine):
             )
         ).fetchone()
     assert row is not None, "the raised max-chunks setting must be documented"
-    assert row[0] == "40"
-    assert "40" in row[1]
+    assert row[0] == "0"
+    assert "auto" in row[1].lower()
     assert row[2] == "extraction"
     meta = row[3] if isinstance(row[3], dict) else {}
     assert meta.get("type") == "int"
@@ -124,7 +124,7 @@ def test_system_settings_endpoint_returns_the_documented_catalogue(engine):
     assert body["count"] >= len(CATALOG)
     by_key = {item["key"]: item for item in body["settings"]}
     max_chunks = by_key["KB_EXTRACTION_LLM_MAX_CHUNKS"]
-    assert max_chunks["default"] == "40"
+    assert max_chunks["default"] == "0"
     assert max_chunks["category"] == "extraction"
     assert max_chunks["description"]
     # Secrets report configuration state, never a value.

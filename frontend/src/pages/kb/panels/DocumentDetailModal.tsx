@@ -157,6 +157,8 @@ export interface ExtractionParamSpec {
   min?: number | null;
   max?: number | null;
   choices?: string[] | null;
+  /** True when 0 / "auto" means "derive per document" rather than a literal value. */
+  auto?: boolean;
 }
 
 export interface AdviceCheck {
@@ -720,7 +722,9 @@ function ParamField({
   onChange: (next: string) => void;
 }) {
   const id = `doc-extraction-param-${spec.key}`;
-  const defaultLabel = `Use default (${String(spec.default ?? "—")})`;
+  const isAuto = Boolean(spec.auto) && (spec.default === 0 || spec.default === 0.0 || spec.default === "0");
+  const defaultLabel = isAuto ? "Use default (auto)" : `Use default (${String(spec.default ?? "—")})`;
+  const placeholder = isAuto ? "auto" : String(spec.default ?? "");
   if (spec.type === "enum") {
     return (
       <select id={id} aria-label={spec.key} value={value} onChange={(e) => onChange(e.target.value)}>
@@ -749,7 +753,7 @@ function ParamField({
       step={spec.type === "float" ? "any" : undefined}
       min={spec.min ?? undefined}
       max={spec.max ?? undefined}
-      placeholder={String(spec.default ?? "")}
+      placeholder={placeholder}
       value={value}
       onChange={(e) => onChange(e.target.value)}
     />

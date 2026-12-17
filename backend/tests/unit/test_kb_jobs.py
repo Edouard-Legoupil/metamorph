@@ -120,6 +120,24 @@ def test_progress_detail_accumulates_rather_than_replacing(kb):
     assert detail == {"a": 1, "b": 2}
 
 
+def test_a_dispatch_note_does_not_mark_a_queued_job_running(kb):
+    """Regression: submitting a Celery job marked it running while it still sat
+    in the broker. A serial queue then looked like N concurrent runs, and the
+    observe stuck-job check accused a job that was merely waiting its turn."""
+    db, instance = kb
+    from app.services.kb import jobs
+
+    job = jobs.create(db, instance.id, kind=jobs.KIND_DOCUMENT, total=0)
+    jobs._note_dispatch(instance.id, job.id, "celery", queue="kb-model", task_id="kbjob-x")
+
+    db.expire_all()
+    row = jobs.get(db, instance.id, job.id)
+    assert row["status"] == "queued"
+    assert row["started_at"] is None
+    assert row["detail"]["dispatched_to"] == "celery"
+    assert row["detail"]["queue"] == "kb-model"
+
+
 def test_progress_on_a_missing_job_is_ignored_not_raised():
     """Progress must never fail the work it is reporting on."""
     from app.services.kb import jobs

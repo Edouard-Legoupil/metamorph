@@ -66,14 +66,15 @@ def test_secrets_are_documented_without_a_stored_value():
 
 
 def test_documented_extraction_defaults_match_the_raised_values():
-    assert BY_KEY["KB_EXTRACTION_LLM_MAX_CHUNKS"].default == "40"
-    assert BY_KEY["KB_EXTRACTION_LLM_BUDGET_SECONDS"].default == "1200"
+    assert BY_KEY["KB_EXTRACTION_LLM_MAX_CHUNKS"].default == "0"
+    assert BY_KEY["KB_EXTRACTION_LLM_BUDGET_SECONDS"].default == "0"
+    assert BY_KEY["KB_EXTRACTION_LLM_AUTO_BUDGET_CAP_SECONDS"].default == "7200"
     assert BY_KEY["KB_EXTRACTION_MODE"].default == "auto"
     # The row stored in app_settings carries the description next to the value.
     row = document(BY_KEY["KB_EXTRACTION_LLM_MAX_CHUNKS"])
-    assert row["value"] == "40"
+    assert row["value"] == "0"
     assert row["category"] == "extraction"
-    assert "40" in row["description"]
+    assert "auto" in row["description"].lower()
     assert row["json_value"]["type"] == "int"
     assert json.loads(json.dumps(row["json_value"]))["scope"] == "deployment"
 
@@ -110,7 +111,7 @@ def test_metadata_exposes_choices_and_restart_applicability():
     assert BY_KEY["instance.search.mode"].metadata()["choices"] == ["hybrid", "lexical", "semantic"]
     assert BY_KEY["KB_EXTRACTION_LLM_MAX_CHUNKS"].metadata()["restart_required"] is False
     assert BY_KEY["DATABASE_URL"].metadata()["restart_required"] is True
-    assert BY_KEY["KB_EXTRACTION_LLM_MAX_CHUNKS"].metadata()["min"] == 1
+    assert BY_KEY["KB_EXTRACTION_LLM_MAX_CHUNKS"].metadata()["min"] == 0
     assert BY_KEY["instance.search.lexical_weight"].metadata()["max"] == 1
 
 
@@ -120,6 +121,8 @@ def test_normalise_value_validates_and_canonicalises():
     from app.core.settings_catalog import SettingValueError, normalise_value
 
     assert normalise_value("KB_EXTRACTION_LLM_MAX_CHUNKS", " 12 ") == "12"
+    assert normalise_value("KB_EXTRACTION_LLM_MAX_CHUNKS", "0") == "0"
+    assert normalise_value("KB_EXTRACTION_LLM_BUDGET_SECONDS", "0") == "0"
     assert normalise_value("KB_EXTRACTION_LLM_MAX_CHUNKS", 12) == "12"
     assert normalise_value("KB_EXTRACTION_PROSE_RELATIONS", True) == "true"
     assert normalise_value("KB_EXTRACTION_PROSE_RELATIONS", "off") == "false"
@@ -132,7 +135,7 @@ def test_normalise_value_validates_and_canonicalises():
     with pytest.raises(SettingValueError):
         normalise_value("KB_EXTRACTION_LLM_MAX_CHUNKS", "abc")
     with pytest.raises(SettingValueError):
-        normalise_value("KB_EXTRACTION_LLM_MAX_CHUNKS", "0")
+        normalise_value("KB_EXTRACTION_LLM_MAX_CHUNKS", "-1")
     with pytest.raises(SettingValueError):
         normalise_value("KB_EXTRACTION_MODE", "bogus")
     with pytest.raises(SettingValueError):

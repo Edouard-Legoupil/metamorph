@@ -199,6 +199,9 @@ def build_document_advice(
         )
 
     if degraded:
+        # A degraded run is partial coverage, not a failure: the facts it found
+        # are recorded and the limitation explains the gap. Calling it "failed"
+        # hid a good extraction behind an error headline.
         add_check(
             "degraded",
             "Extraction completeness",
@@ -331,8 +334,13 @@ def build_document_advice(
     if chunks is not None and chunks_read is not None and int(chunks or 0) > 0:
         chunks_int = int(chunks)
         read_int = int(chunks_read)
-        ratio = coverage.get("coverage")
-        pct_value = _pct(ratio) if ratio is not None else int(round(100 * read_int / chunks_int))
+        # The line says "X of Y chunk(s) (N%)": N must be the chunk share, not
+        # the character share. Previously it read coverage.coverage (characters)
+        # beside a chunk count, so "40 of 120 chunk(s) (49%)" mixed units.
+        ratio = coverage.get("chunks_coverage")
+        if ratio is None:
+            ratio = read_int / chunks_int if chunks_int else None
+        pct_value = _pct(ratio) if ratio is not None else None
         truncated = bool(coverage.get("truncated"))
         stopped = bool(coverage.get("stopped_for_time"))
         status = "ok" if (pct_value is not None and pct_value >= 90 and not truncated) else "warning"
@@ -350,25 +358,61 @@ def build_document_advice(
             look_at.insert(0, "Coverage")
 
         if truncated or read_int < chunks_int:
-            current_chunks = int(_effective_value(extraction, "llm_max_chunks", defaults.get("llm_max_chunks") or 40) or 40)
-            current_budget = float(_effective_value(extraction, "llm_budget_seconds", defaults.get("llm_budget_seconds") or 1200) or 1200)
+            # Prefer what the run itself recorded: an auto run stores the
+            # derived ceiling and budget in coverage, and older records predate
+            # those fields. The previous fallback of 40 chunks / 1,200 s was
+            # wrong for an auto run (0 means auto, not "unset").
+            recorded_ceiling = coverage.get("chunk_ceiling")
+            recorded_budget = coverage.get("budget_seconds")
+            current_chunks = int(
+                recorded_ceiling
+                if recorded_ceiling is not None
+                else _effective_value(extraction, "llm_max_chunks", defaults.get("llm_max_chunks") or chunks_int)
+                or chunks_int
+            )
+            current_budget = float(
+                recorded_budget
+                if recorded_budget is not None
+                else _effective_value(extraction, "llm_budget_seconds", defaults.get("llm_budget_seconds") or 0)
+                or 0
+            )
             needed_chunks = chunks_int
+            try:
+                seconds_per_chunk = float(coverage.get("seconds_per_chunk") or 0)
+            except (TypeError, ValueError):
+                seconds_per_chunk = 0.0
+            if seconds_per_chunk <= 0:
+                seconds_per_chunk = 45.0
 
             if stopped:
-                estimated = max(current_budget * 2.0, chunks_int * 15.0)
+                # Derive from the measured per-chunk latency and the document's
+                # own chunk count rather than a stale "15 s per chunk" guess.
+                estimated = max(current_budget * 2.0, chunks_int * seconds_per_chunk * 1.25)
                 suggested_budget = int((estimated + 59) // 60 * 60)
                 params: Dict[str, Any] = {"llm_budget_seconds": suggested_budget}
                 if current_chunks < chunks_int:
                     params["llm_max_chunks"] = needed_chunks
+                capped = (
+                    recorded_budget is not None
+                    and current_budget > 0
+                    and abs(current_budget - chunks_int * seconds_per_chunk * 1.25) > 60
+                    and read_int < chunks_int
+                )
                 recommend(
                     "raise_time_budget",
                     "high",
                     "Raise the model time budget for this document",
-                    f"The model pass stopped on its time budget after reading {read_int} of "
-                    f"{chunks_int} chunk(s) ({pct_value}% of the document).",
+                    f"The model pass stopped on its time budget ({int(current_budget)} s) after "
+                    f"reading {read_int} of {chunks_int} chunk(s) ({pct_value}% of the document).",
                     f"Set llm_budget_seconds to about {suggested_budget} s (and llm_max_chunks to "
                     f"at least {needed_chunks}) for this document, then 'Save & re-extract'. "
-                    "On a limited deployment, lowering llm_chunk_tokens reduces the time per chunk "
+                    + (
+                        "The deployment cap KB_EXTRACTION_LLM_AUTO_BUDGET_CAP_SECONDS bounds the "
+                        "auto-derived budget; raise it if auto budgets are being capped. "
+                        if capped
+                        else ""
+                    )
+                    + "On a limited deployment, lowering llm_chunk_tokens reduces the time per chunk "
                     "so more chunks fit the same budget.",
                     params=params,
                     pointer="Coverage",
@@ -402,7 +446,7 @@ def build_document_advice(
                     "Some chunks were not read",
                     f"The extraction read {read_int} of {chunks_int} chunk(s).",
                     "Open 'Per-chunk model reads' to see which chunks were skipped or failed, "
-                    "then raise llm_max_chunks or llm_budget_seconds to include them.",
+                    "then check llm_max_chunks / llm_budget_seconds or the deployment cap.",
                     pointer="Per-chunk model reads",
                 )
 
@@ -694,7 +738,12 @@ def build_document_advice(
         headline = "Extraction ran, but some checks need a curator's attention."
     elif any(check["status"] == "warning" for check in checks):
         verdict = "attention"
-        headline = "Extraction is recorded in the graph; review the warnings and tune if needed."
+        headline = (
+            "Extraction stopped short of the whole document; the facts read so far "
+            "are recorded."
+            if degraded
+            else "Extraction is recorded in the graph; review the warnings and tune if needed."
+        )
     else:
         verdict = "healthy"
         headline = "Extraction is complete and recorded in the graph."
