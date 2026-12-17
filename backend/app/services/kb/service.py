@@ -74,6 +74,7 @@ from app.services.kb import (
     facts as facts_lib,
     fetch_policy,
     extraction as extraction_lib,
+    merge_review,
     narrative as narrative_service,
     template_io,
     vectors,
@@ -106,11 +107,16 @@ MULTIVALUED_MIN_CARRIERS = 5
 # flooding the queue; the suppressed counts are recorded so the operator can see
 # the difference between "nothing to review" and "review was capped".
 CONTRADICTION_SCAN_CAP = int(os.getenv("KB_CONTRADICTION_SCAN_CAP", "50"))
+# Similarity proposes a merge candidate; it does not confirm one. When on, a
+# second model turn must say the two names denote the same entity before the
+# proposal enters the curation queue. Off keeps the old similarity-only queue.
+MERGE_REVIEW = runtime_settings.get_bool("KB_MERGE_REVIEW", True)
 
 
 def _refresh_settings() -> None:
-    global CONTRADICTION_SCAN_CAP
+    global CONTRADICTION_SCAN_CAP, MERGE_REVIEW
     CONTRADICTION_SCAN_CAP = runtime_settings.get_int("KB_CONTRADICTION_SCAN_CAP", 50)
+    MERGE_REVIEW = runtime_settings.get_bool("KB_MERGE_REVIEW", True)
 
 
 runtime_settings.register(_refresh_settings)
@@ -258,6 +264,80 @@ def _entity_key_values(entity: KBEntity, keys: Sequence[str]) -> Dict[str, str]:
                 out[str(key)] = text
                 break
     return out
+
+
+def _review_merge_candidate(
+    source_name: str,
+    target_name: str,
+    entity_type: str,
+    *,
+    instance_id: str,
+    actor: str,
+    db: Optional[Session] = None,
+) -> Dict[str, Any]:
+    """Second-turn confirmation for a similarity-based merge candidate.
+
+    Name similarity is necessary to find a candidate and never sufficient to
+    queue one: the model is asked whether the two names denote the same entity.
+    A withheld candidate is audited with the verdict and reason so the queue
+    stays a list of reviewed proposals, and the model being unavailable or
+    uncertain never turns into a merge proposal.
+    """
+    if not MERGE_REVIEW:
+        return {
+            "verdict": "merge",
+            "rationale": "merge review disabled (KB_MERGE_REVIEW=off)",
+            "checked": False,
+            "model": None,
+        }
+    if not merge_review.available(instance_id, db):
+        return {
+            "verdict": merge_review.UNREVIEWED,
+            "rationale": "review model unavailable",
+            "checked": False,
+            "model": None,
+        }
+    try:
+        return merge_review.review(
+            source_name,
+            target_name,
+            entity_type,
+            instance_id=instance_id,
+            actor=actor,
+        )
+    except Exception as exc:  # review must never break indexing
+        log.warning("merge review failed for %r -> %r: %s", source_name, target_name, exc)
+        return {
+            "verdict": merge_review.UNREVIEWED,
+            "rationale": f"review failed: {exc}",
+            "checked": False,
+            "model": None,
+        }
+
+
+def _merge_proposal_fields(
+    source_name: str,
+    target_name: str,
+    entity_type: str,
+    similarity: float,
+    review: Dict[str, Any],
+) -> Dict[str, str]:
+    """Summary and justification for a merge suggestion that passed review."""
+    rationale = str(review.get("rationale") or "").strip()
+    if review.get("checked"):
+        summary = (
+            f"Similarity {similarity:.2f} is in the ambiguous band; a second model "
+            f"review confirmed the two names refer to the same "
+            f"{entity_type or 'entity'}. Confirm or reject the merge."
+        )
+        justification = rationale or "Model review confirmed the candidate match."
+    else:
+        summary = (
+            f"Similarity {similarity:.2f} is in the ambiguous band and merge review "
+            f"is off. Confirm or reject the merge by hand."
+        )
+        justification = rationale or "Merge review disabled; candidate match from similarity."
+    return {"summary": summary, "justification": justification}
 
 
 def _record_alias(entity: KBEntity, alias: str) -> None:
@@ -5606,32 +5686,62 @@ class _BulkEntityResolver:
             key = (best.id, name)
             if key not in merge_keys:
                 merge_keys.add(key)
-                self.merge_suggestions.append(
-                    {
-                        "id": new_id("kbsg"),
-                        "instance_id": self.instance.id,
-                        "suggestion_type": "entity_merge",
-                        "entity_type": entity_type,
-                        "title": f"Merge “{name}” into “{best.name}”",
-                        "summary": (
-                            f"Similarity {best_ratio:.2f} is in the ambiguous band. The new node "
-                            f"was created with a low-confidence flag; confirm or reject the merge."
-                        ),
-                        "justification": "Entity resolution produced an ambiguous candidate match.",
-                        "confidence": round(best_ratio, 3),
-                        "status": "pending",
-                        "payload": {
-                            "source_id": entity.id,
-                            "source_name": name,
-                            "source_type": entity_type,
-                            "target_id": best.id,
-                            "target_name": best.name,
-                        },
-                        "evidence": [],
-                        "auto_accepted": False,
-                        "entity_id": entity.id,
-                    }
+                review = _review_merge_candidate(
+                    name,
+                    best.name,
+                    entity_type,
+                    instance_id=self.instance.id,
+                    actor=actor,
+                    db=self.db,
                 )
+                if review.get("verdict") == "merge":
+                    fields = _merge_proposal_fields(
+                        name, best.name, entity_type, best_ratio, review
+                    )
+                    self.merge_suggestions.append(
+                        {
+                            "id": new_id("kbsg"),
+                            "instance_id": self.instance.id,
+                            "suggestion_type": "entity_merge",
+                            "entity_type": entity_type,
+                            "title": f"Merge “{name}” into “{best.name}”",
+                            "summary": fields["summary"],
+                            "justification": fields["justification"],
+                            "confidence": round(best_ratio, 3),
+                            "status": "pending",
+                            "payload": {
+                                "source_id": entity.id,
+                                "source_name": name,
+                                "source_type": entity_type,
+                                "target_id": best.id,
+                                "target_name": best.name,
+                                "review": review,
+                            },
+                            "evidence": [],
+                            "auto_accepted": False,
+                            "entity_id": entity.id,
+                        }
+                    )
+                else:
+                    self.audit_rows.append(
+                        {
+                            "id": new_id("kba"),
+                            "instance_id": self.instance.id,
+                            "event_type": "merge_proposal_withheld",
+                            "actor": actor or "system",
+                            "target_type": "entity",
+                            "target_id": entity.id,
+                            "detail": {
+                                "source_name": name,
+                                "target_name": best.name,
+                                "target_id": best.id,
+                                "entity_type": entity_type,
+                                "similarity": round(best_ratio, 3),
+                                "verdict": review.get("verdict"),
+                                "rationale": review.get("rationale"),
+                            },
+                        }
+                    )
 
         self.audit_rows.append(
             {
@@ -7125,28 +7235,56 @@ def _resolve_entity(
             for s in pending_merges
         )
         if not exists:
-            db.add(
-                KBSuggestion(
-                    instance_id=instance.id,
-                    suggestion_type="entity_merge",
-                    entity_type=entity_type,
-                    title=f"Merge “{name}” into “{best.name}”",
-                    summary=(
-                        f"Similarity {best_ratio:.2f} is in the ambiguous band. The new node "
-                        f"was created with a low-confidence flag; confirm or reject the merge."
-                    ),
-                    justification="Entity resolution produced an ambiguous candidate match.",
-                    confidence=round(best_ratio, 3),
-                    payload={
-                        "source_id": entity.id,
-                        "source_name": name,
-                        "source_type": entity_type,
-                        "target_id": best.id,
-                        "target_name": best.name,
-                    },
-                    entity_id=entity.id,
-                )
+            review = _review_merge_candidate(
+                name,
+                best.name,
+                entity_type,
+                instance_id=instance.id,
+                actor=actor,
+                db=db,
             )
+            if review.get("verdict") == "merge":
+                fields = _merge_proposal_fields(
+                    name, best.name, entity_type, best_ratio, review
+                )
+                db.add(
+                    KBSuggestion(
+                        instance_id=instance.id,
+                        suggestion_type="entity_merge",
+                        entity_type=entity_type,
+                        title=f"Merge “{name}” into “{best.name}”",
+                        summary=fields["summary"],
+                        justification=fields["justification"],
+                        confidence=round(best_ratio, 3),
+                        payload={
+                            "source_id": entity.id,
+                            "source_name": name,
+                            "source_type": entity_type,
+                            "target_id": best.id,
+                            "target_name": best.name,
+                            "review": review,
+                        },
+                        entity_id=entity.id,
+                    )
+                )
+            else:
+                _audit(
+                    db,
+                    instance.id,
+                    "merge_proposal_withheld",
+                    actor=actor,
+                    target_type="entity",
+                    target_id=entity.id,
+                    detail={
+                        "source_name": name,
+                        "target_name": best.name,
+                        "target_id": best.id,
+                        "entity_type": entity_type,
+                        "similarity": round(best_ratio, 3),
+                        "verdict": review.get("verdict"),
+                        "rationale": review.get("rationale"),
+                    },
+                )
 
     _audit(
         db,
@@ -8553,11 +8691,23 @@ def describe_suggestion(
             "Reversible with Revert."
         )
         reversible = True
+        review = payload.get("review") if isinstance(payload.get("review"), dict) else None
+        review_verdict = str((review or {}).get("verdict") or "unreviewed")
         checks = [
             {"label": "Target entity", "value": str(payload.get("target_name") or "—"), "detail": "The entity that survives the merge."},
             {"label": "Target documents", "value": str(len(evidence)), "detail": "Evidence already attached to the target."},
             {"label": "Rule", "value": "similarity band", "detail": suggestion.justification or ""},
+            {
+                "label": "Second-turn review",
+                "value": review_verdict,
+                "detail": str((review or {}).get("rationale") or "No model review recorded for this candidate."),
+            },
         ]
+        if review_verdict != "merge":
+            caveats.append(
+                "This proposal predates second-turn model review or was queued while "
+                "review was off; the similarity alone does not confirm the merge."
+            )
         caveats.append(
             "A merge cannot be judged from similarity alone: check that the two names "
             "refer to the same place, person or organisation and not to a parent/child pair."

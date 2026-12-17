@@ -508,12 +508,31 @@ def test_two_values_from_one_document_are_not_a_contradiction(kb):
     assert db.query(KBSuggestion).filter(KBSuggestion.suggestion_type == "contradiction").count() == 0
 
 
-def test_identifier_shaped_names_skip_the_fuzzy_scan(kb):
+def test_identifier_shaped_names_skip_the_fuzzy_scan(kb, monkeypatch):
     """Generated record names (`Transaction AME-RB 1`, `Observation … 2024 …`)
     match exactly / by key only; comparing whole record families pairwise is
     quadratic and proposes merges between distinct rows."""
     from app.models.sql.kb import KBEntity, KBSuggestion
     from app.services.kb import service
+
+    # The one candidate that survives the identifier guard reaches the
+    # second-turn review; this test is about the guard, so answer "merge"
+    # without a model endpoint.
+    monkeypatch.setattr(
+        service.merge_review,
+        "review",
+        lambda *a, **k: {
+            "verdict": "merge",
+            "rationale": "same synonym",
+            "checked": True,
+            "model": "stub",
+        },
+    )
+    monkeypatch.setattr(
+        service.merge_review,
+        "available",
+        lambda *a, **k: True,
+    )
 
     db, instance, _engine = kb
     first = _doc(
@@ -559,6 +578,96 @@ def test_identifier_shaped_names_skip_the_fuzzy_scan(kb):
     ), "only the prose paraphrase is proposed, not the numbered sibling"
     paraphrased = db.query(KBEntity).filter_by(name="Underfunded Emergencies").one()
     assert paraphrased.low_confidence_merge is True
+
+
+def test_a_merge_candidate_the_review_does_not_confirm_is_withheld(kb, monkeypatch):
+    """Similarity finds candidates; a second model turn confirms them. A
+    candidate the review calls distinct, uncertain, or cannot assess never
+    becomes a merge proposal and is audited as withheld."""
+    from app.models.sql.kb import KBAuditEvent, KBSuggestion
+    from app.services.kb import service
+
+    db, instance, _engine = kb
+    first = _doc(
+        db,
+        instance,
+        "first",
+        entities=[{"name": "Underfunded Emergency", "entity_type": "Country", "confidence": 0.9}],
+        triples=[],
+        properties=[],
+    )
+    second = _doc(
+        db,
+        instance,
+        "second",
+        entities=[{"name": "Underfunded Emergencies", "entity_type": "Country", "confidence": 0.9}],
+        triples=[],
+        properties=[],
+    )
+    service.index_document(db, instance, first, actor="test")
+    monkeypatch.setattr(service.merge_review, "available", lambda *a, **k: True)
+    monkeypatch.setattr(
+        service.merge_review,
+        "review",
+        lambda *a, **k: {
+            "verdict": "distinct",
+            "rationale": "different countries",
+            "checked": True,
+            "model": "stub",
+        },
+    )
+    service.index_document(db, instance, second, actor="test")
+
+    assert (
+        db.query(KBSuggestion)
+        .filter(KBSuggestion.suggestion_type == "entity_merge")
+        .count()
+        == 0
+    ), "similarity alone must not queue a merge the review rejected"
+    withheld = (
+        db.query(KBAuditEvent)
+        .filter(KBAuditEvent.event_type == "merge_proposal_withheld")
+        .all()
+    )
+    assert len(withheld) == 1
+    assert withheld[0].detail["verdict"] == "distinct"
+    assert withheld[0].detail["source_name"] == "Underfunded Emergencies"
+
+
+def test_a_merge_candidate_with_no_review_model_is_withheld(kb, monkeypatch):
+    """When no model endpoint is configured the candidate is not queued on
+    similarity alone: the flag stays on the node and the reason is audited."""
+    from app.models.sql.kb import KBEntity, KBSuggestion
+    from app.services.kb import service
+
+    db, instance, _engine = kb
+    monkeypatch.setattr(service.merge_review, "available", lambda *a, **k: False)
+    first = _doc(
+        db,
+        instance,
+        "first",
+        entities=[{"name": "Underfunded Emergency", "entity_type": "Country", "confidence": 0.9}],
+        triples=[],
+        properties=[],
+    )
+    second = _doc(
+        db,
+        instance,
+        "second",
+        entities=[{"name": "Underfunded Emergencies", "entity_type": "Country", "confidence": 0.9}],
+        triples=[],
+        properties=[],
+    )
+    service.index_document(db, instance, first, actor="test")
+    service.index_document(db, instance, second, actor="test")
+    assert (
+        db.query(KBSuggestion)
+        .filter(KBSuggestion.suggestion_type == "entity_merge")
+        .count()
+        == 0
+    )
+    flagged = db.query(KBEntity).filter_by(name="Underfunded Emergencies").one()
+    assert flagged.low_confidence_merge is True
 
 
 def test_a_first_index_does_not_retire_anything(kb):

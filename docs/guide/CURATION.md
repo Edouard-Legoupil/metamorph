@@ -100,6 +100,15 @@ many documents mention it.
   disagreement whose facts come from the same document; the scan suppresses
   single-document disagreement (and set-valued properties). Disjoint validity
   periods are change over time, not a contradiction.
+- **A merge candidate needs a second model turn.** Similarity nominates a
+  candidate but never confirms one: a model is asked `merge`, `distinct` or
+  `uncertain` on the two names and type before a proposal is queued. A candidate
+  the review does not confirm — or that cannot be reviewed because no model is
+  configured — is withheld, audited as `merge_proposal_withheld` with the verdict
+  and rationale, and the new node keeps its `low_confidence_merge` flag.
+  `KB_MERGE_REVIEW=false` reverts to similarity-only proposals; a suggestion
+  created earlier than this review shows its review status as `unreviewed` in
+  `GET /suggestions`. Tool: `scripts/withdraw_merge_suggestions.py`.
 - **Merge proposals ignore generated record names.** Two names that differ only
   by an ordinal suffix or by an identifier-like token (a token with a digit or a
   separator: `24-GOV-US-013`, `AME-RB`, `2025`) name different rows and are not

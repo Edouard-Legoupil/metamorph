@@ -489,6 +489,11 @@ CATALOG: Tuple[SettingSpec, ...] = (
     _s("KB_CONTRADICTION_SCAN_CAP", "50", "contradictions", "int",
        "Maximum contradiction suggestions one scan may queue. Suppressed counts "
        "are recorded so 'capped' is distinguishable from 'nothing to review'."),
+    _s("KB_MERGE_REVIEW", "true", "contradictions", "bool",
+       "Require a second model turn to confirm a similarity-based merge candidate "
+       "before it enters the queue (merge / distinct / uncertain). A candidate "
+       "the model does not confirm is withheld and audited as "
+       "merge_proposal_withheld; off reverts to similarity-only proposals."),
     _s("KB_NARRATIVE_TIMEOUT", "120", "cards", "float",
        "HTTP timeout in seconds for one narrative (card section prose) call."),
     _s("KB_NARRATIVE_MIN_WORDS", "30", "cards", "int",

@@ -340,7 +340,7 @@ suggestion:
 |---|---|
 | `new_card` | Create a card for an entity |
 | `card_update` | Refresh a card whose evidence grew |
-| `entity_merge` | Merge two nodes that look like the same thing (names differing only by an ordinal or an identifier token, like `Transaction AME-RB 1` vs `… 2`, are siblings, not aliases, and are not proposed) |
+| `entity_merge` | Merge two nodes that look like the same thing. Similarity only nominates a candidate; a second model turn (`merge` / `distinct` / `uncertain`) must confirm the two names denote the same entity before the proposal enters the queue, and a candidate it does not confirm is withheld and audited as `merge_proposal_withheld`. Names differing only by an ordinal or an identifier token (like `Transaction AME-RB 1` vs `… 2`) are siblings, not aliases, and are not proposed at all |
 | `ontology_refinement` | Add a property or type that kept appearing unmapped |
 | `contradiction` | Two sources disagree on a dated value |
 | `citation_issue` | A card states something its sources do not support |
