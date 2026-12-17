@@ -607,8 +607,12 @@ def _child_entity_name(
         # transaction with that ref into one node — 283 nodes ended up with
         # stacked single-valued properties. Scope the identity to the activity.
         if "transaction" in target_tokens and stack:
-            activity_short = _short_ref(stack[0].get("name") or "")
-            if activity_short:
+            # Use the record's full reference, not a shortened form: a short
+            # reference that drops its leading segments ("2024-ASO-PHL" and
+            # "2025-ASO-PHL" both becoming "ASO-PHL") is stable within one
+            # document but collides across reporting years.
+            activity_ref = _collapse(stack[0].get("name") or "")
+            if activity_ref:
                 # The same ref also repeats within one activity (up to 26 times
                 # in the reference file), so the occurrence index is the last
                 # distinguisher. Only repeated refs get a suffix: unique ones
@@ -618,7 +622,7 @@ def _child_entity_name(
                 ref_counters[ref_key] = ref_counters.get(ref_key, 0) + 1
                 occurrence = ref_counters[ref_key]
                 suffix = f" ({occurrence})" if occurrence > 1 else ""
-                return f"{_humanize_tag(node.tag)} {activity_short} {key_value}{suffix}"[:120]
+                return f"{_humanize_tag(node.tag)} {activity_ref} {key_value}{suffix}"[:120]
         return f"{_humanize_tag(node.tag)} {key_value}"[:120]
 
     # Observation-like classes (declared xml binding does not equal the class

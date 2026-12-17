@@ -135,9 +135,12 @@ other types keep the generic name guards.
 **A keyed child is scoped to its record, and every XML fact keeps its source.**
 A transaction reference is local to its activity — the same `transaction/@ref`
 recurs across activities and even within one — so a transaction node is named
-`Transaction <activity-short-ref> <ref>` (with an occurrence suffix only when a
-ref repeats inside one activity) rather than collapsing every activity's
-transaction into one node. Each fact read from an element carries the rendered
+`Transaction <full activity reference> <ref>` (with an occurrence suffix only
+when a ref repeats inside one activity) rather than collapsing every activity's
+transaction into one node. The full reference is kept, not a shortened form:
+a trailing-segment abbreviation drops the year and donor prefix, so a 2024 and
+a 2025 report of the same country overlap collapse onto one node with stacked
+single-valued facts. Each fact read from an element carries the rendered
 element as its evidence snippet (`evidence_status="unchecked"`,
 `evidence_method="xml"` — a structured source is not prose-verified), and takes
 its `fact_date` and any `valid_from` / `valid_until` from the element's own date

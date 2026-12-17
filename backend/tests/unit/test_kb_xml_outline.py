@@ -243,7 +243,7 @@ def test_budget_transaction_and_document_records_become_facts(result):
     assert budget_props["budgetPeriodStart"] == "2025-01-01"
     assert budget_props["budgetStatus"] == "2"
 
-    transaction = "Transaction AME-RB 22-GOV-DK-001"
+    transaction = "Transaction XM-DAC-41121-2025-AME-RB 22-GOV-DK-001"
     _entity(result, "IATITransaction")
     tx_props = {p["property"]: p["value"] for p in result.properties if p["entity"] == transaction}
     assert tx_props["transactionTypeCode"] == "11"
@@ -385,6 +385,38 @@ def test_a_transaction_node_is_scoped_to_its_activity():
     for name in names:
         values = [p["value"] for p in res.properties if p["entity"] == name and p["property"] == "transactionValue"]
         assert len(values) == 1, (name, values)
+
+
+def test_transaction_nodes_keep_the_full_activity_reference():
+    """Cross-year re-reports differ only in the leading segments of the
+    activity identifier. A shortened reference collapsed 2024 and 2025 payments
+    into one node with stacked single-valued facts."""
+    xml = b"""<?xml version="1.0" encoding="utf-8"?>
+<iati-activities version="2.03">
+  <iati-activity default-currency="USD" hierarchy="3">
+    <iati-identifier>XM-DAC-41121-2024-ASO-PHL</iati-identifier>
+    <transaction ref="5"><value currency="USD">71243</value></transaction>
+  </iati-activity>
+  <iati-activity default-currency="USD" hierarchy="3">
+    <iati-identifier>XM-DAC-41121-2025-ASO-PHL</iati-identifier>
+    <transaction ref="5"><value currency="USD">80230</value></transaction>
+  </iati-activity>
+</iati-activities>"""
+    md, note = xml_to_markdown(xml, "years.xml")
+    assert note is None
+    idx = OntologyIndex.build(ontology.load_authored_ontology())
+    res = xml_outline.extract_outline(md, idx)
+    names = sorted(e["name"] for e in res.entities if e["entity_type"] == "IATITransaction")
+    assert names == [
+        "Transaction XM-DAC-41121-2024-ASO-PHL 5",
+        "Transaction XM-DAC-41121-2025-ASO-PHL 5",
+    ], names
+    for name, value in zip(
+        ["Transaction XM-DAC-41121-2024-ASO-PHL 5", "Transaction XM-DAC-41121-2025-ASO-PHL 5"],
+        ["71243", "80230"],
+    ):
+        values = [p["value"] for p in res.properties if p["entity"] == name and p["property"] == "transactionValue"]
+        assert values == [value], (name, values)
 
 
 def test_a_ref_repeated_within_one_activity_is_still_two_nodes():
