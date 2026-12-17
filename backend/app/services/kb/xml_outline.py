@@ -546,6 +546,22 @@ def _key_attribute(node: _Node) -> Tuple[str, str]:
     return "", ""
 
 
+def _scoped_ref(name: str) -> str:
+    """The owning record reference for a generated child node name.
+
+    A reference-shaped name (identifier with digits, slashes or separators) is
+    kept in full: an abbreviation that drops leading segments (the year, the
+    donor) is unique inside one document and collides across related records
+    such as annual re-reports. Prose names keep the compact form.
+    """
+    text = _collapse(name)
+    if not text:
+        return ""
+    if re.fullmatch(r"[A-Za-z0-9._:/#-]{1,80}", text):
+        return text
+    return _short_ref(text)
+
+
 def _short_ref(name: str) -> str:
     """A compact, stable reference for generated node names."""
     text = _collapse(name)
@@ -636,10 +652,7 @@ def _child_entity_name(
         counter[root_key] = counter.get(root_key, 0) + 1
         sequence = counter[root_key]
         root_name = stack[0]["name"] if stack else ""
-        if re.fullmatch(r"[A-Za-z0-9._-]{1,50}", _collapse(root_name)):
-            root_short = _collapse(root_name)
-        else:
-            root_short = _short_ref(root_name)
+        root_short = _scoped_ref(root_name)
         indicator_entity = ""
         for item in reversed(stack):
             if item["type"] != target_class and item["type"] != (stack[0]["type"] if stack else ""):
@@ -649,12 +662,12 @@ def _child_entity_name(
         parts = ["Observation", root_short, indicator_key, f"{sequence:02d}", node.tag.lower()]
         return " ".join(part for part in parts if part)[:120]
 
-    parent_short = _short_ref(entity.get("name") or "")
+    parent_ref = _scoped_ref(entity.get("name") or "")
     ordinal_key = (entity.get("name") or "", node.tag.lower())
     counters = state.setdefault("ordinals", {})
     counters[ordinal_key] = counters.get(ordinal_key, 0) + 1
     ordinal = counters[ordinal_key]
-    parts = [_humanize_tag(node.tag), parent_short, str(ordinal)]
+    parts = [_humanize_tag(node.tag), parent_ref, str(ordinal)]
     return " ".join(part for part in parts if part)[:120]
 
 

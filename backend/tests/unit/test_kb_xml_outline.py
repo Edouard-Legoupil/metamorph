@@ -437,3 +437,31 @@ def test_a_ref_repeated_within_one_activity_is_still_two_nodes():
     for name in names:
         values = [p["value"] for p in res.properties if p["entity"] == name and p["property"] == "transactionValue"]
         assert len(values) == 1, (name, values)
+
+
+def test_an_unreferenced_transaction_keeps_the_full_activity_reference():
+    """A transaction without a ref falls through the generic child-naming
+    branch. Its parent reference must be kept whole too, or the same cross-year
+    collapse happens for unreferenced payments."""
+    xml = b"""<?xml version="1.0" encoding="utf-8"?>
+<iati-activities version="2.03">
+  <iati-activity default-currency="USD" hierarchy="3">
+    <iati-identifier>XM-DAC-41121-2024-ASO-PHL</iati-identifier>
+    <title><narrative>UNHCR Philippines 2024</narrative></title>
+    <transaction><transaction-type code="11"/><value currency="USD">10</value></transaction>
+  </iati-activity>
+  <iati-activity default-currency="USD" hierarchy="3">
+    <iati-identifier>XM-DAC-41121-2025-ASO-PHL</iati-identifier>
+    <title><narrative>UNHCR Philippines 2025</narrative></title>
+    <transaction><transaction-type code="11"/><value currency="USD">20</value></transaction>
+  </iati-activity>
+</iati-activities>"""
+    md, note = xml_to_markdown(xml, "unreferenced.xml")
+    assert note is None
+    idx = OntologyIndex.build(ontology.load_authored_ontology())
+    res = xml_outline.extract_outline(md, idx)
+    names = sorted(e["name"] for e in res.entities if e["entity_type"] == "IATITransaction")
+    assert names == [
+        "Transaction XM-DAC-41121-2024-ASO-PHL 1",
+        "Transaction XM-DAC-41121-2025-ASO-PHL 1",
+    ], names
